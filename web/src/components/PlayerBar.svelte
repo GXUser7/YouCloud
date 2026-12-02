@@ -4,6 +4,7 @@
   // it as low as a cover, and the page gets the height back.
   import { tr } from '../lib/i18n.svelte'
   import { serviceName } from '../lib/catalog'
+  import { chat } from '../lib/chat.svelte'
   import { app, currentTrack, go, openPanel, player, remember, seek, type Panel } from '../lib/state.svelte'
   import { time } from '../lib/format'
   import PlayerControls from './PlayerControls.svelte'
@@ -98,8 +99,12 @@
     <div class="group" role="group" aria-label={tr('Панель')}>
       {#each panels as p (p.id)}
         {@const on = app.panelOpen && app.panel === p.id}
+        {@const unread = p.id === 'friends' ? chat.inbox.unread_total : 0}
         <button class="seg" class:on onclick={() => openPanel(p.id)} aria-label={p.label} title={p.label} aria-pressed={on}>
           <Icon name={p.icon} fill={on} size={20} />
+          {#if unread > 0}
+            <span class="unread-dot" aria-label={tr('%s непрочитанных', unread)}></span>
+          {/if}
         </button>
       {/each}
     </div>
@@ -132,7 +137,7 @@
     display: flex;
     align-items: center;
     border-radius: 32px;
-    box-shadow: 0 -10px 40px -26px color-mix(in oklab, #000 65%, transparent);
+    box-shadow: var(--island-shadow);
   }
 
   /* ---- Island 1: What plays ---- */
@@ -356,6 +361,7 @@
     gap: 3px;
   }
   .seg {
+    position: relative;
     width: 40px;
     height: 40px;
     display: grid;
@@ -364,6 +370,16 @@
     background: color-mix(in oklab, var(--on-surface) 8%, transparent);
     border-radius: 6px;
     transition: background-color 250ms var(--ease-emph), color 250ms var(--ease-emph), width var(--d-spatial) var(--spring);
+  }
+  .unread-dot {
+    position: absolute;
+    top: 7px;
+    right: 7px;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--primary);
+    box-shadow: 0 0 0 2px var(--surface);
   }
   .seg:first-child {
     border-radius: 20px 6px 6px 20px;

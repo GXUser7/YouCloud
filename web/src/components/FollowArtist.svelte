@@ -79,7 +79,9 @@
 {#if supported && !own}
   <div class="follow">
     <button
-      class="icon-btn tonal follow-button"
+      class="btn follow-button"
+      class:tonal={!following}
+      class:filled={following}
       class:selected={following}
       disabled={loading || busy}
       onclick={toggle}
@@ -88,10 +90,11 @@
       title={!connected ? tr('Войди в сервис в Настройках') : error || (following ? tr('Убрать исполнителя из любимого') : tr('Добавить исполнителя в любимое'))}
     >
       {#if loading || busy}
-        <LoadingIndicator size={24} contained={false} />
+        <LoadingIndicator size={22} contained={false} />
       {:else}
-        <Icon name={error ? 'refresh' : following ? 'how_to_reg' : 'person_add'} size={26} />
+        <Icon name={error ? 'refresh' : following ? 'how_to_reg' : 'person_add'} size={22} />
       {/if}
+      <span class="follow-text">{error ? tr('Повторить') : following ? tr('В любимом') : tr('Подписаться')}</span>
     </button>
     {#if error}<span class="failure muted" role="status">{tr('Не удалось проверить подписку')}</span>{/if}
   </div>
@@ -99,9 +102,21 @@
 
 <style>
   .follow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; max-width: 100%; }
-  .follow-button { --s: 60px; }
-  .follow-button.selected { background: var(--primary); color: var(--on-primary); }
+  .follow-button {
+    --h: 60px;
+    --r: var(--r-full);
+    --r-pressed: var(--r-m);
+    padding: 0 22px 0 18px;
+    font-size: 15px;
+  }
+  .follow-button.selected {
+    --r: var(--r-l);
+  }
   .follow-button:disabled { opacity: 0.38; pointer-events: none; }
   .failure { font-size: 12px; max-width: 24ch; }
   .follow :global(.loader path) { fill: currentColor; }
+  @container page (max-width: 560px) {
+    .follow-button { width: 60px; padding: 0; }
+    .follow-text { display: none; }
+  }
 </style>

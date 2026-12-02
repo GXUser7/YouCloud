@@ -4,6 +4,7 @@
   import type { Service } from '../lib/catalog'
   import { serviceName } from '../lib/catalog'
   import { connect } from '../lib/login'
+  import { shapePath } from '../lib/shapes'
   import { reason, toast } from '../lib/toast.svelte'
   import Icon from './Icon.svelte'
   import ServiceGlyph from './ServiceGlyph.svelte'
@@ -27,41 +28,73 @@
 </script>
 
 <section class="signin glass rise">
-  <span class="mark"><ServiceGlyph {service} size={44} /></span>
+  <span class="mark-wrap" aria-hidden="true">
+    <svg class="mark" viewBox="0 0 100 100"><path d={shapePath('cookie9')} /></svg>
+    <span class="mark-glyph"><ServiceGlyph {service} size={36} /></span>
+  </span>
   <div class="text">
     <h2 class="headline">{tr('Войди в %s', serviceName(service))}</h2>
     <p class="muted">{error || text}</p>
   </div>
-  <button class="btn filled large" disabled={busy} onclick={signIn}>
+  <button class="btn filled large action" disabled={busy} onclick={signIn}>
     <Icon name="login" />{busy ? tr('Жду вход…') : tr('Войти')}
   </button>
 </section>
 
 <style>
   .signin {
-    margin-top: 28px;
+    margin-top: 24px;
     border-radius: var(--r-2xl);
-    padding: 24px 28px;
+    padding: 22px 26px;
     display: flex;
     align-items: center;
-    gap: 22px;
+    gap: 20px;
   }
-  .mark {
-    width: 84px;
-    height: 84px;
-    border-radius: 32%;
+  .mark-wrap {
+    position: relative;
+    width: 76px;
+    height: 76px;
+    flex: none;
     display: grid;
     place-items: center;
-    background: var(--primary-container);
+  }
+  .mark {
+    width: 100%;
+    height: 100%;
+    animation: spin-slow 24s linear infinite;
+  }
+  .mark path {
+    fill: var(--primary-container);
+  }
+  .mark-glyph {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
     color: var(--on-primary-container);
-    flex: none;
+  }
+  @keyframes spin-slow {
+    to {
+      transform: rotate(360deg);
+    }
   }
   .text {
     flex: 1;
     min-width: 0;
   }
   h2 {
-    font-size: 24px;
+    font-size: 22px;
     margin-bottom: 4px;
+  }
+  .action {
+    flex: none;
+  }
+  @container page (max-width: 600px) {
+    .signin {
+      flex-wrap: wrap;
+    }
+    .action {
+      width: 100%;
+    }
   }
 </style>

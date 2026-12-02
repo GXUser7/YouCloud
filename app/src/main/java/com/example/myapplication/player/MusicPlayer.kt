@@ -218,8 +218,10 @@ class MusicPlayer(context: Context) {
         val shown = shownIndex(player)
         val casting = AudioOutputs.castingTo.value != null
 
+        val countBeforeAdd = player.mediaItemCount
+        val toAdd = ArrayList<MediaItem>()
         tracks.forEachIndexed { index, track ->
-            if (index < player.mediaItemCount) {
+            if (index < countBeforeAdd) {
                 if (casting || index == playing || index == shown) return@forEachIndexed
                 val oldItem = player.getMediaItemAt(index)
                 val newUri = track.url
@@ -233,8 +235,12 @@ class MusicPlayer(context: Context) {
                     }
                 }
             } else {
-                player.addMediaItem(toMediaItem(track))
+                toAdd += toMediaItem(track)
             }
+        }
+        // Batch tail additions into one RPC so Cast doesn't receive N separate add calls while its count lags.
+        if (toAdd.isNotEmpty()) {
+            player.addMediaItems(toAdd)
         }
         // Remove excess tail items if new list is shorter than old queue
         while (player.mediaItemCount > tracks.size && player.mediaItemCount - 1 != playing) {
@@ -445,11 +451,145 @@ class MusicPlayer(context: Context) {
         return true
     }
 
+    fun currentMediaItemIndex(): Int {
+        val player = controller ?: return -1
+        val idx = player.currentMediaItemIndex
+        return if (idx in 0 until player.mediaItemCount) idx else -1
+    }
+
+    private fun effectiveCount(player: Player): Int =
+        if (AudioOutputs.castingTo.value != null) maxOf(player.mediaItemCount, expected.size) else player.mediaItemCount
+
     fun moveMediaItem(fromIndex: Int, toIndex: Int) {
-        controller?.moveMediaItem(fromIndex, toIndex)
-        if (fromIndex in expected.indices && toIndex in expected.indices) {
-            expected = expected.toMutableList().apply { add(toIndex, removeAt(fromIndex)) }
+        val player = controller
+        val count = if (player != null) effectiveCount(player) else expected.size
+        if (player != null && fromIndex != toIndex &&
+            fromIndex in 0 until count &&
+            toIndex in 0 until count
+        ) {
+            player.moveMediaItem(fromIndex, toIndex)
         }
+        if (fromIndex != toIndex && fromIndex in expected.indices && toIndex in expected.indices) {
+            expected = expected.toMutableList().apply { add(toIndex, removeAt(fromIndex)) }
+            mendings = 0
+        }
+    }
+
+    /** Inserts [track] at [index] without disturbing the currently playing item. */
+    fun insertMediaItem(index: Int, track: QueueTrack): Boolean {
+        val player = controller ?: return false
+        val safeIndex = index.coerceIn(0, effectiveCount(player))
+        expected = expected.toMutableList().apply {
+            add(index.coerceIn(0, size), track)
+        }
+        mendings = 0
+        player.addMediaItem(safeIndex, toMediaItem(track))
+        syncState()
+        return true
+    }
+
+    /** Inserts [tracks] as a single batch at [index] without disturbing the currently playing item. */
+    fun insertMediaItems(index: Int, tracks: List<QueueTrack>): Boolean {
+        if (tracks.isEmpty()) return true
+        val player = controller ?: return false
+        val safeIndex = index.coerceIn(0, effectiveCount(player))
+        expected = expected.toMutableList().apply {
+            addAll(index.coerceIn(0, size), tracks)
+        }
+        mendings = 0
+        player.addMediaItems(safeIndex, tracks.map(::toMediaItem))
+        syncState()
+        return true
+    }
+
+    /** Appends [track] to the end of the queue without disturbing the currently playing item. */
+    fun appendMediaItem(track: QueueTrack): Boolean {
+        val player = controller ?: return false
+        expected = expected + track
+        mendings = 0
+        player.addMediaItem(toMediaItem(track))
+        syncState()
+        return true
+    }
+
+    /**
+     * Removes the item at [index] cleanly across every edge case:
+     * - single-item queue: stops and clears the player;
+     * - removing before/after current: leaves playback uninterrupted;
+     * - removing current with a next item: advances cleanly, preserving play/pause state;
+     * - removing current when it is the last item: wraps to 0 on REPEAT_MODE_ALL or steps back to previous.
+     */
+    fun removeMediaItemAt(index: Int): Boolean {
+        val player = controller ?: return false
+        val count = effectiveCount(player)
+        if (index !in 0 until count) return false
+        if (index in expected.indices) {
+            expected = expected.toMutableList().apply { removeAt(index) }
+            mendings = 0
+        }
+        if (count == 1) {
+            mending?.cancel()
+            expected = emptyList()
+            player.stop()
+            player.clearMediaItems()
+            syncState()
+            return true
+        }
+        val currentIdx = player.currentMediaItemIndex
+        val wasPlaying = player.playWhenReady
+        when {
+            index == currentIdx && index == count - 1 -> {
+                val targetIdx = if (player.repeatMode == Player.REPEAT_MODE_ALL) 0 else (index - 1).coerceAtLeast(0)
+                player.removeMediaItem(index)
+                if (player.mediaItemCount > 0) {
+                    player.seekTo(targetIdx.coerceIn(0, player.mediaItemCount - 1), 0L)
+                    player.prepare()
+                    player.playWhenReady = wasPlaying
+                }
+            }
+            index == currentIdx -> {
+                player.removeMediaItem(index)
+                if (player.playbackState == Player.STATE_ENDED || player.playbackState == Player.STATE_IDLE) {
+                    player.prepare()
+                }
+                player.playWhenReady = wasPlaying
+            }
+            else -> {
+                player.removeMediaItem(index)
+            }
+        }
+        syncState()
+        return true
+    }
+
+    /** Removes the half-open range `[fromIndex, toIndex)` without interrupting items outside it. */
+    fun removeMediaItemsRange(fromIndex: Int, toIndex: Int): Boolean {
+        val player = controller ?: return false
+        val count = effectiveCount(player)
+        val from = fromIndex.coerceIn(0, count)
+        val to = toIndex.coerceIn(from, count)
+        if (from >= to) return false
+        if (from < expected.size) {
+            val expTo = to.coerceIn(from, expected.size)
+            expected = expected.toMutableList().apply { subList(from, expTo).clear() }
+            mendings = 0
+        }
+        player.removeMediaItems(from, to)
+        syncState()
+        return true
+    }
+
+    /** Stops playback and clears the entire queue. */
+    fun clearQueue() {
+        pendingQueueRequest = null
+        mending?.cancel()
+        expected = emptyList()
+        mendings = 0
+        controller?.let { player ->
+            player.stop()
+            player.clearMediaItems()
+        }
+        syncState()
     }
 
     fun getNextMediaItemIndex(): Int {
@@ -470,7 +610,8 @@ class MusicPlayer(context: Context) {
                 uri = item.localConfiguration?.uri?.toString(),
                 title = item.mediaMetadata.title?.toString(),
                 artist = item.mediaMetadata.artist?.toString(),
-                artworkUrl = item.mediaMetadata.artworkUri?.toString()
+                artworkUrl = item.mediaMetadata.artworkUri?.toString(),
+                durationMs = item.mediaMetadata.durationMs ?: 0L
             )
         }
     }
@@ -517,6 +658,10 @@ class MusicPlayer(context: Context) {
     private fun syncState() {
         val player = controller
         if (player == null || player.mediaItemCount == 0) {
+            _isPlaying.value = false
+            _positionMs.value = 0L
+            _durationMs.value = 0L
+            _isBuffering.value = false
             _currentTrack.value = null
             _currentTrackId.value = null
             _ended.value = false
@@ -584,7 +729,8 @@ class MusicPlayer(context: Context) {
         val uri: String?,
         val title: String?,
         val artist: String?,
-        val artworkUrl: String?
+        val artworkUrl: String?,
+        val durationMs: Long = 0L
     )
 
     private companion object {

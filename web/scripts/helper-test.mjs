@@ -64,9 +64,11 @@ fs.writeFileSync(
 const args = process.argv.slice(2)
 const id = new URL(args.at(-1)).searchParams.get('v')
 const cookies = args.includes('--cookies') ? fs.readFileSync(args[args.indexOf('--cookies') + 1], 'utf8') : ''
-const live = args[args.indexOf('-f') + 1].includes('m3u8')
-fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ id, cookies: !!cookies, live, js: args[args.indexOf('--js-runtimes') + 1] }) + '\\n')
-const ok = () => console.log(JSON.stringify({ url: 'https://rr1---sn-test.googlevideo.com/videoplayback?expire=' + (Math.floor(Date.now() / 1000) + 21600) + '&id=' + id }))
+const fmt = args[args.indexOf('-f') + 1] ?? ''
+const live = fmt.includes('m3u8')
+const video = fmt.includes('bestvideo') || fmt.includes('height<=720')
+fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ id, cookies: !!cookies, live, video, js: args[args.indexOf('--js-runtimes') + 1] }) + '\\n')
+const ok = () => console.log(JSON.stringify({ url: 'https://rr1---sn-test.googlevideo.com/videoplayback?expire=' + (Math.floor(Date.now() / 1000) + 21600) + '&id=' + id + '&mode=' + (video ? 'video' : 'audio') }))
 // A broadcast: asked for as a file it has none (yt-dlp passes over its live formats); asked for as
 // one, its HLS playlist, with expire in the path.
 const broadcast = () => {
@@ -74,7 +76,7 @@ const broadcast = () => {
     console.error('ERROR: [youtube] ' + id + ': No video formats found!; please report this issue on  https://github.com/yt-dlp/yt-dlp/issues?q= , filling out the appropriate issue template')
     process.exit(1)
   }
-  console.log(JSON.stringify({ url: 'https://manifest.googlevideo.com/api/manifest/hls_playlist/expire/' + (Math.floor(Date.now() / 1000) + 21600) + '/id/' + id + '.1/itag/234/source/yt_live_broadcast/playlist/index.m3u8', is_live: true, protocol: 'm3u8_native' }))
+  console.log(JSON.stringify({ url: 'https://manifest.googlevideo.com/api/manifest/hls_playlist/expire/' + (Math.floor(Date.now() / 1000) + 21600) + '/id/' + id + '.1/itag/234/mode/' + (video ? 'video' : 'audio') + '/source/yt_live_broadcast/playlist/index.m3u8', is_live: true, protocol: 'm3u8_native' }))
 }
 if (id === 'livestream1') broadcast()
 else if (id === 'livesignin1') {
@@ -90,8 +92,31 @@ else if (id === 'livesignin1') {
 )
 let fakeYtdlp
 if (win) {
-  fakeYtdlp = path.join(tmp, 'fake-yt-dlp.cmd')
-  fs.writeFileSync(fakeYtdlp, `@"${process.execPath}" "${fakeJs}" %*\r\n`)
+  const wrapGo = path.join(tmp, 'fake-yt-dlp.go')
+  fakeYtdlp = path.join(tmp, 'fake-yt-dlp.exe')
+  fs.writeFileSync(
+    wrapGo,
+    `package main
+import (
+	"errors"
+	"os"
+	"os/exec"
+)
+func main() {
+	cmd := exec.Command(${JSON.stringify(process.execPath)}, append([]string{${JSON.stringify(fakeJs)}}, os.Args[1:]...)...)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			os.Exit(ee.ExitCode())
+		}
+		os.Exit(1)
+	}
+}
+`,
+  )
+  execFileSync(goCommand(), ['build', '-buildvcs=false', '-o', fakeYtdlp, wrapGo], { cwd: tmp, stdio: 'inherit' })
 } else {
   fakeYtdlp = path.join(tmp, 'fake-yt-dlp')
   fs.writeFileSync(fakeYtdlp, `#!/bin/sh\nexec "${process.execPath}" "${fakeJs}" "$@"\n`, { mode: 0o755 })
@@ -303,6 +328,16 @@ try {
   const liveSignIn = await ask(page, { kind: 'yt-stream', id: 9, videoId: 'livesignin1' })
   check(liveSignIn.value?.live === true, 'трансляция, о которой сайт не знал, — со входом браузера')
   check(runs('livesignin1') === 'гость:файл вход:файл вход:эфир', `гостем отказ, со входом как файл — нет форматов, тогда как трансляция (${runs('livesignin1')})`)
+
+  console.log('Видео YouTube')
+  const beforeVid = log().filter((c) => c.id === 'dQw4w9WgXcQ' && c.video).length
+  const vidFirst = await ask(page, { kind: 'yt-stream', id: 30, videoId: 'dQw4w9WgXcQ', video: true })
+  const vidCalls = () => log().filter((c) => c.id === 'dQw4w9WgXcQ' && c.video)
+  check(beforeVid === 0 && vidCalls().length === 1 && vidFirst.value?.url?.includes('mode=video'), 'видео YouTube: кэш аудио не мешает, передан видео-селектор')
+  const vidAgain = await ask(page, { kind: 'yt-stream', id: 31, videoId: 'dQw4w9WgXcQ', video: true })
+  check(vidAgain.value?.url === vidFirst.value?.url && vidCalls().length === 1, 'повторный запрос видео — из кэша, yt-dlp не запускался')
+  const vidLive = await ask(page, { kind: 'yt-stream', id: 32, videoId: 'livestream1', live: true, video: true })
+  check(vidLive.value?.live === true && /\/mode\/video\//.test(vidLive.value?.url ?? ''), 'прямая трансляция (видео): плейлист HLS с пометкой video')
 
   console.log('Статус в Discord')
   const track = { title: 'Тестовый трек', artist: 'Masaki Band', album: 'Альбом для Discord', artwork: 'https://example.com/cover.jpg', playing: true, duration: 200, position: 10 }

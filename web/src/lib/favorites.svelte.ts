@@ -12,7 +12,7 @@ import type { RealtimeChannel } from '@supabase/supabase-js'
 import { colorFor, putTrack, tracks, type Service, type Track } from './catalog'
 import { supabase } from './supabase'
 
-type RowService = 'soundcloud' | 'yandex' | 'youtube'
+type RowService = 'soundcloud' | 'yandex' | 'youtube' | 'spotify'
 
 /** A track of «Любимое» as the database keeps it. */
 interface Row {
@@ -29,8 +29,8 @@ interface Row {
   live?: boolean
 }
 
-const ROW_SERVICE: Partial<Record<Service, RowService>> = { sc: 'soundcloud', ya: 'yandex', yt: 'youtube' }
-const SERVICE: Record<RowService, Service> = { soundcloud: 'sc', yandex: 'ya', youtube: 'yt' }
+const ROW_SERVICE: Partial<Record<Service, RowService>> = { sc: 'soundcloud', ya: 'yandex', yt: 'youtube', sp: 'spotify' }
+const SERVICE: Record<RowService, Service> = { soundcloud: 'sc', yandex: 'ya', youtube: 'yt', spotify: 'sp' }
 export const supportsFavorite = (svc: Service): boolean => svc in ROW_SERVICE
 // What the database takes for a track's id.
 const TRACK_ID = /^[A-Za-z0-9_-]{1,64}$/
@@ -64,11 +64,12 @@ const idOf = (r: Pick<Row, 'service' | 'track_id'>) => `${SERVICE[r.service]}:t:
 function artistId(svc: Service, a: { id?: string | null; name: string }): string {
   if (svc === 'sc') return a.id ? `sc:u:${a.id}` : `sc:n:${a.name}`
   if (svc === 'ya') return a.id ? `ya:a:${a.id}` : `ya:n:${a.name}`
+  if (svc === 'sp') return a.id ? `sp:a:${a.id}` : `sp:n:${a.name}`
   return a.id?.startsWith('UC') ? `yt:a:${a.id}` : `yt:n:${a.name}`
 }
 
 /** The artist's own id on the service, from the catalog's ("sc:u:123" → "123"). */
-const nativeArtist = (id: string) => /^(?:sc:u|ya:a|yt:a):(.+)$/.exec(id)?.[1]?.replace(/^undefined$/, '') || null
+const nativeArtist = (id: string) => /^(?:sc:u|ya:a|yt:a|sp:a):(.+)$/.exec(id)?.[1]?.replace(/^undefined$/, '') || null
 
 /** A cover in the size the site shows: the app keeps SoundCloud's 100 px and Yandex's 200 px ones. */
 function coverOf(svc: Service, url: string | null | undefined): string | null {
@@ -81,34 +82,65 @@ function coverOf(svc: Service, url: string | null | undefined): string | null {
 /** The track a row names: the one the site has met already, or one made of the row. */
 function put(r: Row): string {
   const id = idOf(r)
-  const known = tracks.get(id)
-  if (known) return putTrack({ ...known, live: r.live ?? known.live })
   const svc = SERVICE[r.service]
+  const known = tracks.get(id)
+  if (known) return putTrack({ ...known, live: svc === 'sp' ? false : (r.live ?? known.live) })
   const artists = (r.artists ?? []).filter((a) => a?.name).map((a) => ({ id: artistId(svc, a), name: a.name }))
+  const link =
+    r.link ??
+    (svc === 'sp'
+      ? `https://open.spotify.com/track/${r.track_id}`
+      : svc === 'ya'
+        ? r.album_id
+          ? `https://music.yandex.ru/album/${r.album_id}/track/${r.track_id}`
+          : `https://music.yandex.ru/track/${r.track_id}`
+        : svc === 'yt'
+          ? `https://music.youtube.com/watch?v=${r.track_id}`
+          : undefined)
   return putTrack({
     id,
     service: svc,
     title: r.title || tr('Без названия'),
-    artists,
+    artists: artists.length ? artists : svc === 'sp' ? [{ id: 'sp:n:Spotify', name: 'Spotify' }] : artists,
     duration: Math.round((r.duration_ms ?? 0) / 1000),
     cover: coverOf(svc, r.cover),
     color: colorFor(id),
-    link: r.link ?? undefined,
-    live: r.live ?? false,
+    link,
+    live: svc === 'sp' ? false : (r.live ?? false),
     // SoundCloud's ways to play it are asked for when it plays (services/soundcloud.ts stream).
     ...(svc === 'sc'
       ? { sc: { transcodings: [] } }
       : svc === 'ya'
         ? { ya: { trackId: r.track_id, albumId: r.album_id ?? undefined } }
-        : { yt: { videoId: r.track_id } }),
+        : svc === 'sp'
+          ? { sp: { id: r.track_id, uri: `spotify:track:${r.track_id}` } }
+          : { yt: { videoId: r.track_id } }),
   })
 }
 
 function rowOf(t: Track, liked: boolean): Row | null {
   const rowService = ROW_SERVICE[t.service]
   if (!rowService) return null
-  const trackId = t.service === 'sc' ? t.id.slice('sc:t:'.length) : t.service === 'ya' ? t.ya?.trackId : t.yt?.videoId
+  const trackId =
+    t.service === 'sc'
+      ? t.id.slice('sc:t:'.length)
+      : t.service === 'ya'
+        ? t.ya?.trackId
+        : t.service === 'sp'
+          ? (t.sp?.id ?? t.id.slice('sp:t:'.length))
+          : t.yt?.videoId
   if (!trackId || !TRACK_ID.test(trackId)) return null
+  const link =
+    t.link ??
+    (t.service === 'sp'
+      ? `https://open.spotify.com/track/${trackId}`
+      : t.service === 'ya'
+        ? t.ya?.albumId
+          ? `https://music.yandex.ru/album/${t.ya.albumId}/track/${trackId}`
+          : `https://music.yandex.ru/track/${trackId}`
+        : t.service === 'yt'
+          ? `https://music.youtube.com/watch?v=${trackId}`
+          : null)
   return {
     service: rowService,
     track_id: trackId,
@@ -119,8 +151,8 @@ function rowOf(t: Track, liked: boolean): Row | null {
     album_id: t.ya?.albumId ?? null,
     cover: t.cover ?? null,
     duration_ms: t.duration ? t.duration * 1000 : null,
-    link: t.link ?? null,
-    live: t.live ?? false,
+    link,
+    live: t.service === 'sp' ? false : (t.live ?? false),
   }
 }
 

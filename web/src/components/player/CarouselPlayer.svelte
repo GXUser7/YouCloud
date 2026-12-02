@@ -8,12 +8,12 @@
   import { serviceName, track } from '../../lib/catalog'
   import { fit } from '../../lib/fit'
   import { time } from '../../lib/format'
-  import { app, currentTrack, cycleRepeat, go, jump, player, remember, seek, startRadio, stored, toggle } from '../../lib/state.svelte'
+  import { app, currentTrack, go, jump, player, remember, seek, stored, toggle } from '../../lib/state.svelte'
   import Cover from '../Cover.svelte'
   import Icon from '../Icon.svelte'
   import Lyrics from '../Lyrics.svelte'
+  import PlayerBackdrop from '../PlayerBackdrop.svelte'
   import PlayerControls from '../PlayerControls.svelte'
-  import PlayerWave from '../PlayerWave.svelte'
   import TrackMenu from '../TrackMenu.svelte'
   import VolumeButton from '../VolumeButton.svelte'
   import WavyProgress from '../WavyProgress.svelte'
@@ -73,7 +73,7 @@
 </script>
 
 <div class="carousel" role="dialog" aria-label={tr('Сейчас играет')}>
-  {#if app.playerWave}<PlayerWave around={anchor} />{/if}
+  {#if app.playerWave || app.playerVideo}<PlayerBackdrop around={anchor} />{/if}
 
   <div class="top">
     <span class="overline">{player.wave ? tr('Моя волна') : tr('Играет из')} · {player.index + 1} / {player.queue.length}</span>
@@ -141,22 +141,9 @@
         <button class="xb toggle tonal" class:on={lyrics} onclick={flipLyrics} aria-pressed={lyrics} aria-label={tr('Текст')} title={lyrics ? tr('Скрыть текст') : tr('Показать текст')}>
           <span class="ic"><Icon name="lyrics" fill={lyrics} size={24} /></span>
         </button>
-        <button class="xb tonal" onclick={() => startRadio(t.id)} aria-label={tr('Радио по треку')} title={tr('Радио по треку')}>
-          <span class="ic"><Icon name="radio" size={24} /></span>
-        </button>
-        <button
-          class="xb toggle tonal"
-          class:on={player.repeat !== 'off'}
-          onclick={cycleRepeat}
-          aria-label={tr('Повтор')}
-          aria-pressed={player.repeat !== 'off'}
-          title={player.repeat === 'one' ? tr('Повтор трека') : player.repeat === 'all' ? tr('Повтор очереди') : tr('Повтор')}
-        >
-          {#key player.repeat === 'one'}<span class="ic swap"><Icon name={player.repeat === 'one' ? 'repeat_one' : 'repeat'} size={24} /></span>{/key}
-        </button>
         <VolumeButton xb align="end" />
       </div>
-      <TrackMenu id={t.id} large onleave={onclose} />
+      <TrackMenu id={t.id} large inPlayer onleave={onclose} />
     </div>
   </div>
 

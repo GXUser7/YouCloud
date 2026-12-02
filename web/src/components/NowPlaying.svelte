@@ -10,14 +10,14 @@
   import { tr } from '../lib/i18n.svelte'
   import { serviceName, track } from '../lib/catalog'
   import { showPlayingVariant } from '../lib/services/spotify'
-  import { app, currentTrack, cycleRepeat, go, jump, player, remember, seek, startRadio } from '../lib/state.svelte'
+  import { app, currentTrack, go, jump, player, remember, seek } from '../lib/state.svelte'
   import { time } from '../lib/format'
   import { queueWindow, revealNow } from '../lib/queueView'
   import Cover from './Cover.svelte'
   import Icon from './Icon.svelte'
   import Lyrics from './Lyrics.svelte'
+  import PlayerBackdrop from './PlayerBackdrop.svelte'
   import PlayerControls from './PlayerControls.svelte'
-  import PlayerWave from './PlayerWave.svelte'
   import ServiceGlyph from './ServiceGlyph.svelte'
   import Slider from './Slider.svelte'
   import TrackMenu from './TrackMenu.svelte'
@@ -114,7 +114,7 @@
   <ShapePlayer onclose={close} />
 {:else}
 <div class="np" role="dialog" aria-label={tr('Сейчас играет')}>
-  {#if app.playerWave}<PlayerWave around={artEl} />{/if}
+  {#if app.playerWave || app.playerVideo}<PlayerBackdrop around={artEl} />{/if}
 
   <header>
     <button class="icon-btn l glassy" onclick={close} aria-label={tr('Свернуть')}><Icon name="keyboard_arrow_down" size={30} /></button>
@@ -122,7 +122,7 @@
       <span class="overline">{player.wave ? tr('Моя волна') : tr('Играет из')}</span>
       <span class="ctx ellipsis">{player.wave ? tr('Яндекс Музыка') : player.context || serviceName(t.service)}</span>
     </div>
-    <TrackMenu id={t.id} large onleave={close} />
+    <TrackMenu id={t.id} large inPlayer onleave={close} />
   </header>
 
   <div class="stage" class:solo={shown === 'none'} class:swapped={!wide && shown !== 'none'}>
@@ -229,19 +229,6 @@
           >
             <span class="ic"><Icon name="lyrics" fill={shown === 'lyrics'} size={24} /></span>
           </button>
-          <button class="xb tonal" onclick={() => startRadio(t.id)} aria-label={tr('Радио по треку')} title={tr('Радио по треку')}>
-            <span class="ic"><Icon name="radio" size={24} /></span>
-          </button>
-          <button
-            class="xb toggle tonal"
-            class:on={player.repeat !== 'off'}
-            onclick={cycleRepeat}
-            aria-label={tr('Повтор')}
-            aria-pressed={player.repeat !== 'off'}
-            title={player.repeat === 'one' ? tr('Повтор трека') : player.repeat === 'all' ? tr('Повтор очереди') : tr('Повтор')}
-          >
-            {#key player.repeat === 'one'}<span class="ic swap"><Icon name={player.repeat === 'one' ? 'repeat_one' : 'repeat'} size={24} /></span>{/key}
-          </button>
           <VolumeButton xb align="end" />
         </div>
       </div>
@@ -257,7 +244,7 @@
             {#each list.ids as id, i (list.from + i + ':' + id)}
               {@const at = list.from + i}
               <div class:past={at < player.index} data-now={at === player.index ? '' : undefined}>
-                <TrackRow {id} list={player.queue} compact context={player.context} contextId={player.contextId} onplay={() => jump(at)} />
+                <TrackRow {id} list={player.queue} compact context={player.context} contextId={player.contextId} queueIndex={at} onplay={() => jump(at)} />
               </div>
             {/each}
             {#if player.index + 1 >= player.queue.length}
@@ -534,9 +521,10 @@
   }
 
   .queue {
+    position: relative;
     height: 100%;
     overflow-y: auto;
-    padding: 8px 4px;
+    padding: 8px 4px 40px;
     mask-image: linear-gradient(#000 88%, transparent);
   }
   .queue-head {

@@ -40,10 +40,12 @@
       <Icon name="play_arrow" fill size={20} />{tr('Слушать все')}
     </button>
   </div>
-  <div class="grid">
-    {#each section.tracks!.slice(0, limit) as id (id)}
-      <TrackRow {id} list={section.tracks!} context={section.title} contextId={'yt-home-' + i} compact />
-    {/each}
+  <div class="picks-box glass">
+    <div class="grid">
+      {#each section.tracks!.slice(0, limit) as id (id)}
+        <TrackRow {id} list={section.tracks!} context={section.title} contextId={'yt-home-' + i} compact />
+      {/each}
+    </div>
   </div>
 {/snippet}
 
@@ -83,6 +85,10 @@
 {/if}
 
 <style>
+  .picks-box {
+    border-radius: var(--r-2xl);
+    padding: 8px;
+  }
   /* On the page grid (app.css): --picks columns of rows, the grid's gap between them. */
   .grid {
     display: grid;

@@ -255,9 +255,18 @@ var errorPrefix = regexp.MustCompile(`^ERROR:\s*(\[youtube\]\s*[\w-]+:\s*)?`)
 // playlist (itags 233, 234), else a whole one with fair sound (93: 360p with 128 kbit/s AAC), else
 // the smallest. A broadcast's DASH is left out as yt-dlp leaves it out without --live-from-start.
 var (
-	fileArgs = []string{"-f", "bestaudio[protocol=https]/bestaudio", "--extractor-args", "youtube:skip=hls,dash"}
-	liveArgs = []string{"-f", "bestaudio[protocol^=m3u8]/234/233/93/worst[protocol^=m3u8]", "--extractor-args", "youtube:skip=dash"}
+	fileArgs      = []string{"-f", "bestaudio[protocol=https]/bestaudio", "--extractor-args", "youtube:skip=hls,dash"}
+	liveArgs      = []string{"-f", "bestaudio[protocol^=m3u8]/234/233/93/worst[protocol^=m3u8]", "--extractor-args", "youtube:skip=dash"}
+	videoFileArgs = []string{"-f", "bestvideo[height<=720][ext=mp4][vcodec^=avc1][protocol=https]/bestvideo[height<=720][ext=mp4][protocol=https]/bestvideo[height<=720][protocol=https]/best[height<=720][ext=mp4][protocol=https]/bestvideo[height<=720]/best[height<=720]", "--extractor-args", "youtube:skip=hls,dash"}
+	videoLiveArgs = []string{"-f", "best[height<=720][protocol^=m3u8]/95/94/93/best[protocol^=m3u8]", "--extractor-args", "youtube:skip=dash"}
 )
+
+func streamKey(videoID string, video bool) string {
+	if video {
+		return "v:" + videoID
+	}
+	return "a:" + videoID
+}
 
 // A broadcast asked for as a file: yt-dlp passes over its live formats, and none is left.
 var noFormats = regexp.MustCompile(`(?i)no video formats found|requested format is not available`)
@@ -279,7 +288,7 @@ func expiryOf(link string) int64 {
 
 var expirePath = regexp.MustCompile(`/expire/(\d+)`)
 
-func run(exe, videoID, cookies string, live bool) (Found, error) {
+func run(exe, videoID, cookies string, live, video bool) (Found, error) {
 	js, err := jsRuntime()
 	if err != nil {
 		return Found{}, err
@@ -288,9 +297,14 @@ func run(exe, videoID, cookies string, live bool) (Found, error) {
 		"--ignore-config", "--no-playlist", "--dump-json", "--no-warnings",
 		"--socket-timeout", "15",
 	}
-	if live {
+	switch {
+	case video && live:
+		args = append(args, videoLiveArgs...)
+	case video:
+		args = append(args, videoFileArgs...)
+	case live:
 		args = append(args, liveArgs...)
-	} else {
+	default:
 		args = append(args, fileArgs...)
 	}
 	args = append(args,
@@ -345,14 +359,14 @@ func run(exe, videoID, cookies string, live bool) (Found, error) {
 // runWith: signed out first; refused, again with the browser's sign-in, if it has one. [live]: the
 // site knows it for a broadcast. A video asked for as a file that has none is a broadcast the site
 // didn't know of: it is asked for again as one, and as one from then on.
-func runWith(exe, videoID string, cookies []cookie, live bool) (Found, error) {
+func runWith(exe, videoID string, cookies []cookie, live, video bool) (Found, error) {
 	attempt := func(file string) (Found, error) {
-		found, err := run(exe, videoID, file, live)
+		found, err := run(exe, videoID, file, live, video)
 		if err == nil || live || !noFormats.MatchString(err.Error()) {
 			return found, err
 		}
 		live = true
-		again, liveErr := run(exe, videoID, file, true)
+		again, liveErr := run(exe, videoID, file, true, video)
 		if liveErr == nil || !noFormats.MatchString(liveErr.Error()) {
 			return again, liveErr
 		}
@@ -397,30 +411,31 @@ type resolveFlight struct {
 }
 
 // resolve: a link kept while it has time left; otherwise a fresh one from yt-dlp. fresh: the kept
-// one wouldn't play, ask anew. live: the site knows the video for a broadcast.
-func resolve(videoID string, fresh, live bool, cookies []cookie) (Found, error) {
+// one wouldn't play, ask anew. live: the site knows the video for a broadcast; video: <= 720p video stream.
+func resolve(videoID string, fresh, live, video bool, cookies []cookie) (Found, error) {
 	if !videoIDPattern.MatchString(videoID) {
 		return Found{}, errNoID
 	}
+	key := streamKey(videoID, video)
 	foundMu.Lock()
 	if fresh {
-		delete(foundLinks, videoID)
+		delete(foundLinks, key)
 	}
-	if kept, ok := foundLinks[videoID]; ok && time.Until(time.UnixMilli(kept.Expire)) > 10*time.Minute {
+	if kept, ok := foundLinks[key]; ok && time.Until(time.UnixMilli(kept.Expire)) > 10*time.Minute {
 		foundMu.Unlock()
 		return kept, nil
 	}
-	f := inflight[videoID]
+	f := inflight[key]
 	if f == nil {
 		f = &resolveFlight{done: make(chan struct{})}
-		inflight[videoID] = f
+		inflight[key] = f
 		go func() {
-			f.found, f.err = resolveNow(videoID, live, cookies)
+			f.found, f.err = resolveNow(videoID, live, video, cookies)
 			foundMu.Lock()
 			if f.err == nil {
-				foundLinks[videoID] = f.found
+				foundLinks[key] = f.found
 			}
-			delete(inflight, videoID)
+			delete(inflight, key)
 			foundMu.Unlock()
 			close(f.done)
 		}()
@@ -430,12 +445,12 @@ func resolve(videoID string, fresh, live bool, cookies []cookie) (Found, error) 
 	return f.found, f.err
 }
 
-func resolveNow(videoID string, live bool, cookies []cookie) (Found, error) {
+func resolveNow(videoID string, live, video bool, cookies []cookie) (Found, error) {
 	exe, err := ensureYtdlp()
 	if err != nil {
 		return Found{}, fmt.Errorf("не удалось скачать yt-dlp: %w", err)
 	}
-	found, err := runWith(exe, videoID, cookies, live)
+	found, err := runWith(exe, videoID, cookies, live, video)
 	if err == nil {
 		return found, nil
 	}
@@ -454,5 +469,5 @@ func resolveNow(videoID string, live bool, cookies []cookie) (Found, error) {
 	if readState().SHA256 == before {
 		return Found{}, err
 	}
-	return runWith(exe, videoID, cookies, live)
+	return runWith(exe, videoID, cookies, live, video)
 }

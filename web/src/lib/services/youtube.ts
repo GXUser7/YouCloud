@@ -38,7 +38,7 @@ const fallbackCatalog: CatalogContext = defaultCatalog ?? {
   putArtist,
 }
 import { accounts } from '../accounts.svelte'
-import { extension, extensionCall, extensionHost, hostStream, hostStreams, mediaRelay } from '../extension'
+import { extension, extensionCall, extensionHost, hostStream, hostStreams, hostVideoStream, hostVideoStreams, mediaRelay } from '../extension'
 import { at, getText, HttpError, postJson, request } from '../net'
 import type { ArtistPage, ResultPage, SearchResult, SearchSection } from '../live'
 
@@ -863,9 +863,51 @@ export interface Playability {
   status: string
   reason: string
   audio: { url: string; mimeType: string; bitrate: number }[]
+  video: { url: string; mimeType: string; width: number; height: number; bitrate: number }[]
   /** A broadcast going on now: its sound is [hls], the HLS playlist. */
   live: boolean
   hls: string | null
+}
+
+export interface YtVideoSegment {
+  trackStartMs: number
+  videoStartMs: number
+  durationMs: number
+}
+
+export interface YtMusicVideo {
+  videoId: string
+  segments: YtVideoSegment[]
+  paired: boolean
+  itself?: boolean
+}
+
+const vrVideoStreams = new Map<string, { url: string; until: number }>()
+const videoStreams = new Map<string, { url: string; until: number; hls: boolean; bridge: boolean }>()
+
+/** Picks a smooth browser-playable video format around 480p–720p (avc1/vp9 preferred). */
+export function pickVideoFormat<T extends Record<string, any>>(formats: T[]): T | null {
+  const candidates = formats.filter((f) => {
+    const mime = String(f.mimeType ?? f.mime_type ?? '')
+    const hasVid = mime ? mime.startsWith('video/') : !!f.has_video
+    return hasVid && !f.targetDurationSec && !f.target_duration_sec
+  })
+  if (!candidates.length) return null
+  const rank = (f: Record<string, any>): number => {
+    const mime = String(f.mimeType ?? f.mime_type ?? '').toLowerCase()
+    const h = Number(f.height ?? 0)
+    const videoOnly = f.has_audio === false || (!f.has_audio && !mime.includes('mp4a'))
+    let score = 0
+    // H.264 MP4 plays with hardware decoding everywhere, VP9 WebM is second, AV1 last.
+    if (mime.includes('avc1') || mime.includes('video/mp4')) score += 400
+    else if (mime.includes('vp9') || mime.includes('video/webm')) score += 260
+    if (videoOnly) score += 80
+    if (h >= 360 && h <= 720) score += 200 + h
+    else if (h > 720 && h <= 1080) score += 120 + (1080 - h) * 0.1
+    else if (h > 0) score += Math.min(100, h * 0.1)
+    return score + Math.min(40, (Number(f.bitrate ?? 0) || 0) / 100_000)
+  }
+  return [...candidates].sort((a, b) => rank(b) - rank(a))[0] ?? null
 }
 
 /** Whether YouTube will hand this browser [videoId]'s sound without signing in, and where it is. */
@@ -876,6 +918,20 @@ export async function playability(videoId: string): Promise<Playability> {
     { ua: VR_UA, origin: null, referer: null },
   )
   const formats: any[] = at(answer, 'streamingData', 'adaptiveFormats') ?? []
+  const muxed: any[] = at(answer, 'streamingData', 'formats') ?? []
+  const video = [...formats, ...muxed]
+    .filter((f) => f.mimeType?.startsWith('video/') && f.url && !f.targetDurationSec)
+    .map((f) => ({
+      url: String(f.url),
+      mimeType: String(f.mimeType),
+      width: Number(f.width ?? 0),
+      height: Number(f.height ?? 0),
+      bitrate: Number(f.bitrate ?? 0),
+    }))
+  const pickedVideo = pickVideoFormat(video)
+  if (pickedVideo?.url) {
+    vrVideoStreams.set(videoId, { url: pickedVideo.url, until: expiryOf(pickedVideo.url) - 10 * 60_000 })
+  }
   return {
     status: at(answer, 'playabilityStatus', 'status') ?? 'UNKNOWN',
     reason: at(answer, 'playabilityStatus', 'reason') ?? '',
@@ -884,6 +940,7 @@ export async function playability(videoId: string): Promise<Playability> {
       .filter((f) => f.mimeType?.startsWith('audio/') && f.url && !f.targetDurationSec)
       .map((f) => ({ url: f.url, mimeType: f.mimeType, bitrate: f.bitrate }))
       .sort((a, b) => b.bitrate - a.bitrate),
+    video,
     live: !!at(answer, 'videoDetails', 'isLive'),
     hls: at(answer, 'streamingData', 'hlsManifestUrl') ?? null,
   }
@@ -1281,4 +1338,268 @@ export async function searchWebVideos(query: string): Promise<YtSong[]> {
     out.push({ videoId, title, artists, duration, views, kind: 'web' })
   }
   return out
+}
+
+// ---------------------------------------------------------------------------------- music videos
+
+const NOT_A_CLIP = [
+  'official audio',
+  'audio',
+  'lyric',
+  'lyrics',
+  'visualizer',
+  'visualiser',
+  'текст песни',
+  'слова',
+  'караоке',
+  'karaoke',
+  'instrumental',
+  'sped up',
+  'slowed',
+  'reverb',
+  'nightcore',
+  '8d',
+  '1 hour',
+  'час',
+  'remix',
+  'cover',
+  'кавер',
+  'live',
+  'концерт',
+]
+
+const normTitle = (s: string | undefined | null) =>
+  (s ?? '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
+
+function collectKey(node: unknown, key: string, out: any[] = []): any[] {
+  if (!node || typeof node !== 'object') return out
+  if (Array.isArray(node)) {
+    for (const x of node) collectKey(x, key, out)
+    return out
+  }
+  const obj = node as Record<string, unknown>
+  if (obj[key] && typeof obj[key] === 'object') out.push(obj[key])
+  for (const v of Object.values(obj)) collectKey(v, key, out)
+  return out
+}
+
+/** Parses YTM `next` payload for paired OMV/UGC counterpart and segmentMap. */
+export function parseMusicVideoFromNext(answer: unknown, videoId: string): YtMusicVideo | null {
+  const panels = collectKey(answer, 'playlistPanelVideoRenderer')
+  const self = panels.find((p) => p?.videoId === videoId)
+  const selfType = at(
+    self,
+    'navigationEndpoint',
+    'watchEndpoint',
+    'watchEndpointMusicSupportedConfigs',
+    'watchEndpointMusicConfig',
+    'musicVideoType',
+  )
+  if (selfType === 'MUSIC_VIDEO_TYPE_OMV' || selfType === 'MUSIC_VIDEO_TYPE_UGC') {
+    return { videoId, segments: [], paired: true, itself: true }
+  }
+  const wrappers = collectKey(answer, 'playlistPanelVideoWrapperRenderer')
+  const wrapper = wrappers.find((w) => at(w, 'primaryRenderer', 'playlistPanelVideoRenderer', 'videoId') === videoId)
+  if (!wrapper) return null
+  const cp = at(wrapper, 'counterpart', 0)
+  const cpId: string | undefined = at(cp, 'counterpartRenderer', 'playlistPanelVideoRenderer', 'videoId')
+  if (!cpId) return null
+  const rawSegments: any[] = at(cp, 'segmentMap', 'segment') ?? []
+  const segments: YtVideoSegment[] = []
+  for (const seg of rawSegments) {
+    const trackStartMs = Number(seg?.primaryVideoStartTimeMilliseconds)
+    const videoStartMs = Number(seg?.counterpartVideoStartTimeMilliseconds)
+    const durationMs = Number(seg?.durationMilliseconds)
+    if (Number.isFinite(trackStartMs) && Number.isFinite(videoStartMs) && Number.isFinite(durationMs)) {
+      segments.push({ trackStartMs, videoStartMs, durationMs })
+    }
+  }
+  return { videoId: cpId, segments, paired: true }
+}
+
+/** Parses YTM `search` (videos filter) payload for an official music video matching [title]. */
+export function parseOfficialVideoFromSearch(answer: unknown, title: string, durationSec: number): YtMusicVideo | null {
+  const wanted = normTitle(title)
+  if (!wanted) return null
+  const tabs = at(answer, 'contents', 'tabbedSearchResultsRenderer', 'tabs', 0, 'tabRenderer', 'content', 'sectionListRenderer', 'contents') ?? []
+  for (const section of tabs) {
+    for (const item of at(section, 'musicShelfRenderer', 'contents') ?? []) {
+      const row = item?.musicResponsiveListItemRenderer
+      if (!row) continue
+      const videoId: string | undefined =
+        at(row, 'playlistItemData', 'videoId') ??
+        at(row, 'overlay', 'musicItemThumbnailOverlayRenderer', 'content', 'musicPlayButtonRenderer', 'playNavigationEndpoint', 'watchEndpoint', 'videoId')
+      if (!videoId) continue
+      const mvType = at(
+        row,
+        'overlay',
+        'musicItemThumbnailOverlayRenderer',
+        'content',
+        'musicPlayButtonRenderer',
+        'playNavigationEndpoint',
+        'watchEndpoint',
+        'watchEndpointMusicSupportedConfigs',
+        'watchEndpointMusicConfig',
+        'musicVideoType',
+      )
+      if (mvType !== 'MUSIC_VIDEO_TYPE_OMV') continue
+      const titleRuns: { text?: string }[] = at(row, 'flexColumns', 0, 'musicResponsiveListItemFlexColumnRenderer', 'text', 'runs') ?? []
+      const videoTitle = normTitle(titleRuns.map((r) => r.text ?? '').join(''))
+      if (!videoTitle.includes(wanted)) continue
+      if (NOT_A_CLIP.some((bad) => videoTitle.includes(bad))) continue
+      const bylineRuns: { text?: string }[] = at(row, 'flexColumns', 1, 'musicResponsiveListItemFlexColumnRenderer', 'text', 'runs') ?? []
+      const byline = bylineRuns.map((r) => r.text ?? '').join('')
+      const durMatch = byline.match(/(?:(\d+):)?(\d{1,2}):(\d{2})\s*$/)
+      const length = durMatch ? Number(durMatch[1] || 0) * 3600 + Number(durMatch[2]) * 60 + Number(durMatch[3]) : 0
+      if (durationSec > 0 && length > 0 && (length < durationSec - 30 || length > durationSec + 90)) continue
+      return { videoId, segments: [], paired: false }
+    }
+  }
+  return null
+}
+
+async function counterpartVideo(videoId: string): Promise<YtMusicVideo | null> {
+  if (!visitor) void visitorData()
+  const headers: Record<string, string> = { 'x-origin': ORIGIN }
+  if (visitor) headers['x-goog-visitor-id'] = visitor
+  try {
+    const answer = await postJson(
+      `${API}next?prettyPrint=false`,
+      {
+        videoId,
+        enablePersistentPlaylistPanel: true,
+        context: { client: { clientName: 'WEB_REMIX', clientVersion: clientVersion(), hl: i18n.lang }, user: {} },
+      },
+      { headers, session: accounts.yt ? sessionMode : undefined },
+    )
+    return parseMusicVideoFromNext(answer, videoId)
+  } catch {
+    return null
+  }
+}
+
+async function officialVideo(title: string, artist: string | undefined, durationSec: number): Promise<YtMusicVideo | null> {
+  const wanted = normTitle(title)
+  if (!wanted) return null
+  if (!visitor) void visitorData()
+  const headers: Record<string, string> = { 'x-origin': ORIGIN }
+  if (visitor) headers['x-goog-visitor-id'] = visitor
+  try {
+    const q = [artist, title].filter(Boolean).join(' ').trim()
+    const answer = await postJson(
+      `${API}search?prettyPrint=false`,
+      {
+        query: q,
+        params: FILTER_VIDEOS,
+        context: { client: { clientName: 'WEB_REMIX', clientVersion: clientVersion(), hl: i18n.lang }, user: {} },
+      },
+      { headers },
+    )
+    return parseOfficialVideoFromSearch(answer, title, durationSec)
+  } catch {
+    return null
+  }
+}
+
+/** Finds paired music video (with segment map) or official clip via search, like Android YouTubeMusic.musicVideo. */
+export async function musicVideo(
+  videoId: string | null | undefined,
+  title: string,
+  artist: string | undefined,
+  durationSec: number,
+): Promise<YtMusicVideo | null> {
+  if (videoId) {
+    const cp = await counterpartVideo(videoId)
+    if (cp) return cp
+  }
+  return officialVideo(title, artist, durationSec)
+}
+
+/** Resolves a silent-playable video URL (MP4/WebM or live HLS) without interrupting audio playback. */
+export async function videoStream(videoId: string, live = false): Promise<{ url: string; hls: boolean; bridge: boolean } | null> {
+  const kept = videoStreams.get(videoId)
+  if (kept && kept.until > Date.now()) {
+    if (kept.hls && !mediaRelay()) return null
+    return { url: kept.url, hls: kept.hls, bridge: kept.bridge }
+  }
+  if ((await extension()) && (await hostVideoStreams())) {
+    try {
+      const found = await hostVideoStream(videoId, live)
+      if (found?.url) {
+        const hls = !!found.live || isHls(found.url)
+        if (!hls || mediaRelay()) {
+          const until = Math.min(found.expire || expiryOf(found.url), expiryOf(found.url)) - 10 * 60_000
+          const out = { url: found.url, hls, bridge: hls }
+          videoStreams.set(videoId, { ...out, until })
+          return out
+        }
+      }
+    } catch {
+      // fall back to direct Innertube clients below
+    }
+  }
+  if (!live) {
+    const cachedVr = vrVideoStreams.get(videoId)
+    if (cachedVr && cachedVr.until > Date.now()) {
+      const out = { url: cachedVr.url, hls: false, bridge: false }
+      videoStreams.set(videoId, { ...out, until: cachedVr.until })
+      return out
+    }
+  }
+  try {
+    const vr = await playability(videoId)
+    if (vr.status === 'OK') {
+      if (live && vr.live && vr.hls) {
+        if (!mediaRelay()) return null
+        const url = await unscrambled(vr.hls)
+        const out = { url, hls: true, bridge: true }
+        videoStreams.set(videoId, { ...out, until: expiryOf(url) - 10 * 60_000 })
+        return out
+      }
+      if (!live && vr.video.length) {
+        const picked = pickVideoFormat(vr.video)
+        if (picked?.url) {
+          const out = { url: picked.url, hls: false, bridge: false }
+          videoStreams.set(videoId, { ...out, until: expiryOf(picked.url) - 10 * 60_000 })
+          return out
+        }
+      }
+    }
+  } catch {
+    // try signed-in clients when extension is available
+  }
+  if (!(await extension())) return null
+  try {
+    const client = await ytPlayer()
+    for (const name of SIGNED_IN_CLIENTS) {
+      try {
+        const info: any = await client.getBasicInfo(videoId, { client: name })
+        if (info.playability_status?.status !== 'OK') continue
+        if ((live || info.basic_info?.is_live) && info.streaming_data?.hls_manifest_url) {
+          if (!mediaRelay()) continue
+          const url = await unscrambled(info.streaming_data.hls_manifest_url)
+          const out = { url, hls: true, bridge: true }
+          videoStreams.set(videoId, { ...out, until: expiryOf(url) - 10 * 60_000 })
+          return out
+        }
+        const formats = [
+          ...((info.streaming_data?.adaptive_formats ?? []) as any[]),
+          ...((info.streaming_data?.formats ?? []) as any[]),
+        ].filter(reachable)
+        const picked = pickVideoFormat(formats)
+        if (!picked) continue
+        const url = await picked.decipher(client.session.player)
+        if (url) {
+          const out = { url, hls: false, bridge: false }
+          videoStreams.set(videoId, { ...out, until: expiryOf(url) - 10 * 60_000 })
+          return out
+        }
+      } catch {
+        // try next client
+      }
+    }
+  } catch {
+    // no playable video stream available
+  }
+  return null
 }

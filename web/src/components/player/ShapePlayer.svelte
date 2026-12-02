@@ -15,7 +15,6 @@
   import {
     app,
     currentTrack,
-    cycleRepeat,
     dislike,
     go,
     isLiked,
@@ -25,8 +24,8 @@
     player,
     prev,
     remember,
+    removeFromQueue,
     seek,
-    startRadio,
     stored,
     toggle,
     toggleShuffle,
@@ -35,7 +34,7 @@
   import Icon from '../Icon.svelte'
   import LoadingIndicator from '../LoadingIndicator.svelte'
   import Lyrics from '../Lyrics.svelte'
-  import PlayerWave from '../PlayerWave.svelte'
+  import PlayerBackdrop from '../PlayerBackdrop.svelte'
   import ServiceGlyph from '../ServiceGlyph.svelte'
   import TrackMenu from '../TrackMenu.svelte'
   import VolumeButton from '../VolumeButton.svelte'
@@ -63,9 +62,9 @@
   const SUN = shapePath('sunny')
   const ROUND = shapePath('circle', 0.9)
   const QUEUE_SHAPES: ShapeName[] = ['cookie9', 'sunny', 'flower', 'clover4', 'pentagon', 'cookie12']
-  const QUEUE_CLIPS = QUEUE_SHAPES.map(clipPolygon)
+  const QUEUE_CLIPS = QUEUE_SHAPES.map((s) => clipPolygon(s))
   const NEXT_CLIP = clipPolygon('softBurst')
-  const DECOR = (['sunny', 'softBurst', 'clover4', 'cookie6'] as ShapeName[]).map(clipPolygon)
+  const DECOR = (['sunny', 'softBurst', 'clover4', 'cookie6'] as ShapeName[]).map((s) => clipPolygon(s))
 
   // The ring, in a box 1000 across: the part played a wave going round, the rest a thin track.
   const C = 500
@@ -120,6 +119,7 @@
   }
 
   let burst = $state(0)
+  let videoActive = $state(false)
   function heart() {
     if (!liked) burst++
     like(t.id)
@@ -132,12 +132,13 @@
 </script>
 
 <div class="shape" class:playing={player.playing} role="dialog" aria-label={tr('Сейчас играет')}>
-  {#if app.playerWave}
-    <div class="bg"><PlayerWave around={dial} /></div>
-  {:else}
+  {#if !app.playerWave && !videoActive}
     <div class="decor" aria-hidden="true">
       {#each DECOR as clip, i (i)}<span class="f f{i}" style:clip-path={clip}></span>{/each}
     </div>
+  {/if}
+  {#if app.playerWave || app.playerVideo}
+    <div class="bg"><PlayerBackdrop around={dial} onvideo={(v) => (videoActive = v)} /></div>
   {/if}
 
   <div class="top">
@@ -224,16 +225,27 @@
           <div class="shapes">
             {#each played as p (p.at + ':' + p.id)}
               {@const q = track(p.id)}
-              <button class="shp past" onclick={() => jump(p.at)} title="{q.title} — {q.artists.map((a) => a.name).join(', ')}" aria-label={tr('Включить: %s', q.title)}>
-                <span class="shp-art" style:clip-path={QUEUE_CLIPS[(p.at + 5) % QUEUE_CLIPS.length]}><Cover seed={q.id} color={q.color} src={q.cover} /></span>
-              </button>
+              <div class="shp-wrap past">
+                <button class="shp" onclick={() => jump(p.at)} title="{q.title} — {q.artists.map((a) => a.name).join(', ')}" aria-label={tr('Включить: %s', q.title)}>
+                  <span class="shp-art" style:clip-path={QUEUE_CLIPS[(p.at + 5) % QUEUE_CLIPS.length]}><Cover seed={q.id} color={q.color} src={q.cover} /></span>
+                </button>
+                <button class="shp-rm" onclick={() => removeFromQueue(p.at)} aria-label={tr('Убрать из очереди')} title={tr('Убрать из очереди')}>
+                  <Icon name="close" size={14} />
+                </button>
+              </div>
             {/each}
             {#if played.length && upcoming.length}<span class="here" aria-hidden="true"></span>{/if}
             {#each upcoming as id, i (player.index + 1 + i + ':' + id)}
               {@const q = track(id)}
-              <button class="shp" onclick={() => jump(player.index + 1 + i)} title="{q.title} — {q.artists.map((a) => a.name).join(', ')}" aria-label={tr('Включить: %s', q.title)}>
-                <span class="shp-art" style:clip-path={QUEUE_CLIPS[i % QUEUE_CLIPS.length]}><Cover seed={q.id} color={q.color} src={q.cover} /></span>
-              </button>
+              {@const at = player.index + 1 + i}
+              <div class="shp-wrap">
+                <button class="shp" onclick={() => jump(at)} title="{q.title} — {q.artists.map((a) => a.name).join(', ')}" aria-label={tr('Включить: %s', q.title)}>
+                  <span class="shp-art" style:clip-path={QUEUE_CLIPS[i % QUEUE_CLIPS.length]}><Cover seed={q.id} color={q.color} src={q.cover} /></span>
+                </button>
+                <button class="shp-rm" onclick={() => removeFromQueue(at)} aria-label={tr('Убрать из очереди')} title={tr('Убрать из очереди')}>
+                  <Icon name="close" size={14} />
+                </button>
+              </div>
             {:else}
               <p class="muted">{player.radio ? tr('Радио подбирает следующие треки…') : tr('Дальше ничего нет — включи радио по треку.')}</p>
             {/each}
@@ -277,21 +289,12 @@
         {/if}
       </button>
       <div class="pills">
-        <button class="pill-btn" class:on={side === 'lyrics'} onclick={() => show('lyrics')} aria-pressed={side === 'lyrics'} aria-label={tr('Текст')} title={tr('Текст')}><Icon name="lyrics" fill={side === 'lyrics'} size={20} /><span class="hide-s">{tr('Текст')}</span></button>
-        <button class="pill-btn round" class:on={side === 'queue'} onclick={() => show('queue')} aria-pressed={side === 'queue'} aria-label={tr('Очередь')} title={tr('Очередь')}><Icon name="queue_music" size={20} /></button>
-        <button class="pill-btn round" onclick={() => startRadio(t.id)} aria-label={tr('Радио по треку')} title={tr('Радио по треку')}><Icon name="radio" size={20} /></button>
-        <button
-          class="pill-btn round"
-          class:on={player.repeat !== 'off'}
-          onclick={cycleRepeat}
-          aria-pressed={player.repeat !== 'off'}
-          aria-label={tr('Повтор')}
-          title={player.repeat === 'one' ? tr('Повтор трека') : player.repeat === 'all' ? tr('Повтор очереди') : tr('Повтор')}
-        >
-          <Icon name={player.repeat === 'one' ? 'repeat_one' : 'repeat'} size={20} />
-        </button>
+        <div class="seg-pair" role="group" aria-label={tr('Боковая панель')}>
+          <button class="pill-btn pair-start" class:on={side === 'lyrics'} onclick={() => show('lyrics')} aria-pressed={side === 'lyrics'} aria-label={tr('Текст')} title={tr('Текст')}><Icon name="lyrics" fill={side === 'lyrics'} size={20} /><span class="hide-s">{tr('Текст')}</span></button>
+          <button class="pill-btn pair-end" class:on={side === 'queue'} onclick={() => show('queue')} aria-pressed={side === 'queue'} aria-label={tr('Очередь')} title={tr('Очередь')}><Icon name="queue_music" size={20} /></button>
+        </div>
         <VolumeButton align="end" size={20} />
-        <TrackMenu id={t.id} large onleave={onclose} />
+        <TrackMenu id={t.id} large inPlayer onleave={onclose} />
       </div>
     </div>
   </div>
@@ -393,7 +396,8 @@
     display: flex;
     flex-direction: column;
     align-items: center;
-    padding-top: calc(16 * var(--unit));
+    justify-content: center;
+    padding-top: calc(8 * var(--unit));
   }
   .top .overline {
     font-size: 11px;
@@ -408,9 +412,9 @@
     min-height: 0;
     display: grid;
     grid-template-columns: minmax(0, 540fr) minmax(0, 596fr);
-    align-items: start;
+    align-items: center;
     gap: calc(40 * var(--unit));
-    padding: calc(16 * var(--unit)) calc(44 * var(--unit)) 0 calc(60 * var(--unit));
+    padding: 0 calc(44 * var(--unit)) 0 calc(60 * var(--unit));
   }
 
   /* The dial: the cookie, its glow, the ring. */
@@ -539,7 +543,6 @@
     min-width: 0;
     min-height: 0;
     height: calc(498 * var(--unit));
-    margin-top: calc(12 * var(--unit));
     display: grid;
     grid-template-rows: auto auto auto minmax(0, 1fr) auto;
   }
@@ -634,17 +637,30 @@
   .shapes {
     min-height: 0;
     height: 100%;
-    overflow-y: auto;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
     display: flex;
     align-items: center;
-    flex-wrap: wrap;
-    gap: 14px;
-    padding: 6px;
+    flex-wrap: nowrap;
+    gap: clamp(10px, calc(12 * var(--unit)), 16px);
+    padding: 10px 18px 10px 6px;
+    mask-image: linear-gradient(90deg, #000 calc(100% - 22px), transparent);
+    -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 22px), transparent);
+  }
+  .shapes::-webkit-scrollbar {
+    display: none;
+  }
+  .shp-wrap {
+    position: relative;
+    flex: none;
+    transition: opacity 150ms;
   }
   .shp {
-    width: clamp(56px, 9vh, 84px);
+    position: relative;
+    display: block;
+    width: clamp(50px, calc(64 * var(--unit)), 74px);
     aspect-ratio: 1;
-    border-radius: 50%;
     transition: transform var(--d-fast) var(--spring-fast);
   }
   .shp:hover {
@@ -653,20 +669,45 @@
   .shp:active {
     transform: scale(0.94);
   }
-  /* Played already: quieter, and set apart from what comes by a dot where the track playing is. */
-  .shp.past {
-    opacity: 0.5;
+  .shp-rm {
+    position: absolute;
+    top: -4px;
+    right: -4px;
+    width: 22px;
+    height: 22px;
+    display: grid;
+    place-items: center;
+    border-radius: 50%;
+    background: color-mix(in oklab, var(--surface-container-highest) 92%, transparent);
+    color: var(--on-surface);
+    opacity: 0;
+    transform: scale(0.75);
+    transition: opacity 160ms var(--ease-emph), transform var(--d-fast) var(--spring-fast), background-color 150ms;
   }
-  .shp.past:hover,
-  .shp.past:focus-visible {
+  .shp-wrap:hover .shp-rm,
+  .shp-wrap:focus-within .shp-rm {
+    opacity: 1;
+    transform: none;
+  }
+  .shp-rm:hover {
+    background: var(--primary);
+    color: var(--on-primary);
+  }
+  /* Played already: quieter, and set apart from what comes by a pill where the track playing is. */
+  .shp-wrap.past {
+    opacity: 0.55;
+  }
+  .shp-wrap.past:hover,
+  .shp-wrap.past:focus-within {
     opacity: 1;
   }
   .here {
-    width: 8px;
-    height: 8px;
+    width: 4px;
+    height: clamp(20px, calc(28 * var(--unit)), 32px);
     flex: none;
-    border-radius: 50%;
+    border-radius: 999px;
     background: var(--primary);
+    opacity: 0.72;
   }
   .bg {
     position: absolute;
@@ -877,11 +918,20 @@
     font-weight: 800;
     background: color-mix(in oklab, var(--on-surface) 10%, transparent);
     color: var(--on-surface);
-    transition: background-color 250ms var(--ease-emph), color 250ms var(--ease-emph);
+    transition: background-color 250ms var(--ease-emph), color 250ms var(--ease-emph), border-radius var(--d-fast) var(--spring-fast);
   }
-  .pill-btn.round {
+  .seg-pair {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+  .pill-btn.pair-start {
+    border-radius: 24px 8px 8px 24px;
+  }
+  .pill-btn.pair-end {
     width: 44px;
     padding: 0;
+    border-radius: 8px 24px 24px 8px;
   }
   .pill-btn:hover {
     background: color-mix(in oklab, var(--on-surface) 15%, transparent);
@@ -893,6 +943,12 @@
     border-radius: 16px;
     background: var(--primary);
     color: var(--on-primary);
+  }
+  .pill-btn.pair-start.on {
+    border-radius: 24px 10px 10px 24px;
+  }
+  .pill-btn.pair-end.on {
+    border-radius: 10px 24px 24px 10px;
   }
 
   @media (max-width: 1100px) {
@@ -910,6 +966,7 @@
     }
     .main {
       grid-template-columns: minmax(0, 1fr);
+      align-items: start;
       overflow-y: auto;
       gap: 24px;
       padding: 12px 20px 24px;

@@ -29,7 +29,7 @@
   <LibraryShelves lib={home.lib} />
   {#each sections.filter((x) => x.sets.length && x !== lead) as section (section.title)}
     <Shelf title={section.title}>
-      {#each section.sets as id (id)}<SetCard {id} size={180} />{/each}
+      {#each section.sets as id (id)}<SetCard {id} size={184} />{/each}
     </Shelf>
   {/each}
   {#if !sections.length}

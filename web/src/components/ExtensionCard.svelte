@@ -42,6 +42,7 @@
   // Before 0.5 the extension had no key of its own: the new one comes in beside it, not over it.
   const keyless = $derived(!!version && outdated(version) && version.startsWith('0.4'))
   const shown = $derived(version !== undefined && (always || !version || update))
+  const ready = $derived(!!version && !update)
 
   async function copyPage() {
     try {
@@ -54,16 +55,21 @@
 </script>
 
 {#if shown}
-  <section class="ext glass rise" class:done={version && !update}>
+  <section class="ext glass rise" class:done={ready}>
     <div class="head">
-      <svg class="mark" viewBox="0 0 100 100" aria-hidden="true"><path d={shapePath('cookie9')} /></svg>
-      <span class="mark-icon"><Icon name="extension" fill size={34} /></span>
+      <div class="badge" aria-hidden="true">
+        <svg class="mark" viewBox="0 0 100 100"><path d={shapePath('cookie9')} /></svg>
+        <span class="mark-icon"><Icon name="extension" fill size={ready ? 24 : 32} /></span>
+      </div>
       <div class="text">
         {#if builtIn}
           <h2 class="headline">{tr('Встроено в Masaki')}</h2>
           <p class="muted">{tr('Masaki сам ходит в Яндекс и YouTube с твоего IP и входит в сервисы своими вкладками — расширение не нужно.')}</p>
-        {:else if version && !update}
-          <h2 class="headline">{tr('Расширение %s подключено', version ?? '')}</h2>
+        {:else if ready}
+          <div class="title-row">
+            <h2 class="headline">{tr('Расширение %s подключено', version ?? '')}</h2>
+            <span class="ver">{tr('Подключён')}</span>
+          </div>
           <p class="muted">{tr('Яндекс и YouTube идут с твоего IP. Последняя версия — %s.', LATEST_EXTENSION)}</p>
         {:else if update}
           <h2 class="headline">{tr('Обнови расширение')}</h2>
@@ -73,9 +79,11 @@
           <p class="muted">{why}</p>
         {/if}
       </div>
-      {#if !builtIn}<a class="btn {version && !update ? 'tonal' : 'filled large'}" href={EXTENSION_ZIP_URL} download="youcloud-extension.zip" onclick={() => (downloaded = true)}>
-        <Icon name="download" size={22} />{version && !update ? tr('Скачать снова') : tr('Скачать')}
-      </a>{/if}
+      {#if !builtIn}
+        <a class="btn {ready ? 'tonal small' : 'filled large'} action" href={EXTENSION_ZIP_URL} download="youcloud-extension.zip" onclick={() => (downloaded = true)}>
+          <Icon name="download" size={ready ? 18 : 22} />{ready ? tr('Скачать снова') : tr('Скачать')}
+        </a>
+      {/if}
     </div>
 
     {#if !version || update}
@@ -116,21 +124,35 @@
   .ext {
     margin-top: var(--ext-gap, var(--gap, 24px));
     border-radius: var(--r-2xl);
-    padding: 24px 28px;
+    padding: 22px 24px;
     display: flex;
     flex-direction: column;
-    gap: 18px;
+    gap: 16px;
+  }
+  .ext.done {
+    padding: 16px 20px;
+    gap: 12px;
   }
   .head {
     display: flex;
     align-items: center;
-    gap: 22px;
+    gap: 18px;
+  }
+  .badge {
     position: relative;
+    width: 76px;
+    height: 76px;
+    flex: none;
+    display: grid;
+    place-items: center;
+  }
+  .done .badge {
+    width: 52px;
+    height: 52px;
   }
   .mark {
-    width: 84px;
-    height: 84px;
-    flex: none;
+    width: 100%;
+    height: 100%;
     animation: turn 24s linear infinite;
   }
   .mark path {
@@ -142,8 +164,7 @@
   }
   .mark-icon {
     position: absolute;
-    left: 0;
-    width: 84px;
+    inset: 0;
     display: grid;
     place-items: center;
     color: var(--on-primary-container);
@@ -160,17 +181,46 @@
     flex: 1;
     min-width: 0;
   }
+  .title-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 2px;
+  }
   h2 {
-    font-size: 24px;
+    font-size: 22px;
     margin-bottom: 4px;
   }
+  .done h2 {
+    font-size: 18px;
+    margin-bottom: 0;
+  }
+  .done p {
+    font-size: 13.5px;
+  }
+  .ver {
+    display: inline-flex;
+    align-items: center;
+    height: 24px;
+    padding: 0 10px;
+    border-radius: var(--r-full);
+    background: color-mix(in oklab, var(--primary) 18%, transparent);
+    color: var(--primary);
+    font-size: 11.5px;
+    font-weight: 700;
+  }
+  .action {
+    flex: none;
+  }
+  /* Horizontal M3E segmented group (24/8/4). */
   .steps {
     list-style: none;
     margin: 0;
     padding: 0;
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 10px;
+    gap: 4px;
   }
   .steps li {
     display: flex;
@@ -178,23 +228,29 @@
     align-items: flex-start;
     gap: 10px;
     padding: 16px;
-    border-radius: var(--r-xl);
+    border-radius: var(--r-xs);
     background: color-mix(in oklab, var(--on-surface) 6%, transparent);
-    font-size: 14px;
+    font-size: 13.5px;
     line-height: 1.45;
     transition: background-color 300ms var(--ease-emph);
   }
+  .steps li:first-child {
+    border-radius: var(--r-xl) var(--r-xs) var(--r-xs) var(--r-xl);
+  }
+  .steps li:last-child {
+    border-radius: var(--r-xs) var(--r-xl) var(--r-xl) var(--r-xs);
+  }
   .steps li.on {
     background: color-mix(in oklab, var(--primary) 16%, transparent);
-    border-radius: var(--r-l);
   }
   .steps .n {
-    width: 32px;
-    height: 32px;
+    width: 30px;
+    height: 30px;
     border-radius: 50%;
     display: grid;
     place-items: center;
     font-weight: 800;
+    font-size: 13px;
     background: var(--secondary-container);
     color: var(--on-secondary-container);
   }
@@ -217,7 +273,7 @@
     display: flex;
     align-items: center;
     gap: 10px;
-    font-size: 13.5px;
+    font-size: 13px;
     color: var(--on-surface-variant);
     margin: 0;
   }
@@ -227,6 +283,30 @@
   @media (max-width: 900px) {
     .steps {
       grid-template-columns: minmax(0, 1fr);
+    }
+    .steps li:first-child {
+      border-radius: var(--r-xl) var(--r-xl) var(--r-xs) var(--r-xs);
+    }
+    .steps li:last-child {
+      border-radius: var(--r-xs) var(--r-xs) var(--r-xl) var(--r-xl);
+    }
+  }
+  @media (max-width: 600px) {
+    .head {
+      flex-wrap: wrap;
+      align-items: flex-start;
+      gap: 14px;
+    }
+    .badge {
+      width: 52px;
+      height: 52px;
+    }
+    .text {
+      flex: 1 1 calc(100% - 70px);
+    }
+    .action {
+      width: 100%;
+      justify-content: center;
     }
   }
 </style>

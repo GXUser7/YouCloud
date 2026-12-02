@@ -131,7 +131,11 @@ export function putYaTrack(t: YaTrack, cat: CatalogContext = fallbackCatalog): s
     explicit: t.contentWarning === 'explicit',
     link: album ? `https://music.yandex.ru/album/${album.id}/track/${trackId}` : `https://music.yandex.ru/track/${trackId}`,
     playable: t.available !== false,
-    ya: { trackId, albumId: album ? String(album.id) : undefined, ugc: t.trackSource === 'UGC' || undefined },
+    ya: {
+      trackId,
+      albumId: album ? String(album.id) : undefined,
+      ugc: t.trackSource === 'UGC' || undefined,
+    },
   })
 }
 
@@ -583,4 +587,85 @@ export async function trackByKey(key: string): Promise<string | null> {
 export async function searchTracks(text: string): Promise<{ title: string; artists: { name: string }[] }[]> {
   const r = await yaGet<{ tracks?: { results: YaTrack[] } }>('search', { text, type: 'track', page: 0 })
   return (r.tracks?.results ?? []).map((t) => ({ title: t.title, artists: t.artists ?? [] }))
+}
+
+// ---------------------------------------------------------------------------------- video & clips
+
+export interface YaClip {
+  id?: number
+  title?: string
+  duration?: number
+  cover?: { uri?: string; videoUrl?: string }
+}
+
+/** Walks an `artists/{id}/blocks/artist-clips` answer and extracts unique `clip` objects. */
+export function yandexClipsIn(json: unknown): YaClip[] {
+  const found: YaClip[] = []
+  const seen = new Set<string | number>()
+  const walk = (node: unknown) => {
+    if (!node || typeof node !== 'object') return
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item)
+      return
+    }
+    for (const [k, v] of Object.entries(node)) {
+      if (k === 'clip' && v && typeof v === 'object' && !Array.isArray(v)) {
+        const clip = v as YaClip
+        const key = clip.id ?? clip.cover?.videoUrl ?? clip.title ?? found.length
+        if (!seen.has(key)) {
+          seen.add(key)
+          found.push(clip)
+        }
+      } else {
+        walk(v)
+      }
+    }
+  }
+  walk(json)
+  return found
+}
+
+const comparableTitle = (s: string | undefined | null) =>
+  (s ?? '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
+
+const artistClipsCache = new Map<string, YaClip[]>()
+
+export interface YaTrackVideo {
+  url: string
+  vertical: boolean
+  source: 'yandex-clip'
+}
+
+/** Yandex's 10s horizontal artist-clip loop for [t] (vertical 9:16 videoshots are skipped). */
+export async function trackVideo(t: Track): Promise<YaTrackVideo | null> {
+  if (!t.ya) return null
+  let artistIdRaw = t.artists.find((a) => a.id.startsWith('ya:a:'))?.id.slice('ya:a:'.length)
+  if (!artistIdRaw) {
+    try {
+      const list = await yaPostForm<YaTrack[]>('tracks', { 'track-ids': trackKey(t) })
+      const raw = list?.[0]?.artists?.[0]?.id
+      if (raw != null) artistIdRaw = String(raw)
+    } catch {
+      artistIdRaw = undefined
+    }
+  }
+  if (!artistIdRaw) return null
+  let clips = artistClipsCache.get(artistIdRaw)
+  if (!clips) {
+    try {
+      const raw = await yaGet(`artists/${artistIdRaw}/blocks/artist-clips`)
+      clips = yandexClipsIn(raw)
+      if (artistClipsCache.size > 60) artistClipsCache.clear()
+      artistClipsCache.set(artistIdRaw, clips)
+    } catch {
+      clips = []
+    }
+  }
+  const wanted = comparableTitle(t.title)
+  if (!wanted) return null
+  const clip = clips.find((c) => {
+    const title = comparableTitle(c.title)
+    return title && (title === wanted || title.startsWith(`${wanted} `)) && !!c.cover?.videoUrl
+  })
+  return clip?.cover?.videoUrl ? { url: clip.cover.videoUrl, vertical: false, source: 'yandex-clip' } : null
 }

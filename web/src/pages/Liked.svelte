@@ -1,15 +1,17 @@
 <script lang="ts">
   // «Любимое» of the YouCloud account: every track liked in the app — and so downloaded on the
-  // phone — or here, from all three services, the latest first; the same list the app shows,
+  // phone — or here, from all four services, the latest first; the same list the app shows,
   // without the files that only the phone has.
   import { tr } from '../lib/i18n.svelte'
-  import { SERVICES, track, type Service } from '../lib/catalog'
+  import { artistNames, SERVICES, track, type Service } from '../lib/catalog'
   import { favorites, retry } from '../lib/favorites.svelte'
   import { totalMinutes, tracksCount } from '../lib/format'
+  import { shapePath } from '../lib/shapes'
   import { social } from '../lib/social.svelte'
   import { app, player, playQueue, toggle } from '../lib/state.svelte'
   import AccountForm from '../components/AccountForm.svelte'
   import ButtonGroup from '../components/ButtonGroup.svelte'
+  import Icon from '../components/Icon.svelte'
   import LikedArt from '../components/LikedArt.svelte'
   import Loading from '../components/Loading.svelte'
   import PlaybackActions from '../components/PlaybackActions.svelte'
@@ -21,15 +23,27 @@
   const COLOR = '#d81b60'
 
   let only = $state<Service | null>(null)
+  let filterText = $state('')
 
   const visibleIds = $derived(favorites.ids.filter((id) => app.showLiveInLiked || !track(id).live))
-  const shown = $derived(only ? visibleIds.filter((id) => track(id).service === only) : visibleIds)
+  const byService = $derived(only ? visibleIds.filter((id) => track(id).service === only) : visibleIds)
+  const shown = $derived.by(() => {
+    const q = filterText.trim().toLowerCase()
+    if (!q) return byService
+    return byService.filter((id) => {
+      const t = track(id)
+      return t.title.toLowerCase().includes(q) || artistNames(t).toLowerCase().includes(q)
+    })
+  })
   const duration = $derived(shown.reduce((sum, id) => sum + (track(id).duration || 0), 0))
   const count = (svc: Service) => visibleIds.filter((id) => track(id).service === svc).length
   const filters = $derived([
     { value: 'all' as const, label: tr('Все') },
     ...SERVICES.filter((s) => count(s.id)).map((s) => ({ value: s.id, label: s.short })),
   ])
+  $effect(() => {
+    if (only && count(only) === 0) only = null
+  })
   // Each filter its own queue: playing the Yandex ones isn't playing them all.
   const contextId = $derived(`${ID}:${only ?? 'all'}:${app.showLiveInLiked ? 'live' : 'songs'}`)
 
@@ -43,7 +57,10 @@
   }
 </script>
 
-<section class="head">
+<section class="hero glass rise">
+  <div class="ambient" aria-hidden="true">
+    <LikedArt ids={shown} seed={ID} color={COLOR} />
+  </div>
   <div class="art">
     <LikedArt ids={shown} seed={ID} color={COLOR} />
   </div>
@@ -60,6 +77,16 @@
     {#if favorites.loaded}
       <p class="muted meta">{tracksCount(shown.length)}{duration ? ` · ${totalMinutes(duration)}` : ''}</p>
     {/if}
+    {#if social.me && favorites.loaded}
+      <div class="hero-actions">
+        <PlaybackActions
+          playing={player.contextId === contextId && player.playing}
+          disabled={!shown.length}
+          onplay={() => (player.contextId === contextId ? toggle() : playQueue(shown, 0, tr('Любимое'), contextId))}
+          onshuffle={shuffle}
+        />
+      </div>
+    {/if}
   </div>
 </section>
 
@@ -68,6 +95,10 @@
 {:else if !social.me}
   <section class="signin glass rise">
     <div class="pitch">
+      <div class="pitch-badge" aria-hidden="true">
+        <svg viewBox="0 0 100 100"><path d={shapePath('cookie9')} /></svg>
+        <span class="pitch-icon"><Icon name="favorite" fill size={32} /></span>
+      </div>
       <h2 class="headline">{tr('Одно «Любимое» везде')}</h2>
       <p class="muted">
         {tr('Войди в тот же аккаунт YouCloud, что в приложении. Всё, что лайкнуто на телефоне, появится здесь, а сердечко здесь — в приложении, и оно скачает трек.')}
@@ -80,13 +111,7 @@
 {:else if !favorites.loaded}
   <Loading text={tr('Загружаю «Любимое»…')} />
 {:else}
-  <div class="bar">
-    <PlaybackActions
-      playing={player.contextId === contextId && player.playing}
-      disabled={!shown.length}
-      onplay={() => (player.contextId === contextId ? toggle() : playQueue(shown, 0, tr('Любимое'), contextId))}
-      onshuffle={shuffle}
-    />
+  <div class="bar rise">
     <div class="filters">
       <ButtonGroup variant="category" label={tr('Сервис')} options={filters} value={only ?? 'all'} allowNone onchange={(value) => (only = value === 'all' ? null : value)}>
         {#snippet item(option)}
@@ -96,93 +121,172 @@
         {/snippet}
       </ButtonGroup>
     </div>
+    {#if visibleIds.length > 0}
+      <label class="tonal-field glass filter-input">
+        <Icon name="search" size={20} />
+        <input bind:value={filterText} placeholder={tr('Фильтр по трекам')} spellcheck="false" />
+        {#if filterText}
+          <button class="icon-btn s" onclick={() => (filterText = '')} aria-label={tr('Очистить')}>
+            <Icon name="close" size={18} />
+          </button>
+        {/if}
+      </label>
+    {/if}
   </div>
 
   <section class="list track-list glass rise">
     {#each shown as id, i (id)}
       <TrackRow {id} list={shown} context={tr('Любимое')} {contextId} number={i + 1} />
     {:else}
-      <p class="muted empty">{tr('Пока пусто. Сердечко у трека — здесь или в приложении — добавит его сюда.')}</p>
+      <p class="muted empty">
+        {filterText.trim()
+          ? tr('Ничего не нашлось по фильтру')
+          : tr('Пока пусто. Сердечко у трека — здесь или в приложении — добавит его сюда.')}
+      </p>
     {/each}
   </section>
 {/if}
 
 <style>
-  .head {
+  .hero {
     position: relative;
+    isolation: isolate;
+    overflow: clip;
     display: flex;
     align-items: flex-end;
-    gap: 32px;
-    padding-top: 24px;
+    gap: 28px;
+    padding: var(--pad);
+    margin-top: 8px;
+    border-radius: var(--r-2xl);
+  }
+  .ambient {
+    position: absolute;
+    inset: -40px;
+    z-index: -1;
+    opacity: 0.24;
+    filter: blur(64px) saturate(1.2);
+    pointer-events: none;
   }
   .art {
-    width: clamp(200px, 18vw, 260px);
+    width: clamp(168px, 18vw, 240px);
     aspect-ratio: 1;
-    border-radius: var(--r-2xl);
+    border-radius: var(--r-xl);
     overflow: hidden;
     flex: none;
-    box-shadow: 0 30px 70px -30px #000c;
-    animation: rise var(--d-slow) var(--spring);
+    box-shadow: var(--shadow);
   }
   .info {
+    flex: 1;
     min-width: 0;
-    animation: rise var(--d-slow) var(--spring) 60ms both;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
   }
   h1 {
-    font-size: clamp(36px, 4.2vw, 64px);
-    margin: 10px 0 14px;
+    font-size: clamp(32px, 4.2vw, 60px);
+    margin: 8px 0 10px;
   }
   .sub {
-    max-width: 70ch;
+    max-width: 68ch;
   }
   .meta {
-    margin-top: 12px;
+    margin-top: 10px;
+    font-size: 14px;
+    font-variant-numeric: tabular-nums;
   }
+  .hero-actions {
+    margin-top: 20px;
+  }
+
   .bar {
     display: flex;
     align-items: center;
+    justify-content: space-between;
     flex-wrap: wrap;
     gap: 12px;
-    margin: 32px 0 20px;
+    margin: 24px 0 16px;
   }
   .filters {
-    margin-left: 8px;
     max-width: 100%;
+  }
+  .filter-input {
+    width: min(100%, 280px);
+    height: 50px;
+  }
+  .n {
+    font-variant-numeric: tabular-nums;
+    opacity: 0.72;
+  }
+  .empty {
+    padding: 20px 16px;
+  }
+
+  .signin {
+    margin-top: 24px;
+    border-radius: var(--r-2xl);
+    padding: var(--pad);
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(300px, 420px);
+    gap: 36px;
+    align-items: center;
+  }
+  .pitch {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 12px;
+  }
+  .pitch-badge {
+    position: relative;
+    width: 72px;
+    height: 72px;
+    display: grid;
+    place-items: center;
+  }
+  .pitch-badge svg {
+    width: 100%;
+    height: 100%;
+    fill: var(--primary-container);
+    animation: spin-slow 28s linear infinite;
+  }
+  .pitch-icon {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    color: var(--on-primary-container);
+  }
+  @keyframes spin-slow {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+  .pitch h2 {
+    font-size: clamp(24px, 2.4cqw, 30px);
+  }
+  .pitch p {
+    max-width: 54ch;
+  }
+
+  @container page (max-width: 760px) {
+    .hero {
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 18px;
+    }
+    .art {
+      width: min(56cqw, 220px);
+    }
+    .signin {
+      grid-template-columns: minmax(0, 1fr);
+    }
   }
   @container page (max-width: 620px) {
     .filters {
       width: 100%;
-      margin-left: 0;
     }
-  }
-  .n {
-    font-variant-numeric: tabular-nums;
-    opacity: 0.7;
-  }
-  .empty {
-    padding: 16px 4px;
-  }
-  .signin {
-    margin-top: 32px;
-    border-radius: var(--r-2xl);
-    padding: 28px;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(320px, 420px);
-    gap: 40px;
-    align-items: center;
-  }
-  .pitch h2 {
-    font-size: 30px;
-    margin-bottom: 12px;
-  }
-  @media (max-width: 720px) {
-    .head {
-      flex-direction: column;
-      align-items: flex-start;
-      gap: 20px;
-    }
-    .signin {
-      grid-template-columns: minmax(0, 1fr);
+    .filter-input {
+      width: 100%;
     }
   }
 </style>

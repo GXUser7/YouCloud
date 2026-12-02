@@ -50,13 +50,19 @@ class ListenTogetherTest {
         var speed = 1f
             private set
         val played = mutableListOf<Pair<SoundCloudTrack, List<SoundCloudTrack>>>()
+        val playedNext = mutableListOf<SoundCloudTrack>()
+        val addedToQueue = mutableListOf<SoundCloudTrack>()
+        val jumpedTo = mutableListOf<Long>()
+        val removedIds = mutableListOf<Long>()
         var followedUrl: String? = null
+        var directUrlProvider: ((SoundCloudTrack) -> String?) = { "https://direct/${it.id}" }
         // The host's queue after the track playing; a guest's, as the host said it.
         var queue: List<SoundCloudTrack> = emptyList()
         var followedNext: List<SoundCloudTrack> = emptyList()
         var byItself = false
         var crossfade: Int? = null
         var cantPlay: Pair<Long, String>? = null
+        var readyOverride: Boolean? = null
 
         override fun livePositionMs(): Long {
             val t = now()
@@ -64,7 +70,7 @@ class ListenTogetherTest {
             return pos + ((t - max(at, startsAt)) * speed).toLong()
         }
 
-        override fun isReadyFor(trackId: Long) = currentTrackId.value == trackId && !isBuffering.value
+        override fun isReadyFor(trackId: Long) = readyOverride ?: (currentTrackId.value == trackId && !isBuffering.value)
         override fun wantsToPlay() = wants
         override fun changedByItself() = byItself
         override fun upcoming(count: Int) = queue.take(count)
@@ -113,6 +119,28 @@ class ListenTogetherTest {
             start(track, 0, true)
         }
 
+        override fun playNext(track: SoundCloudTrack) {
+            playedNext += track
+            queue = listOf(track) + queue.filterNot { it.id == track.id }
+        }
+
+        override fun addToQueue(track: SoundCloudTrack) {
+            addedToQueue += track
+            queue = queue.filterNot { it.id == track.id } + track
+        }
+
+        override fun jumpToQueuedTrack(trackId: Long, fallbackTrack: SoundCloudTrack?) {
+            jumpedTo += trackId
+            val target = queue.firstOrNull { it.id == trackId } ?: fallbackTrack ?: return
+            queue = queue.dropWhile { it.id != trackId }.drop(1)
+            start(target, 0, true)
+        }
+
+        override fun removeFromQueueById(trackId: Long) {
+            removedIds += trackId
+            queue = queue.filterNot { it.id == trackId }
+        }
+
         override fun follow(track: SoundCloudTrack, url: String?, startMs: Long, playing: Boolean, next: List<Pair<SoundCloudTrack, String?>>) {
             followedUrl = url
             followedNext = next.map { it.first }
@@ -134,7 +162,7 @@ class ListenTogetherTest {
             this.speed = speed
         }
 
-        override suspend fun directUrlFor(track: SoundCloudTrack): String? = "https://direct/${track.id}"
+        override suspend fun directUrlFor(track: SoundCloudTrack): String? = directUrlProvider(track)
         override fun shareable(track: SoundCloudTrack) = track
 
         private val trackB get() = SoundCloudTrack(id = 2, urn = "soundcloud:tracks:2", title = "B")
@@ -341,5 +369,115 @@ class ListenTogetherTest {
         assertEquals(spotifyTrack.title, slim.title)
         assertEquals(spotifyTrack.duration, slim.duration)
         assertEquals("Artist", slim.user?.username)
+    }
+
+    @Test
+    fun spotifyTrackAlwaysSharesHostsResolvedAudioSourceEvenWhenGuestHasYandex() = runTest {
+        val scope = backgroundScope
+        val hostNow = { testScheduler.currentTime + 7_000 }
+        val guestNow = { testScheduler.currentTime }
+        val hostLink = FakeLink(scope, "H", TogetherState.Hosting(listOf(TogetherPeer("G", "Гость"))))
+        val guestLink = FakeLink(scope, "G", TogetherState.Idle)
+        hostLink.other = guestLink
+        guestLink.other = hostLink
+        val hostPlayer = FakePlayer(scope, hostNow)
+        val guestPlayer = FakePlayer(scope, guestNow, loadMs = 0)
+        val spotifyTrack = SoundCloudTrack(
+            id = -4_000_000_123L,
+            urn = "spotify:track:4uLU6hMCjMI75M1A2tKUQC",
+            title = "Never Gonna Give You Up",
+            artworkUrl = "https://i.scdn.co/image/cover",
+            permalinkUrl = "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC",
+            duration = 213_000L,
+            user = SoundCloudUser(username = "Rick Astley"),
+            artists = listOf(SoundCloudUser(username = "Rick Astley"))
+        )
+        hostPlayer.directUrlProvider = { t ->
+            if (t.id == spotifyTrack.id) "ytmusic://track/dQw4w9WgXcQ" else "https://direct/${t.id}"
+        }
+        val host = ListenTogether(hostLink, hostPlayer, scope, hostNow)
+        // Guest IS signed in to Yandex/SoundCloud/YouTube: host must still send Spotify's resolved audio source.
+        val guest = ListenTogether(guestLink, guestPlayer, scope, guestNow, signedIn = { TogetherServices.ALL.toSet() })
+        hostPlayer.playQueue(spotifyTrack, listOf(spotifyTrack))
+        guestLink.state.value = TogetherState.Joined(TogetherPeer("H", "Ведущий"))
+
+        advanceTimeBy(1_500)
+        assertEquals(spotifyTrack.id, guestPlayer.currentTrackId.value)
+        assertEquals("ytmusic://track/dQw4w9WgXcQ", guestPlayer.followedUrl)
+        assertEquals("spotify:track:4uLU6hMCjMI75M1A2tKUQC", guestPlayer.currentTrack.value?.urn)
+        assertEquals(213_000L, guestPlayer.currentTrack.value?.duration)
+        assertEquals("https://i.scdn.co/image/cover", guestPlayer.currentTrack.value?.artworkUrl)
+        // Keep references live so Kotlin doesn't warn about unused host/guest.
+        assertFalse(host.isGuest)
+        assertTrue(guest.isGuest)
+    }
+
+    @Test
+    fun spotifyTrackRebroadcastsResolvedUrlOnceHostFinishesResolving() = runTest {
+        val p = setUp(guestLoadMs = 0)
+        advanceTimeBy(2_000)
+
+        val spotifyTrack = SoundCloudTrack(
+            id = -4_000_000_999L,
+            urn = "spotify:track:1111111111111111111111",
+            title = "Async Spotify",
+            duration = 180_000L,
+            user = SoundCloudUser(username = "Artist")
+        )
+        // Host hasn't resolved Spotify yet when track starts; guest is still trying to load it.
+        var resolvedUrl: String? = null
+        p.hostPlayer.directUrlProvider = { t -> if (t.id == spotifyTrack.id) resolvedUrl else "https://direct/${t.id}" }
+        p.hostPlayer.readyOverride = false
+        p.guestPlayer.readyOverride = false
+
+        p.hostPlayer.playQueue(spotifyTrack, listOf(spotifyTrack))
+        advanceTimeBy(300)
+        assertEquals(null, p.guestPlayer.followedUrl)
+
+        // Host finishes resolving Spotify -> becomes ready -> rebroadcasts exact audio URL to waiting guest.
+        resolvedUrl = "https://s42.storage.yandex.net/get-mp3/xyz/track.mp3"
+        p.hostPlayer.readyOverride = true
+        advanceTimeBy(400)
+        assertEquals("https://s42.storage.yandex.net/get-mp3/xyz/track.mp3", p.guestPlayer.followedUrl)
+    }
+
+    @Test
+    fun guestPlayNextAddToQueueJumpRemoveAndHostNotifySyncQueue() = runTest {
+        val p = setUp(guestLoadMs = 0)
+        advanceTimeBy(2_000)
+
+        val spotifyNext = SoundCloudTrack(
+            id = -4_000_000_777L,
+            urn = "spotify:track:2222222222222222222222",
+            title = "Queued Spotify",
+            duration = 195_000L,
+            user = SoundCloudUser(username = "Band")
+        )
+
+        // Guest relays play_next and add_queue.
+        assertTrue(p.guest.relayPlayNext(spotifyNext))
+        assertTrue(p.guest.relayAddToQueue(trackC))
+        advanceTimeBy(500)
+        assertEquals(listOf(spotifyNext.id), p.hostPlayer.playedNext.map { it.id })
+        assertEquals(listOf(trackC.id), p.hostPlayer.addedToQueue.map { it.id })
+        assertEquals(listOf(spotifyNext.id, trackC.id), p.guestPlayer.followedNext.map { it.id })
+
+        // Guest removes an upcoming track from host queue.
+        assertTrue(p.guest.relayRemove(trackC.id))
+        advanceTimeBy(500)
+        assertEquals(listOf(trackC.id), p.hostPlayer.removedIds)
+        assertEquals(listOf(spotifyNext.id), p.guestPlayer.followedNext.map { it.id })
+
+        // Guest jumps to an upcoming track in host queue without replacing host queue.
+        assertTrue(p.guest.relayJump(spotifyNext))
+        advanceTimeBy(500)
+        assertEquals(listOf(spotifyNext.id), p.hostPlayer.jumpedTo)
+        assertEquals(spotifyNext.id, p.hostPlayer.currentTrackId.value)
+
+        // Host mutates queue and notifies immediately (well before 3s heartbeat).
+        p.hostPlayer.queue = listOf(trackB)
+        p.host.notifyQueueChanged()
+        advanceTimeBy(300)
+        assertEquals(listOf(trackB.id), p.guestPlayer.followedNext.map { it.id })
     }
 }

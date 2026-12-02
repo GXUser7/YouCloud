@@ -12,12 +12,12 @@
   import { fit } from '../../lib/fit'
   import { time } from '../../lib/format'
   import { queueWindow, revealNow } from '../../lib/queueView'
-  import { app, currentTrack, cycleRepeat, go, jump, player, remember, seek, startRadio, stored } from '../../lib/state.svelte'
+  import { app, currentTrack, go, jump, player, remember, removeFromQueue, seek, stored } from '../../lib/state.svelte'
   import Cover from '../Cover.svelte'
   import Icon from '../Icon.svelte'
   import Lyrics from '../Lyrics.svelte'
+  import PlayerBackdrop from '../PlayerBackdrop.svelte'
   import PlayerControls from '../PlayerControls.svelte'
-  import PlayerWave from '../PlayerWave.svelte'
   import Slider from '../Slider.svelte'
   import TrackMenu from '../TrackMenu.svelte'
   import VolumeButton from '../VolumeButton.svelte'
@@ -30,6 +30,7 @@
   const list = $derived(queueWindow(40))
   let artEl = $state<HTMLElement>()
   let scrub = $state<number | null>(null)
+  let videoActive = $state(false)
 
   let side = $state<'lyrics' | 'queue'>(stored<string>('posterSide', 'lyrics') === 'queue' ? 'queue' : 'lyrics')
   function show(view: 'lyrics' | 'queue') {
@@ -42,7 +43,12 @@
   let mainH = $state(0)
   let width = $state(innerWidth)
   const TUCK = 0.07
-  const art = $derived(Math.max(120, Math.min(mainH + (tuck ? innerHeight * TUCK : 0), width * 0.4)))
+  const art = $derived(
+    Math.max(
+      tuck ? 120 : 96,
+      Math.min(mainH + (tuck ? innerHeight * TUCK : 0), width * 0.4),
+    ),
+  )
 
   function leave(path: string) {
     onclose()
@@ -52,8 +58,8 @@
 
 <svelte:window bind:innerWidth={width} />
 
-<div class="poster" class:waved={app.playerWave} role="dialog" aria-label={tr('Сейчас играет')}>
-  {#if app.playerWave}<div class="bg"><PlayerWave around={artEl} /></div>{/if}
+<div class="poster" class:waved={app.playerWave || videoActive} role="dialog" aria-label={tr('Сейчас играет')}>
+  {#if app.playerWave || app.playerVideo}<div class="bg"><PlayerBackdrop around={artEl} onvideo={(v) => (videoActive = v)} /></div>{/if}
   <svg class="grain" aria-hidden="true">
     <filter id="poster-grain" x="0" y="0" width="100%" height="100%">
       <feTurbulence type="fractalNoise" baseFrequency=".85" numOctaves="2" stitchTiles="stitch" />
@@ -102,12 +108,28 @@
               {@const q = track(id)}
               {@const at = list.from + i}
               <li class:past={at < player.index} class:now={at === player.index} data-now={at === player.index ? '' : undefined}>
-                <button onclick={() => jump(at)} aria-current={at === player.index ? 'true' : undefined}>
+                <button class="q-item" onclick={() => jump(at)} aria-current={at === player.index ? 'true' : undefined}>
                   <span class="n">{String(at + 1).padStart(2, '0')}</span>
                   <span class="qt ellipsis">{q.title}</span>
                   <span class="qd">{q.duration ? time(q.duration) : ''}</span>
                   <span class="qa ellipsis">{q.artists.map((a) => a.name).join(', ')}</span>
                 </button>
+                <span
+                  class="q-rm"
+                  role="button"
+                  tabindex="0"
+                  onclick={() => removeFromQueue(at)}
+                  onkeydown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault()
+                      removeFromQueue(at)
+                    }
+                  }}
+                  aria-label={tr('Убрать из очереди')}
+                  title={tr('Убрать из очереди')}
+                >
+                  <Icon name="close" size={16} />
+                </span>
               </li>
             {/each}
             {#if player.index + 1 >= player.queue.length}
@@ -117,9 +139,11 @@
         {/if}
       </div>
     </div>
-    {#key t.id}
-      <div class="art" class:tuck bind:this={artEl} style:width="{art}px" style:height="{art}px"><Cover seed={t.id} color={t.color} src={t.cover} grain /></div>
-    {/key}
+    <div class="art-slot" style:width="{art}px">
+      {#key t.id}
+        <div class="art" class:tuck bind:this={artEl} style:width="{art}px" style:height="{art}px"><Cover seed={t.id} color={t.color} src={t.cover} grain /></div>
+      {/key}
+    </div>
   </div>
 
   {#key t.id}
@@ -148,7 +172,7 @@
   {/if}
 
   <div class="bar">
-    <button class="next" class:on={side === 'queue'} onclick={() => show('queue')} aria-label={tr('Показать очередь')}>
+    <button class="next" class:on={side === 'queue'} onclick={() => show(side === 'queue' ? 'lyrics' : 'queue')} aria-label={tr('Показать очередь')}>
       {#if upNext}
         {#key upNext.id}<span class="next-cover"><Cover seed={upNext.id} color={upNext.color} src={upNext.cover} /></span>{/key}
         <span class="next-text">
@@ -167,27 +191,16 @@
     </div>
 
     <div class="acts">
-      <button class="pb" class:on={side === 'lyrics'} onclick={() => show('lyrics')} aria-pressed={side === 'lyrics'} aria-label={tr('Текст')} title={tr('Показать текст')}>
-        <Icon name="lyrics" fill={side === 'lyrics'} size={22} />
-      </button>
-      <button class="pb" class:on={side === 'queue'} onclick={() => show('queue')} aria-pressed={side === 'queue'} aria-label={tr('Очередь')} title={tr('Показать очередь')}>
-        <Icon name="queue_music" size={22} />
-      </button>
-      <button class="pb hide-s" onclick={() => startRadio(t.id)} aria-label={tr('Радио по треку')} title={tr('Радио по треку')}>
-        <Icon name="radio" size={22} />
-      </button>
-      <button
-        class="pb hide-s"
-        class:on={player.repeat !== 'off'}
-        onclick={cycleRepeat}
-        aria-pressed={player.repeat !== 'off'}
-        aria-label={tr('Повтор')}
-        title={player.repeat === 'one' ? tr('Повтор трека') : player.repeat === 'all' ? tr('Повтор очереди') : tr('Повтор')}
-      >
-        <Icon name={player.repeat === 'one' ? 'repeat_one' : 'repeat'} size={22} />
-      </button>
+      <div class="seg-pair" role="group" aria-label={tr('Боковая панель')}>
+        <button class="pb pair-start" class:on={side === 'lyrics'} onclick={() => show('lyrics')} aria-pressed={side === 'lyrics'} aria-label={tr('Текст')} title={tr('Показать текст')}>
+          <Icon name="lyrics" fill={side === 'lyrics'} size={22} />
+        </button>
+        <button class="pb pair-end" class:on={side === 'queue'} onclick={() => show('queue')} aria-pressed={side === 'queue'} aria-label={tr('Очередь')} title={tr('Показать очередь')}>
+          <Icon name="queue_music" size={22} />
+        </button>
+      </div>
       <span class="vol-host"><VolumeButton align="end" /></span>
-      <span class="menu-host"><TrackMenu id={t.id} large onleave={onclose} /></span>
+      <span class="menu-host"><TrackMenu id={t.id} large inPlayer onleave={onclose} /></span>
       <button class="pb" onclick={onclose} aria-label={tr('Свернуть')} title={tr('Свернуть')}><Icon name="keyboard_arrow_down" size={26} /></button>
     </div>
   </div>
@@ -253,6 +266,7 @@
   }
 
   .top {
+    flex-shrink: 0;
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
     gap: 16px;
@@ -270,12 +284,15 @@
     font-variant-numeric: tabular-nums;
   }
   .rule {
+    flex-shrink: 0;
     height: 1.5px;
     margin-top: 10px;
     background: color-mix(in oklab, var(--ink) 35%, transparent);
   }
 
   .main {
+    position: relative;
+    z-index: 2;
     flex: 1;
     min-height: 0;
     display: grid;
@@ -287,6 +304,7 @@
   .text {
     height: 100%;
     min-height: 0;
+    overflow: hidden;
     display: flex;
     flex-direction: column;
   }
@@ -340,6 +358,7 @@
     --primary: var(--ink);
     flex: 1;
     min-height: 0;
+    overflow: hidden;
     margin-top: clamp(8px, 2vh, 24px);
     max-width: 680px;
   }
@@ -361,16 +380,23 @@
     background: color-mix(in oklab, var(--ink) 8%, transparent);
   }
   .list {
+    position: relative;
     list-style: none;
     margin: 0;
-    padding: 0;
+    padding: 0 0 44px;
     height: 100%;
     overflow-y: auto;
     scrollbar-width: none;
-    mask-image: linear-gradient(#000 82%, transparent);
+    mask-image: linear-gradient(#000 84%, transparent);
   }
-  .list button {
-    width: 100%;
+  .list li {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .list .q-item {
+    flex: 1;
+    min-width: 0;
     display: grid;
     grid-template-columns: 34px minmax(0, 1fr) auto;
     align-items: baseline;
@@ -380,11 +406,31 @@
     text-align: left;
     transition: background-color 150ms;
   }
-  .list button:hover {
+  .list .q-item:hover {
     background: color-mix(in oklab, var(--ink) 8%, transparent);
   }
+  .list .q-rm {
+    width: 30px;
+    height: 30px;
+    flex: none;
+    display: grid;
+    place-items: center;
+    border-radius: 50%;
+    color: var(--ink);
+    cursor: pointer;
+    opacity: 0;
+    transition: opacity 150ms, background-color 150ms;
+  }
+  .list li:hover .q-rm,
+  .list li:focus-within .q-rm {
+    opacity: 0.78;
+  }
+  .list .q-rm:hover {
+    opacity: 1;
+    background: color-mix(in oklab, var(--ink) 12%, transparent);
+  }
   /* The one playing stands out; what was played is quieter, still there to pick. */
-  .list .now button {
+  .list .now .q-item {
     background: color-mix(in oklab, var(--ink) 14%, transparent);
   }
   .list .past {
@@ -422,7 +468,17 @@
     padding: 8px 10px;
   }
 
+  .art-slot {
+    position: relative;
+    height: 0;
+    align-self: start;
+    overflow: visible;
+    z-index: 3;
+  }
   .art {
+    position: absolute;
+    top: 0;
+    right: 0;
     z-index: 2;
     border-radius: 22px;
     overflow: hidden;
@@ -440,12 +496,15 @@
 
   /* The title: as large as the width and a third of the window let it, its top under the cover. */
   .title {
+    flex-shrink: 0;
     z-index: 1;
     width: 100%;
-    margin: 0.06em 0 0;
+    margin: clamp(8px, 1.4vh, 18px) 0 0;
+    padding: 0.04em 0 0.08em;
+    overflow: clip;
     font-family: var(--font-display);
     font-weight: 900;
-    line-height: 0.88;
+    line-height: 0.98;
     letter-spacing: -0.045em;
     text-wrap: balance;
     overflow-wrap: normal;
@@ -459,6 +518,8 @@
   }
 
   .seek {
+    flex-shrink: 0;
+    z-index: 3;
     --primary: var(--ink);
     display: flex;
     align-items: center;
@@ -485,6 +546,8 @@
   }
 
   .bar {
+    flex-shrink: 0;
+    z-index: 3;
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
     align-items: center;
@@ -579,6 +642,10 @@
     display: flex;
     gap: 8px;
   }
+  .seg-pair {
+    display: flex;
+    gap: 2px;
+  }
   .pb {
     width: 48px;
     height: 48px;
@@ -588,7 +655,13 @@
     border-radius: 24px;
     background: color-mix(in oklab, var(--ink) 12%, transparent);
     color: var(--ink);
-    transition: background-color 200ms var(--ease-emph), color 200ms var(--ease-emph), transform var(--d-fast) var(--spring-fast);
+    transition: background-color 200ms var(--ease-emph), color 200ms var(--ease-emph), border-radius var(--d-fast) var(--spring-fast), transform var(--d-fast) var(--spring-fast);
+  }
+  .pb.pair-start {
+    border-radius: 24px 8px 8px 24px;
+  }
+  .pb.pair-end {
+    border-radius: 8px 24px 24px 8px;
   }
   .pb:hover {
     background: color-mix(in oklab, var(--ink) 18%, transparent);
@@ -601,6 +674,12 @@
     border-radius: 15px;
     background: var(--ink);
     color: var(--paper);
+  }
+  .pb.pair-start.on {
+    border-radius: 24px 10px 10px 24px;
+  }
+  .pb.pair-end.on {
+    border-radius: 10px 24px 24px 10px;
   }
   /* Volume in ink like the rest; its pill stands on a sheet of the paper. */
   .vol-host {
@@ -657,9 +736,6 @@
     .mid {
       display: none;
     }
-    .hide-s {
-      display: none;
-    }
   }
   @media (max-width: 820px) {
     .next-text {
@@ -668,7 +744,7 @@
     .main {
       grid-template-columns: minmax(0, 1fr);
     }
-    .art {
+    .art-slot {
       display: none;
     }
   }

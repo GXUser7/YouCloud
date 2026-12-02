@@ -5,8 +5,9 @@
   import { plural, tracksCount } from '../lib/format'
   import { getCachedArtist } from '../lib/pageCache'
   import * as live from '../lib/live'
+  import { setShowcase, showcaseFromArtist, social, socialMessage } from '../lib/social.svelte'
   import { player, playQueue, startRadio, toggle } from '../lib/state.svelte'
-  import { reason } from '../lib/toast.svelte'
+  import { reason, toast } from '../lib/toast.svelte'
   import ArtistCard from '../components/ArtistCard.svelte'
   import Cover from '../components/Cover.svelte'
   import FollowArtist from '../components/FollowArtist.svelte'
@@ -230,13 +231,32 @@
           />
           <div class="artist-actions">
             <FollowArtist id={a.id} />
-            {#if top[0]}
-              <button class="icon-btn glassy artist-action" disabled={preparing} onclick={() => startRadio(top[0])} aria-label={tr('Радио по артисту')} title={tr('Радио по артисту')}><Icon name="radio" /></button>
-            {/if}
-            {#if a.link}
-              <a class="icon-btn glassy artist-action" href={a.link} target="_blank" rel="noreferrer" aria-label={tr('Открыть в %s', serviceName(a.service))} title={tr('Открыть в %s', serviceName(a.service))}>
-                <Icon name="open_in_new" />
-              </a>
+            {#if top[0] || a.link || social.me}
+              {@const pinned = social.me?.fav_artist?.title === a.name}
+              <div class="pair-actions" class:single={(top[0] ? 1 : 0) + (a.link ? 1 : 0) + (social.me ? 1 : 0) <= 1}>
+                {#if social.me}
+                  <button
+                    class="icon-btn glassy artist-action"
+                    class:pinned
+                    onclick={() =>
+                      setShowcase('fav_artist', showcaseFromArtist(a))
+                        .then(() => toast(tr('Артист добавлен в витрину профиля')))
+                        .catch((e) => toast(socialMessage(e)))}
+                    aria-label={tr('В витрину: любимый артист')}
+                    title={tr('В витрину: любимый артист')}
+                  >
+                    <Icon name="star" fill={pinned} />
+                  </button>
+                {/if}
+                {#if top[0]}
+                  <button class="icon-btn glassy artist-action" disabled={preparing} onclick={() => startRadio(top[0])} aria-label={tr('Радио по артисту')} title={tr('Радио по артисту')}><Icon name="radio" /></button>
+                {/if}
+                {#if a.link}
+                  <a class="icon-btn glassy artist-action" href={a.link} target="_blank" rel="noreferrer" aria-label={tr('Открыть в %s', serviceName(a.service))} title={tr('Открыть в %s', serviceName(a.service))}>
+                    <Icon name="open_in_new" />
+                  </a>
+                {/if}
+              </div>
             {/if}
           </div>
         </div>
@@ -293,7 +313,9 @@
     position: absolute;
     z-index: -1;
     inset: 0;
-    background: linear-gradient(0deg, color-mix(in oklab, var(--surface) 55%, transparent), transparent 55%);
+    background:
+      linear-gradient(90deg, color-mix(in oklab, var(--surface) 78%, transparent) 0%, color-mix(in oklab, var(--surface) 42%, transparent) 48%, transparent 78%),
+      linear-gradient(0deg, color-mix(in oklab, var(--surface) 64%, transparent), transparent 58%);
     pointer-events: none;
   }
   @keyframes settle {
@@ -338,10 +360,29 @@
     align-items: center;
     flex-wrap: wrap;
     min-width: 0;
-    gap: 12px;
+    gap: 10px;
+  }
+  .pair-actions {
+    display: flex;
+    align-items: center;
+    gap: 3px;
   }
   .artist-action {
     --s: 60px;
+    --r: 10px;
+  }
+  .artist-action.pinned {
+    background: var(--primary-container);
+    color: var(--on-primary-container);
+  }
+  .pair-actions:not(.single) > .artist-action:first-child {
+    --r: 30px 10px 10px 30px;
+  }
+  .pair-actions:not(.single) > .artist-action:last-child {
+    --r: 10px 30px 30px 10px;
+  }
+  .pair-actions.single > .artist-action {
+    --r: var(--r-full);
   }
   .bar button:disabled {
     opacity: 0.38;
@@ -376,7 +417,7 @@
   @container page (max-width: 520px) {
     .hero {
       min-height: 0;
-      padding-top: min(78cqw, 380px);
+      padding-top: min(62cqw, 300px);
     }
     .photo {
       left: 0;

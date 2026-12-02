@@ -3,6 +3,7 @@
   // account as in the app. A new account gets a recovery code, shown once.
   import { tr } from '../lib/i18n.svelte'
   import { nickAvailable, signIn, signUp, socialMessage } from '../lib/social.svelte'
+  import { toast } from '../lib/toast.svelte'
   import ButtonGroup from './ButtonGroup.svelte'
   import Icon from './Icon.svelte'
 
@@ -41,15 +42,29 @@
       busy = false
     }
   }
+
+  async function copyCode() {
+    if (!code) return
+    try {
+      await navigator.clipboard?.writeText(code)
+      toast(tr('Код скопирован'))
+    } catch {
+      toast(tr('Не получилось скопировать ссылку'))
+    }
+  }
 </script>
 
 {#if code}
   <div class="code">
-    <Icon name="key" size={28} />
-    <h3 class="headline">{tr('Код восстановления')}</h3>
-    <p class="muted">{tr('Почты у аккаунта нет — без этого кода забытый пароль не вернуть. Сохрани его, он показывается один раз.')}</p>
+    <div class="code-head">
+      <span class="code-icon"><Icon name="key" size={24} /></span>
+      <div>
+        <h3 class="headline">{tr('Код восстановления')}</h3>
+        <p class="muted">{tr('Почты у аккаунта нет — без этого кода забытый пароль не вернуть. Сохрани его, он показывается один раз.')}</p>
+      </div>
+    </div>
     <div class="code-box">{code}</div>
-    <button class="btn tonal" onclick={() => navigator.clipboard?.writeText(code!)}><Icon name="content_copy" size={20} />{tr('Скопировать')}</button>
+    <button class="btn tonal" onclick={copyCode}><Icon name="content_copy" size={20} />{tr('Скопировать')}</button>
   </div>
 {:else}
   <form class="form" onsubmit={submit}>
@@ -66,7 +81,7 @@
         nickTyped()
       }}
     />
-    <label class="field">
+    <label class="tonal-field field">
       <Icon name="alternate_email" size={20} />
       <input bind:value={nick} oninput={nickTyped} placeholder={tr('Ник')} autocomplete="username" spellcheck="false" />
       {#if mode === 'up' && nick}
@@ -76,20 +91,26 @@
       {/if}
     </label>
     {#if mode === 'up'}
-      <label class="field">
+      <label class="tonal-field field">
         <Icon name="person" size={20} />
         <input bind:value={name} placeholder={tr('Имя (видят друзья)')} maxlength="40" />
       </label>
     {/if}
-    <label class="field">
+    <label class="tonal-field field">
       <Icon name="lock" size={20} />
       <input bind:value={password} type="password" placeholder={tr('Пароль')} autocomplete={mode === 'in' ? 'current-password' : 'new-password'} />
     </label>
     {#if mode === 'up'}
-      <div class="colors" role="radiogroup" aria-label={tr('Цвет аватара')}>
-        {#each COLORS as c}
-          <button type="button" class="swatch" class:on={c === color} style:--c={c} onclick={() => (color = c)} aria-label={tr('Цвет %s', c)}></button>
-        {/each}
+      <div class="colors-wrap">
+        <span class="overline">{tr('Цвет аватара')}</span>
+        <div class="colors" role="radiogroup" aria-label={tr('Цвет аватара')}>
+          {#each COLORS as c (c)}
+            {@const on = c === color}
+            <button type="button" class="swatch" class:on style:--c={c} onclick={() => (color = c)} aria-label={tr('Цвет %s', c)}>
+              {#if on}<Icon name="check" size={16} weight={700} />{/if}
+            </button>
+          {/each}
+        </div>
       </div>
     {/if}
     {#if error}<p class="error">{error}</p>{/if}
@@ -106,69 +127,95 @@
     display: flex;
     flex-direction: column;
     gap: 12px;
-    max-width: 420px;
+    width: 100%;
+    max-width: 440px;
   }
   .field {
-    display: flex;
-    align-items: center;
-    gap: 10px;
     height: 52px;
-    padding: 0 16px;
-    border-radius: var(--r-full);
-    border: 1px solid var(--outline-variant);
-    color: var(--on-surface-variant);
-    /* No border-radius transition here: the form sits on a glass card, and in Chromium
-       an animating corner anywhere inside such a card switches off its backdrop blur. */
-    transition: border-color 200ms;
-  }
-  .field:focus-within {
-    border-color: var(--primary);
-    border-radius: var(--r-l);
-  }
-  .field input {
-    flex: 1;
-    min-width: 0;
-    border: 0;
-    outline: 0;
-    background: none;
-    font-size: 16px;
-    color: var(--on-surface);
   }
   .hint {
     font-size: 12px;
-    font-weight: 650;
+    font-weight: 700;
     color: var(--primary);
+    white-space: nowrap;
   }
   .hint.bad,
   .error {
     color: var(--error);
   }
   .error {
+    font-size: 13.5px;
     font-weight: 600;
+    padding: 8px 14px;
+    border-radius: var(--r-m);
+    background: color-mix(in oklab, var(--error) 14%, transparent);
+  }
+  .colors-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 4px 2px;
   }
   .colors {
     display: flex;
+    flex-wrap: wrap;
     gap: 8px;
   }
   .swatch {
-    width: 32px;
-    height: 32px;
-    border-radius: 50%;
+    width: 34px;
+    height: 34px;
+    display: grid;
+    place-items: center;
     background: var(--c);
-    transition: outline-color 200ms;
+    color: #19120d;
+    clip-path: var(--shape-circle);
+    transition:
+      clip-path var(--d-slow) var(--spring),
+      transform var(--d-fast) var(--spring-fast);
+  }
+  .swatch:hover {
+    transform: scale(1.08);
   }
   .swatch.on {
-    border-radius: 30%;
-    outline: 3px solid var(--primary);
-    outline-offset: 2px;
+    clip-path: var(--shape-cookie9);
+    transform: scale(1.1);
   }
   .small {
     font-size: 12.5px;
+    line-height: 1.45;
+  }
+  .code {
+    padding: 20px;
+    border-radius: var(--r-xl);
+    background: color-mix(in oklab, var(--on-surface) 6%, transparent);
+  }
+  .code-head {
+    display: flex;
+    align-items: flex-start;
+    gap: 14px;
+  }
+  .code-icon {
+    width: 44px;
+    height: 44px;
+    flex: none;
+    display: grid;
+    place-items: center;
+    clip-path: var(--shape-cookie9);
+    background: var(--primary-container);
+    color: var(--on-primary-container);
+  }
+  .code-head h3 {
+    font-size: 20px;
+    margin-bottom: 4px;
+  }
+  .code-head p {
+    font-size: 13.5px;
   }
   .code-box {
     font-family: var(--font-display);
-    font-size: 26px;
-    letter-spacing: 0.06em;
+    font-size: 24px;
+    letter-spacing: 0.08em;
+    font-variant-numeric: tabular-nums;
     padding: 16px;
     border-radius: var(--r-l);
     background: var(--primary-container);

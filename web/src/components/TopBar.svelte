@@ -8,8 +8,9 @@
   import { tr } from '../lib/i18n.svelte'
   import { SERVICES, type Service } from '../lib/catalog'
   import { signedIn } from '../lib/live'
+  import { transparentInMasaki } from '../lib/masaki.svelte'
   import { avatarUrl, shownName, social } from '../lib/social.svelte'
-  import { app, go, setService } from '../lib/state.svelte'
+  import { app, go, remember, setService, type ThemeMode } from '../lib/state.svelte'
   import AppIcon from './AppIcon.svelte'
   import Avatar from './Avatar.svelte'
   import Icon from './Icon.svelte'
@@ -95,6 +96,17 @@
     closeMenu()
     go(route)
   }
+
+  const transparent = $derived(transparentInMasaki())
+  const themes: { value: ThemeMode; icon: string; label: string }[] = [
+    { value: 'system', icon: 'contrast', label: tr('Системная') },
+    { value: 'light', icon: 'light_mode', label: tr('Светлая') },
+    { value: 'dark', icon: 'dark_mode', label: tr('Тёмная') },
+  ]
+  function pickTheme(mode: ThemeMode) {
+    app.theme = mode
+    remember('theme', mode)
+  }
 </script>
 
 <svelte:window onkeydown={keys} onresize={() => closeMenu()} />
@@ -160,18 +172,54 @@
       {#if menu}
         <button use:portal class="scrim" aria-label={tr('Закрыть меню')} onclick={() => closeMenu()}></button>
         <div use:portal bind:this={menuElement} class="menu glass-overlay glass-overlay-menu" style:top="{menuAt.top}px" style:left="{menuAt.left}px" style:visibility={menuAt.ready ? 'visible' : 'hidden'} role="menu">
-          <div class="who">
-            {#if social.me}
-              <Avatar name={shownName(social.me)} color={social.me.color} src={avatarUrl(social.me)} size={44} />
-              <span class="who-text"><b class="ellipsis">{shownName(social.me)}</b><small class="muted">{tr('Аккаунт YouCloud')}</small></span>
-            {:else}
-              <span class="no-me big"><Icon name="person" size={24} /></span>
-              <span class="who-text"><b>{tr('Гость')}</b><small class="muted">{tr('Войди, чтобы видеть друзей')}</small></span>
-            {/if}
+          <div class="who-card">
+            <div class="who">
+              {#if social.me}
+                <span class="who-av"><Avatar name={shownName(social.me)} color={social.me.color} src={avatarUrl(social.me)} size={46} /></span>
+                <span class="who-text"><b class="ellipsis">{shownName(social.me)}</b><small class="muted">@{social.me.nick}</small></span>
+              {:else}
+                <span class="no-me big"><Icon name="person" size={24} /></span>
+                <span class="who-text"><b>{tr('Гость')}</b><small class="muted">{tr('Войди, чтобы видеть друзей')}</small></span>
+              {/if}
+            </div>
+            <div class="svc-dots" aria-label={tr('Подключённые сервисы')}>
+              {#each SERVICES as s (s.id)}
+                {@const ok = signedIn(s.id)}
+                <button
+                  class="svc-dot"
+                  class:ok
+                  onclick={() => place('settings')}
+                  title="{s.name}: {ok ? tr('Подключён') : tr('Не подключён')}"
+                  aria-label="{s.name}: {ok ? tr('Подключён') : tr('Не подключён')}"
+                >
+                  <ServiceGlyph service={s.id} size={15} />
+                </button>
+              {/each}
+            </div>
           </div>
-          <button class="item" role="menuitem" onclick={() => place('liked')}><Icon name="favorite" size={22} />{tr('Любимое')}</button>
-          <button class="item" role="menuitem" onclick={() => place('friends')}><Icon name="group" size={22} />{tr('Друзья')}</button>
-          <button class="item" role="menuitem" onclick={() => place('settings')}><Icon name="settings" size={22} />{tr('Настройки')}</button>
+
+          <div class="seg-list compact menu-nav">
+            <button class="seg-item item" class:on={app.route.name === 'liked'} role="menuitem" onclick={() => place('liked')}>
+              <Icon name="favorite" fill={app.route.name === 'liked'} size={21} /><span>{tr('Любимое')}</span>
+            </button>
+            <button class="seg-item item" class:on={app.route.name === 'friends'} role="menuitem" onclick={() => place('friends')}>
+              <Icon name="group" fill={app.route.name === 'friends'} size={21} /><span>{tr('Друзья')}</span>
+            </button>
+            <button class="seg-item item" class:on={app.route.name === 'settings'} role="menuitem" onclick={() => place('settings')}>
+              <Icon name="settings" fill={app.route.name === 'settings'} size={21} /><span>{tr('Настройки')}</span>
+            </button>
+          </div>
+
+          {#if !transparent}
+            <div class="theme-seg" role="group" aria-label={tr('Тема')}>
+              {#each themes as th (th.value)}
+                {@const on = app.theme === th.value}
+                <button class="t-seg" class:on onclick={() => pickTheme(th.value)} title={th.label} aria-label={th.label} aria-pressed={on}>
+                  <Icon name={th.icon} fill={on} size={18} />
+                </button>
+              {/each}
+            </div>
+          {/if}
         </div>
       {/if}
     </div>
@@ -399,13 +447,16 @@
   .menu {
     position: fixed;
     z-index: 99;
-    width: 260px;
+    width: 280px;
     max-width: calc(100vw - 24px);
     max-height: calc(100dvh - 24px);
     overflow-y: auto;
     overscroll-behavior: contain;
-    padding: 8px;
-    border-radius: var(--r-xl);
+    padding: 10px;
+    border-radius: var(--r-2xl);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
     transform-origin: top right;
     animation: pop var(--d-fast) var(--spring-fast);
   }
@@ -415,11 +466,22 @@
       transform: scale(0.9);
     }
   }
+  .who-card {
+    padding: 12px;
+    border-radius: var(--r-xl);
+    background: color-mix(in oklab, var(--on-surface) 6%, transparent);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
   .who {
     display: flex;
     align-items: center;
     gap: 12px;
-    padding: 10px 10px 14px;
+  }
+  .who-av :global(.avatar .face) {
+    border-radius: 0;
+    clip-path: var(--shape-sunny);
   }
   .who-text {
     display: flex;
@@ -427,25 +489,87 @@
     min-width: 0;
   }
   .who-text small {
-    font-size: 13px;
+    font-size: 12.5px;
+  }
+  .svc-dots {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 4px;
+  }
+  .svc-dot {
+    height: 30px;
+    display: grid;
+    place-items: center;
+    border-radius: var(--r-s);
+    background: color-mix(in oklab, var(--on-surface) 6%, transparent);
+    color: var(--on-surface-variant);
+    opacity: 0.65;
+    transition: background-color 180ms var(--ease-emph), color 180ms var(--ease-emph), opacity 180ms;
+  }
+  .svc-dot.ok {
+    background: var(--primary-container);
+    color: var(--on-primary-container);
+    opacity: 1;
+  }
+  .svc-dot:hover {
+    opacity: 1;
+  }
+  .menu-nav {
+    width: 100%;
   }
   .item {
     display: flex;
     align-items: center;
-    gap: 14px;
+    gap: 12px;
     width: 100%;
-    height: 48px;
+    height: 46px;
     padding: 0 14px;
-    border-radius: var(--r-l);
+    background: color-mix(in oklab, var(--on-surface) 5%, transparent);
     font-weight: 600;
-    transition: background-color 150ms var(--ease-emph);
+    font-size: 14.5px;
+    transition: background-color 150ms var(--ease-emph), color 150ms var(--ease-emph);
   }
   .item:hover {
     background: var(--state-hover);
   }
+  .item.on {
+    background: var(--secondary-container);
+    color: var(--on-secondary-container);
+    font-weight: 700;
+  }
   .item:active {
-    border-radius: var(--r-s);
     background: var(--state-press);
+  }
+  .theme-seg {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 3px;
+  }
+  .t-seg {
+    height: 36px;
+    display: grid;
+    place-items: center;
+    border-radius: 6px;
+    background: color-mix(in oklab, var(--on-surface) 6%, transparent);
+    color: var(--on-surface-variant);
+    transition: background-color 180ms var(--ease-emph), color 180ms var(--ease-emph);
+  }
+  .t-seg:first-child {
+    border-top-left-radius: var(--r-full);
+    border-bottom-left-radius: var(--r-full);
+  }
+  .t-seg:last-child {
+    border-top-right-radius: var(--r-full);
+    border-bottom-right-radius: var(--r-full);
+  }
+  .t-seg:hover {
+    background: var(--state-hover);
+    color: var(--on-surface);
+  }
+  .t-seg.on {
+    border-radius: var(--r-full);
+    background: var(--primary);
+    color: var(--on-primary);
   }
 
   /* The bar itself narrow (a panel beside it): the name goes, so the search keeps its room. */

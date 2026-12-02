@@ -203,4 +203,113 @@ class CastSupportTest {
         assertEquals("audio/webm", CastStreamServer.sniff(webm, webm.size))
         assertEquals("video/mp2t", CastStreamServer.sniff(ts, ts.size))
     }
+
+    @Test
+    fun laggingCastRefillAndAppendToEndDoNotDuplicateOrMisplaceItems() {
+        val state = newState()
+        state.onSetMediaItems(
+            listOf(FakeItem("a"), FakeItem("b"), FakeItem("c"), FakeItem("d")),
+            startIndex = 0,
+            startPositionMs = 0L
+        )
+
+        // Wave refill while Cast only reported count=2: sends [c, d, e, f] starting at castCount=2.
+        // c & d overlap existing tracked tail -> only e & f must be appended!
+        state.onAddMediaItems(
+            index = state.size(),
+            added = listOf(FakeItem("c"), FakeItem("d"), FakeItem("e"), FakeItem("f")),
+            castCountBeforeAdd = 2
+        )
+        assertEquals(listOf("a", "b", "c", "d", "e", "f"), state.snapshot().items.map { it.id })
+
+        // User calls addToQueue(g) while Cast STILL lags at count=2 -> must append at end, not index 2!
+        state.onAddMediaItems(
+            index = state.size(),
+            added = listOf(FakeItem("g")),
+            castCountBeforeAdd = 2
+        )
+        assertEquals(listOf("a", "b", "c", "d", "e", "f", "g"), state.snapshot().items.map { it.id })
+    }
+
+    @Test
+    fun castQueuePlayNextRemoveAndClearUpNextMaintainExactIndexAndPosition() {
+        val state = newState()
+        state.seedFromLocal(
+            localItems = listOf(FakeItem("t1"), FakeItem("t2"), FakeItem("t3"), FakeItem("t4")),
+            index = 1,
+            positionMs = 30_000L,
+            playing = true
+        )
+
+        // playNext("p1") inserts right after index 1 -> [t1, t2, p1, t3, t4], current stays t2@30s.
+        state.onAddMediaItems(index = 2, added = listOf(FakeItem("p1")), castCountBeforeAdd = 4)
+        var snap = state.snapshot()
+        assertEquals(listOf("t1", "t2", "p1", "t3", "t4"), snap.items.map { it.id })
+        assertEquals(1, snap.index)
+        assertEquals(30_000L, snap.positionMs)
+
+        // Remove track before current (index 0, "t1") -> current shifts to index 0 ("t2"), position kept!
+        state.onRemoveMediaItems(0, 1)
+        snap = state.snapshot()
+        assertEquals(listOf("t2", "p1", "t3", "t4"), snap.items.map { it.id })
+        assertEquals(0, snap.index)
+        assertEquals(30_000L, snap.positionMs)
+
+        // Remove current track (index 0, "t2") -> advances to "p1" at index 0, position resets to 0.
+        state.onRemoveMediaItems(0, 1)
+        snap = state.snapshot()
+        assertEquals(listOf("p1", "t3", "t4"), snap.items.map { it.id })
+        assertEquals(0, snap.index)
+        assertEquals(0L, snap.positionMs)
+
+        // clearUpNext -> keeps only current ("p1").
+        state.onRemoveMediaItems(1, 3)
+        snap = state.snapshot()
+        assertEquals(listOf("p1"), snap.items.map { it.id })
+        assertEquals(0, snap.index)
+
+        // Removing last remaining track empties Cast tracker cleanly.
+        state.onRemoveMediaItems(0, 1)
+        snap = state.snapshot()
+        assertTrue(snap.items.isEmpty())
+        assertEquals(0, snap.index)
+        assertEquals(0L, snap.positionMs)
+    }
+
+    @Test
+    fun castQueueUndoSingleAndBatchClearRestoreMaintainExactIndexAndPosition() {
+        val state = newState()
+        state.seedFromLocal(
+            localItems = listOf(FakeItem("h1"), FakeItem("curr"), FakeItem("u1"), FakeItem("u2")),
+            index = 1,
+            positionMs = 42_000L,
+            playing = true
+        )
+
+        // Remove history track h1 at 0 -> current shifts to 0, position preserved.
+        state.onRemoveMediaItems(0, 1)
+        var snap = state.snapshot()
+        assertEquals(listOf("curr", "u1", "u2"), snap.items.map { it.id })
+        assertEquals(0, snap.index)
+        assertEquals(42_000L, snap.positionMs)
+
+        // Undo removing h1 at 0 -> inserts before current, shifts index back to 1 without losing position!
+        state.onAddMediaItems(index = 0, added = listOf(FakeItem("h1")), castCountBeforeAdd = 3)
+        snap = state.snapshot()
+        assertEquals(listOf("h1", "curr", "u1", "u2"), snap.items.map { it.id })
+        assertEquals(1, snap.index)
+        assertEquals(42_000L, snap.positionMs)
+
+        // clearUpNext removes [u1, u2] (indices 2..4), then Undo batch-inserts [u1, u2] back at index 2.
+        state.onRemoveMediaItems(2, 4)
+        snap = state.snapshot()
+        assertEquals(listOf("h1", "curr"), snap.items.map { it.id })
+        assertEquals(1, snap.index)
+
+        state.onAddMediaItems(index = 2, added = listOf(FakeItem("u1"), FakeItem("u2")), castCountBeforeAdd = 2)
+        snap = state.snapshot()
+        assertEquals(listOf("h1", "curr", "u1", "u2"), snap.items.map { it.id })
+        assertEquals(1, snap.index)
+        assertEquals(42_000L, snap.positionMs)
+    }
 }

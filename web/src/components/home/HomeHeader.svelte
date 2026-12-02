@@ -26,10 +26,14 @@
   .kicker {
     display: inline-flex;
     align-items: center;
-    gap: 8px;
-    font-size: 12px;
+    gap: 7px;
+    height: 28px;
+    padding: 0 12px 0 9px;
+    border-radius: var(--r-full);
+    background: color-mix(in oklab, var(--on-surface) 8%, transparent);
+    font-size: 11.5px;
     font-weight: 800;
-    letter-spacing: 0.12em;
+    letter-spacing: 0.1em;
     text-transform: uppercase;
     color: var(--on-surface-variant);
   }

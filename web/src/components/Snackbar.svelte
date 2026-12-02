@@ -4,7 +4,10 @@
 
 <div class="stack" aria-live="polite">
   {#each toasts as t (t.id)}
-    <div class="snack">{t.text}</div>
+    <div class="snack glass-overlay">
+      <span class="dot" aria-hidden="true"></span>
+      <span>{t.text}</span>
+    </div>
   {/each}
 </div>
 
@@ -22,15 +25,25 @@
     pointer-events: none;
   }
   .snack {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
     max-width: min(560px, 90vw);
-    padding: 14px 20px;
-    border-radius: var(--r-m);
-    background: var(--inverse-surface);
-    color: var(--inverse-on-surface);
-    font-weight: 550;
+    padding: 12px 18px 12px 14px;
+    border-radius: var(--r-full);
+    background: color-mix(in oklab, var(--surface-container-highest) 88%, transparent);
+    color: var(--on-surface);
+    font-weight: 600;
     font-size: 14px;
-    box-shadow: var(--shadow);
+    box-shadow: var(--overlay-shadow);
     animation: in var(--d-spatial) var(--spring-fast);
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    flex: none;
+    border-radius: 50%;
+    background: var(--primary);
   }
   @keyframes in {
     from {

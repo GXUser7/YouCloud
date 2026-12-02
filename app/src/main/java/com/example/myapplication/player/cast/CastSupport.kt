@@ -211,8 +211,22 @@ internal class CastSupport(
                         "track='${restoring?.mediaMetadata?.title}' (id=${restoring?.mediaId})"
                 )
             } else {
-                val localItems = (0 until from.mediaItemCount).map(from::getMediaItemAt).filter { it.localConfiguration != null }
-                val localIndex = from.currentMediaItem?.let(localItems::indexOf)?.takeIf { it >= 0 } ?: 0
+                val rawItems = (0 until from.mediaItemCount).map(from::getMediaItemAt)
+                val rawCurrentIdx = from.currentMediaItemIndex
+                val currentMediaId = runCatching { from.currentMediaItem?.mediaId }.getOrNull()
+                val localItems = ArrayList<MediaItem>(rawItems.size)
+                var mappedIndex = -1
+                rawItems.forEachIndexed { idx, item ->
+                    if (item.localConfiguration != null) {
+                        if (idx == rawCurrentIdx) mappedIndex = localItems.size
+                        localItems += item
+                    }
+                }
+                val localIndex = when {
+                    mappedIndex >= 0 -> mappedIndex
+                    !currentMediaId.isNullOrBlank() -> localItems.indexOfFirst { it.mediaId == currentMediaId }.takeIf { it >= 0 } ?: 0
+                    else -> 0
+                }
                 position = from.currentPosition.coerceAtLeast(0L)
                 playing = from.playWhenReady
                 tracker.seedFromLocal(localItems, localIndex, position, playing)
@@ -231,6 +245,9 @@ internal class CastSupport(
                     // Whatever is wrong with the queue, the music stops rather than the app.
                     Log.w(TAG, "Couldn't hand the queue over", e)
                 }
+            } else {
+                // Emptied queue while casting must not resurrect an older pre-Cast queue on local.
+                runCatching { transferTarget.clearMediaItems() }
             }
             mediaSession.player = target
             if (toCast) handler.post(snapshot)
@@ -239,7 +256,7 @@ internal class CastSupport(
         if (toCast) {
             com.example.myapplication.player.restore.RestoreState.report("main", false)
             com.example.myapplication.player.restore.RestoreState.report("helper", false)
-            com.example.myapplication.player.restore.RestoreState.off(target.currentMediaItem?.mediaId)
+            com.example.myapplication.player.restore.RestoreState.off(runCatching { target.currentMediaItem?.mediaId }.getOrNull())
         }
         AudioOutputs.castingTo.value = if (toCast) {
             castContext?.sessionManager?.currentCastSession?.castDevice?.friendlyName ?: "Chromecast"
@@ -348,53 +365,77 @@ internal class CastSupport(
         }
 
         override fun addMediaItem(mediaItem: MediaItem) {
-            tracker.onAddMediaItems(delegate.mediaItemCount, listOf(mediaItem), delegate.mediaItemCount)
+            tracker.onAddMediaItems(tracker.size(), listOf(mediaItem), delegate.mediaItemCount)
             super.addMediaItem(mediaItem)
         }
 
         override fun addMediaItem(index: Int, mediaItem: MediaItem) {
-            tracker.onAddMediaItems(index, listOf(mediaItem), delegate.mediaItemCount)
-            super.addMediaItem(index, mediaItem)
+            val castCount = delegate.mediaItemCount
+            tracker.onAddMediaItems(index, listOf(mediaItem), castCount)
+            super.addMediaItem(index.coerceIn(0, castCount), mediaItem)
         }
 
         override fun addMediaItems(mediaItems: MutableList<MediaItem>) {
-            tracker.onAddMediaItems(delegate.mediaItemCount, mediaItems, delegate.mediaItemCount)
+            tracker.onAddMediaItems(tracker.size(), mediaItems, delegate.mediaItemCount)
             super.addMediaItems(mediaItems)
         }
 
         override fun addMediaItems(index: Int, mediaItems: MutableList<MediaItem>) {
-            tracker.onAddMediaItems(index, mediaItems, delegate.mediaItemCount)
-            super.addMediaItems(index, mediaItems)
+            val castCount = delegate.mediaItemCount
+            tracker.onAddMediaItems(index, mediaItems, castCount)
+            super.addMediaItems(index.coerceIn(0, castCount), mediaItems)
         }
 
         override fun removeMediaItem(index: Int) {
             tracker.onRemoveMediaItems(index, index + 1)
-            super.removeMediaItem(index)
+            val castCount = delegate.mediaItemCount
+            if (index in 0 until castCount) {
+                super.removeMediaItem(index)
+            }
         }
 
         override fun removeMediaItems(fromIndex: Int, toIndex: Int) {
             tracker.onRemoveMediaItems(fromIndex, toIndex)
-            super.removeMediaItems(fromIndex, toIndex)
+            val castCount = delegate.mediaItemCount
+            val safeFrom = fromIndex.coerceIn(0, castCount)
+            val safeTo = toIndex.coerceIn(safeFrom, castCount)
+            if (safeFrom < safeTo) {
+                super.removeMediaItems(safeFrom, safeTo)
+            }
         }
 
         override fun moveMediaItem(currentIndex: Int, newIndex: Int) {
             tracker.onMoveMediaItems(currentIndex, currentIndex + 1, newIndex)
-            super.moveMediaItem(currentIndex, newIndex)
+            val castCount = delegate.mediaItemCount
+            if (currentIndex in 0 until castCount && newIndex in 0 until castCount && currentIndex != newIndex) {
+                super.moveMediaItem(currentIndex, newIndex)
+            }
         }
 
         override fun moveMediaItems(fromIndex: Int, toIndex: Int, newIndex: Int) {
             tracker.onMoveMediaItems(fromIndex, toIndex, newIndex)
-            super.moveMediaItems(fromIndex, toIndex, newIndex)
+            val castCount = delegate.mediaItemCount
+            val movedCount = toIndex - fromIndex
+            if (movedCount > 0 && fromIndex >= 0 && toIndex <= castCount && newIndex in 0..(castCount - movedCount)) {
+                super.moveMediaItems(fromIndex, toIndex, newIndex)
+            }
         }
 
         override fun replaceMediaItem(index: Int, mediaItem: MediaItem) {
             tracker.onReplaceMediaItems(index, index + 1, listOf(mediaItem))
-            super.replaceMediaItem(index, mediaItem)
+            if (index in 0 until delegate.mediaItemCount) {
+                super.replaceMediaItem(index, mediaItem)
+            }
         }
 
         override fun replaceMediaItems(fromIndex: Int, toIndex: Int, mediaItems: MutableList<MediaItem>) {
             tracker.onReplaceMediaItems(fromIndex, toIndex, mediaItems)
-            super.replaceMediaItems(fromIndex, toIndex, mediaItems)
+            val castCount = delegate.mediaItemCount
+            val safeFrom = fromIndex.coerceIn(0, castCount)
+            val safeTo = toIndex.coerceIn(safeFrom, castCount)
+            if (safeFrom < safeTo) {
+                super.replaceMediaItems(safeFrom, safeTo, mediaItems)
+            }
         }
 
         override fun clearMediaItems() {
@@ -424,7 +465,9 @@ internal class CastSupport(
 
         override fun seekTo(mediaItemIndex: Int, positionMs: Long) {
             tracker.onSeek(mediaItemIndex, positionMs)
-            super.seekTo(mediaItemIndex, positionMs)
+            if (mediaItemIndex in 0 until delegate.mediaItemCount) {
+                super.seekTo(mediaItemIndex, positionMs)
+            }
         }
 
         override fun seekToDefaultPosition() {
@@ -434,7 +477,9 @@ internal class CastSupport(
 
         override fun seekToDefaultPosition(mediaItemIndex: Int) {
             tracker.onSeek(mediaItemIndex, 0L)
-            super.seekToDefaultPosition(mediaItemIndex)
+            if (mediaItemIndex in 0 until delegate.mediaItemCount) {
+                super.seekToDefaultPosition(mediaItemIndex)
+            }
         }
 
         override fun getDuration(): Long = effectiveDurationMs()
@@ -442,12 +487,15 @@ internal class CastSupport(
         override fun getContentDuration(): Long = effectiveDurationMs()
 
         override fun getMediaItemAt(index: Int): MediaItem {
-            val raw = super.getMediaItemAt(index)
-            return patchMediaItem(raw, index) ?: raw
+            if (index !in 0 until delegate.mediaItemCount) {
+                return tracker.itemAt(index) ?: MediaItem.EMPTY
+            }
+            val raw = runCatching { super.getMediaItemAt(index) }.getOrNull()
+            return patchMediaItem(raw, index) ?: raw ?: tracker.itemAt(index) ?: MediaItem.EMPTY
         }
 
         override fun getCurrentMediaItem(): MediaItem? {
-            val raw = super.getCurrentMediaItem()
+            val raw = runCatching { super.getCurrentMediaItem() }.getOrNull()
             return patchMediaItem(raw, super.getCurrentMediaItemIndex())
         }
 

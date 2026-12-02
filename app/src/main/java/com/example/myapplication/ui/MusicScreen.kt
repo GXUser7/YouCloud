@@ -195,6 +195,7 @@ import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Deselect
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Radio
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.filled.Favorite
@@ -231,8 +232,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -304,7 +303,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.SideEffect
@@ -497,9 +495,13 @@ fun MusicScreen(viewModel: MusicViewModel) {
     // whole screen each time. Only the seek bar, the lyrics and the mini player's progress read it.
     val playbackPosition = viewModel.playbackPositionMs.collectAsState()
     val playbackDurationMs by viewModel.playbackDurationMs.collectAsState()
-    val isCasting = com.example.myapplication.player.AudioOutputs.castingTo.collectAsState().value != null
+    val castingTo by com.example.myapplication.player.AudioOutputs.castingTo.collectAsState()
+    val isCasting = castingTo != null
     val screen by viewModel.screen.collectAsState()
     val activeQueue by viewModel.activeQueue.collectAsState()
+    val pinnedQueueIds by viewModel.pinnedQueueTrackIds.collectAsState()
+    val queueUndo by viewModel.queueUndo.collectAsState()
+    val waveRefilling by viewModel.waveRefilling.collectAsState()
     val userId by viewModel.userId.collectAsState()
     val playlists by viewModel.playlists.collectAsState(initial = emptyList())
     val selectedPlaylist by viewModel.selectedPlaylist.collectAsState()
@@ -507,6 +509,7 @@ fun MusicScreen(viewModel: MusicViewModel) {
     val needsRelogin by viewModel.needsRelogin.collectAsState()
     val homeSelectedTab by viewModel.homeSelectedTab.collectAsState()
     var showTrackActionsDialog by remember { mutableStateOf(false) }
+    var trackMenuRequest by remember { mutableStateOf<TrackMenuRequest?>(null) }
     // The full player pulled off its place: see TrackDetailScreen's onPulledChange.
     var playerPulled by remember { mutableStateOf(false) }
     // A finger on the full player, which may be about to pull it down.
@@ -774,6 +777,7 @@ fun MusicScreen(viewModel: MusicViewModel) {
         }
         androidx.compose.runtime.CompositionLocalProvider(
             LocalAlbumLibrary provides albumLibrary,
+            LocalOpenTrackMenu provides { track, extra -> trackMenuRequest = TrackMenuRequest(track, extra) },
             LocalFrostSources provides emptyList(),
             LocalNowPlaying provides NowPlaying(isPlaying, playingFrom, currentTrackId),
             LocalDownloadedIds provides downloadedIds,
@@ -1711,26 +1715,33 @@ fun MusicScreen(viewModel: MusicViewModel) {
                     TrackDetailScreen(
                         track = track,
                         activeQueue = activeQueue,
-                        // A radio/wave queue defines its own order; picking a track in it still plays it.
-                        onReorderQueue = if (yandexRadioOn) null else viewModel::reorderActiveQueue,
-                        queueNote = when (activeRadioKind) {
-                            ActiveRadioKind.YANDEX_WAVE -> tr(
-                                "%s подбирает Яндекс и сам добавляет новые треки. Нажмите на трек, чтобы перейти к нему",
-                                tr("Порядок «Моей волны»")
-                            )
-                            ActiveRadioKind.MULTI_WAVE -> tr("Порядок «Моей волны» собирается из подключённых сервисов и пополняется сам. Нажмите на трек, чтобы перейти к нему")
-                            ActiveRadioKind.YANDEX_TRACK -> tr(
-                                "%s подбирает Яндекс и сам добавляет новые треки. Нажмите на трек, чтобы перейти к нему",
-                                tr("Порядок радио")
-                            )
-                            ActiveRadioKind.SOUNDCLOUD_TRACK -> tr("Порядок радио подбирает SoundCloud и сам добавляет новые треки. Нажмите на трек, чтобы перейти к нему")
-                            ActiveRadioKind.SPOTIFY_TRACK -> tr("Порядок радио подбирает Spotify и сам добавляет новые треки. Нажмите на трек, чтобы перейти к нему")
-                            ActiveRadioKind.YOUTUBE_TRACK -> tr("Порядок радио подбирает YouTube Music и сам добавляет новые треки. Нажмите на трек, чтобы перейти к нему")
-                            null -> null
+                        pinnedQueueIds = pinnedQueueIds,
+                        queueUndo = queueUndo,
+                        waveRefilling = waveRefilling,
+                        activeRadioKind = activeRadioKind,
+                        togetherState = togetherState,
+                        castingTo = castingTo,
+                        playingFrom = playingFrom,
+                        // Guests follow the host's queue order; local & My Wave/radio queues can be reordered cleanly.
+                        onReorderQueue = if (togetherState is com.example.myapplication.together.TogetherState.Joined) {
+                            null
+                        } else {
+                            viewModel::reorderActiveQueue
                         },
                         onPlayTrackFromQueue = { qTrack ->
                             viewModel.playQueuedTrack(qTrack, activeQueue, fromQueueManager = true)
                         },
+                        onRemoveFromQueue = viewModel::removeFromQueue,
+                        onClearUpNext = viewModel::clearUpNext,
+                        onUndoQueue = viewModel::undoQueueEdit,
+                        onDismissQueueUndo = viewModel::dismissQueueUndo,
+                        onRequestMoreWave = viewModel::requestMoreWaveTracks,
+                        onDisconnectCast = {
+                            runCatching {
+                                com.google.android.gms.cast.framework.CastContext.getSharedInstance()?.sessionManager?.endCurrentSession(true)
+                            }
+                        },
+                        onOpenTogether = { showTogether = true },
                         isFavorite = favorite != null,
                         favoriteTrack = favorite,
                         downloadState = favorite?.downloadState,
@@ -1976,6 +1987,105 @@ fun MusicScreen(viewModel: MusicViewModel) {
             onCrossfade = viewModel.settingsRepo::setCrossfadeSeconds
         )
     }
+
+    trackMenuRequest?.let { req ->
+        val capturedTrack = req.track
+        val favoriteEntry = favorites.firstOrNull { it.id == capturedTrack.id }
+        val downloadedInPlaylist = playlists.any { pl ->
+            pl.tracks.any { it.id == capturedTrack.id && it.downloadState == DownloadState.DOWNLOADED }
+        }
+        val isLocal = capturedTrack.urn?.startsWith("local:") == true
+        val isLive = capturedTrack.liveVideoId != null
+        val canRedownload = !isLocal && !isLive && (favoriteEntry != null || downloadedInPlaylist)
+        val radioSpec: Triple<String, String, ImageVector>? = when {
+            capturedTrack.spotifyId != null && spotifyAccount != null -> Triple(
+                tr("Радио по треку"),
+                tr("Трек и похожие записи из каталога Spotify — без конца"),
+                Icons.Rounded.Radio
+            )
+            capturedTrack.youTubeVideoId != null -> Triple(
+                tr("Радио по треку"),
+                tr("Трек и то, что YouTube Music поставит за ним — без конца"),
+                Icons.Rounded.Radio
+            )
+            capturedTrack.urn?.startsWith("yandex:track:") == true && hasYandexToken -> Triple(
+                tr("Моя волна по треку"),
+                tr("Трек, а за ним радио Яндекс Музыки — без конца, под то, что слушаешь"),
+                Icons.Rounded.Waves
+            )
+            isSoundCloudTrack(capturedTrack) && clientId.isNotBlank() -> Triple(
+                tr("Радио по треку"),
+                tr("Трек, а за ним похожие треки SoundCloud — без конца"),
+                Icons.Rounded.Radio
+            )
+            else -> null
+        }
+        TrackContextMenuSheet(
+            request = req,
+            favoriteEntry = favoriteEntry,
+            downloadedInPlaylist = downloadedInPlaylist,
+            downloadProgress = { downloadProgress[capturedTrack.id] },
+            playlists = playlists,
+            onDismiss = { trackMenuRequest = null },
+            onPlayNext = { viewModel.playNext(capturedTrack) },
+            onAddToQueue = { viewModel.addToQueue(capturedTrack) },
+            onToggleFavorite = { viewModel.toggleFavorite(capturedTrack) },
+            onAddToPlaylist = { playlist ->
+                if (favoriteEntry != null) {
+                    viewModel.addFavoriteTrackToPlaylist(playlist.id, favoriteEntry)
+                } else {
+                    viewModel.addTrackToPlaylist(playlist.id, capturedTrack)
+                }
+            },
+            onCreatePlaylist = { name -> viewModel.createPlaylist(name) },
+            onOpenArtist = { artist ->
+                viewModel.openArtistDetails(
+                    userId = artist.id ?: 0L,
+                    permalinkUrl = artist.permalinkUrl,
+                    username = artist.username,
+                    trackUrn = capturedTrack.urn,
+                    avatarUrl = artist.avatarUrl
+                )
+            },
+            onOpenAlbum = if (trackCanOpenAlbum(capturedTrack)) {
+                { viewModel.openTrackAlbum(capturedTrack) }
+            } else {
+                null
+            },
+            onRadio = radioSpec?.let {
+                {
+                    when {
+                        capturedTrack.spotifyId != null -> viewModel.playSpotifyRadio(capturedTrack)
+                        capturedTrack.youTubeVideoId != null -> viewModel.playYtRadio(capturedTrack)
+                        capturedTrack.urn?.startsWith("yandex:track:") == true -> viewModel.playYandexRadio(capturedTrack)
+                        isSoundCloudTrack(capturedTrack) -> viewModel.playSoundCloudRadio(capturedTrack)
+                    }
+                }
+            },
+            radioLabel = radioSpec?.first.orEmpty(),
+            radioDescription = radioSpec?.second.orEmpty(),
+            radioIcon = radioSpec?.third ?: Icons.Rounded.Radio,
+            onDownload = if (!isLocal && !isLive) {
+                { viewModel.downloadTrack(capturedTrack) }
+            } else {
+                null
+            },
+            onRedownload = if (canRedownload) {
+                { viewModel.redownloadTrack(capturedTrack) }
+            } else {
+                null
+            },
+            onDeleteDownload = req.extra.onRequestDeleteDownload
+                ?: favoriteEntry
+                    ?.takeIf { it.downloadState == DownloadState.DOWNLOADED }
+                    ?.let { fav -> { viewModel.deleteDownloadedTrack(fav) } },
+            onOpenFriends = {
+                friendsOnRequests = false
+                viewModel.openFriends()
+            },
+            onOpenProfile = viewModel::openProfile
+        )
+    }
 }
 
 /** The places home switches between, in the order the floating toolbar shows them. */
@@ -2056,6 +2166,7 @@ private fun ytShelfItems(
                 subtitle = track.user?.username,
                 artworkUrl = track.artworkUrl,
                 trackId = track.id,
+                track = track,
                 onClick = { onPlay(track, shelf.tracks) }
             )
         )
@@ -4002,6 +4113,7 @@ private fun ShelfGenrePages(items: List<HeroItem>, state: androidx.compose.found
 @Composable
 private fun ShelfBlock(item: HeroItem, round: Boolean) {
     val haptic = LocalHapticFeedback.current
+    val openTrackMenu = LocalOpenTrackMenu.current
     val interaction = remember { MutableInteractionSource() }
     val cover = LocalShelfMetrics.current.blockCover
     val playing = item.isPlaying || LocalNowPlaying.current.lights(item.source, item.trackId)
@@ -4009,10 +4121,20 @@ private fun ShelfBlock(item: HeroItem, round: Boolean) {
         modifier = Modifier
             .fillMaxWidth()
             .height(cover)
-            .clickable(interactionSource = interaction, indication = null) {
-                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                item.onClick()
-            },
+            .combinedClickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    item.onClick()
+                },
+                onLongClick = item.track?.let { t ->
+                    {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        openTrackMenu(t, TrackMenuExtra())
+                    }
+                }
+            ),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(14.dp)
     ) {
@@ -4162,15 +4284,26 @@ private fun TileCaption(item: HeroItem, center: Boolean = false) {
 @Composable
 private fun ShelfSquare(item: HeroItem, modifier: Modifier = Modifier, fill: Boolean = false) {
     val haptic = LocalHapticFeedback.current
+    val openTrackMenu = LocalOpenTrackMenu.current
     val interaction = remember { MutableInteractionSource() }
     val size = LocalShelfMetrics.current.square
     Column(
         modifier = modifier
             .then(if (fill) Modifier.fillMaxWidth() else Modifier.width(size))
-            .clickable(interactionSource = interaction, indication = null) {
-                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                item.onClick()
-            },
+            .combinedClickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    item.onClick()
+                },
+                onLongClick = item.track?.let { t ->
+                    {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        openTrackMenu(t, TrackMenuExtra())
+                    }
+                }
+            ),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         ShelfCover(
@@ -4219,15 +4352,26 @@ private fun ShelfCircle(item: HeroItem, modifier: Modifier = Modifier, fill: Boo
 @Composable
 private fun ShelfLive(item: HeroItem, modifier: Modifier = Modifier, fill: Boolean = false) {
     val haptic = LocalHapticFeedback.current
+    val openTrackMenu = LocalOpenTrackMenu.current
     val interaction = remember { MutableInteractionSource() }
     val width = LocalShelfMetrics.current.live
     Column(
         modifier = modifier
             .then(if (fill) Modifier.fillMaxWidth() else Modifier.width(width))
-            .clickable(interactionSource = interaction, indication = null) {
-                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                item.onClick()
-            },
+            .combinedClickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    item.onClick()
+                },
+                onLongClick = item.track?.let { t ->
+                    {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        openTrackMenu(t, TrackMenuExtra())
+                    }
+                }
+            ),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Box(
@@ -4256,16 +4400,27 @@ private fun ShelfLive(item: HeroItem, modifier: Modifier = Modifier, fill: Boole
 @Composable
 private fun ShelfTrack(item: HeroItem, modifier: Modifier = Modifier) {
     val haptic = LocalHapticFeedback.current
+    val openTrackMenu = LocalOpenTrackMenu.current
     val interaction = remember { MutableInteractionSource() }
     val playing = item.isPlaying || LocalNowPlaying.current.lights(item.source, item.trackId)
     Row(
         modifier = modifier
             .height(ShelfTrackHeight)
             .clip(RoundedCornerShape(18.dp))
-            .clickable(interactionSource = interaction, indication = androidx.compose.material3.ripple()) {
-                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                item.onClick()
-            },
+            .combinedClickable(
+                interactionSource = interaction,
+                indication = androidx.compose.material3.ripple(),
+                onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    item.onClick()
+                },
+                onLongClick = item.track?.let { t ->
+                    {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        openTrackMenu(t, TrackMenuExtra())
+                    }
+                }
+            ),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(14.dp)
     ) {
@@ -4957,6 +5112,7 @@ private data class HeroItem(
     // queue is started from, or a track by its id; [isPlaying] lights it whatever they say.
     val source: String? = null,
     val trackId: Long? = null,
+    val track: SoundCloudTrack? = null,
     val isPlaying: Boolean = false,
     val isLoading: Boolean = false,
     val onClick: () -> Unit
@@ -5080,6 +5236,7 @@ private fun HomeHeroCarousel(
 ) {
     if (items.isEmpty()) return
     val haptic = LocalHapticFeedback.current
+    val openTrackMenu = LocalOpenTrackMenu.current
     val scope = rememberCoroutineScope()
     val pagerState = rememberPagerState { items.size }
     val density = LocalDensity.current
@@ -5129,15 +5286,25 @@ private fun HomeHeroCarousel(
                             // The cover in front floats above the backdrop; strips sit on it.
                             shadowElevation = (1f - d.absoluteValue.coerceIn(0f, 1f)) * 14.dp.toPx()
                         }
-                        .clickable {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            // A strip brings its cover to the front; the cover in front opens.
-                            if (page == pagerState.currentPage) {
-                                item.onClick()
+                        .combinedClickable(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                // A strip brings its cover to the front; the cover in front opens.
+                                if (page == pagerState.currentPage) {
+                                    item.onClick()
+                                } else {
+                                    scope.launch { pagerState.animateScrollToPage(page) }
+                                }
+                            },
+                            onLongClick = if (page == pagerState.currentPage && item.track != null) {
+                                {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    openTrackMenu(item.track, TrackMenuExtra())
+                                }
                             } else {
-                                scope.launch { pagerState.animateScrollToPage(page) }
+                                null
                             }
-                        }
+                        )
                 ) {
                     Box(
                         modifier = Modifier
@@ -5321,7 +5488,7 @@ internal val LocalNowPlaying = androidx.compose.runtime.compositionLocalOf { Now
  * The ids of the tracks on the phone, for the cards that mark them (home's songs): as with
  * [LocalNowPlaying], a download finishing composes those again, not the screens around them.
  */
-private val LocalDownloadedIds = androidx.compose.runtime.compositionLocalOf<Set<Long>> { emptySet() }
+internal val LocalDownloadedIds = androidx.compose.runtime.compositionLocalOf<Set<Long>> { emptySet() }
 
 /**
  * Animated equaliser bars — the playing cue that replaced morphing the cover itself. [running]
@@ -8259,13 +8426,12 @@ private fun DownloadsScreen(
     }
 
     val albumLibrary = LocalAlbumLibrary.current
+    val openTrackMenu = LocalOpenTrackMenu.current
     val isActive = currentTrackId != null && tracks.any { it.id == currentTrackId }
     val listState = rememberLazyListState()
     val collapsed = rememberCollapsed(listState, MixCoverHeight - 140.dp)
     // The tracks asked to be deleted, until that is confirmed or called off.
     var pendingDelete by remember { mutableStateOf<List<FavoriteTrack>?>(null) }
-    // A row held: its menu, to delete the track or start picking tracks.
-    var menuFor by remember { mutableStateOf<Long?>(null) }
     // The tracks picked, to delete together; null while nothing is being picked. The last one
     // unpicked ends the picking, as Android's own lists do.
     var picked by remember { mutableStateOf<Set<Long>?>(null) }
@@ -8283,7 +8449,6 @@ private fun DownloadsScreen(
     LaunchedEffect(playerOpen) {
         if (playerOpen) {
             picked = null
-            menuFor = null
         }
     }
     BackHandler(enabled = picked != null) { picked = null }
@@ -8352,8 +8517,32 @@ private fun DownloadsScreen(
                                         canPick -> togglePicked(track.id)
                                     }
                                 },
-                                onLongClick = if (!canPick) null else {
-                                    { if (picking == null) menuFor = track.id else togglePicked(track.id) }
+                                onLongClick = when {
+                                    picking != null -> if (canPick) {
+                                        { togglePicked(track.id) }
+                                    } else {
+                                        null
+                                    }
+                                    else -> {
+                                        {
+                                            openTrackMenu(
+                                                track.toSoundCloudTrack(),
+                                                TrackMenuExtra(
+                                                    remoteArtworkUrl = track.artworkUrl,
+                                                    onSelectForMultiPick = if (canPick) {
+                                                        { picked = setOf(track.id) }
+                                                    } else {
+                                                        null
+                                                    },
+                                                    onRequestDeleteDownload = if (canPick) {
+                                                        { pendingDelete = listOf(track) }
+                                                    } else {
+                                                        null
+                                                    }
+                                                )
+                                            )
+                                        }
+                                    }
                                 },
                                 // One still downloading keeps its progress in the mark's place.
                                 checked = picking?.let { track.id in it },
@@ -8361,29 +8550,6 @@ private fun DownloadsScreen(
                                 debugPercentage = downloadedPercentages[track.id],
                                 flat = true
                             )
-                            DropdownMenu(
-                                expanded = menuFor == track.id,
-                                onDismissRequest = { menuFor = null },
-                                // Under the row's text, not its cover.
-                                offset = DpOffset(x = 76.dp, y = 0.dp)
-                            ) {
-                                DropdownMenuItem(
-                                    text = { Text(tr("Выбрать")) },
-                                    leadingIcon = { Icon(Icons.Rounded.Checklist, contentDescription = null) },
-                                    onClick = {
-                                        menuFor = null
-                                        picked = setOf(track.id)
-                                    }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text(tr("Удалить")) },
-                                    leadingIcon = { Icon(Icons.Default.Delete, contentDescription = null) },
-                                    onClick = {
-                                        menuFor = null
-                                        pendingDelete = listOf(track)
-                                    }
-                                )
-                            }
                         }
                     }
                 }
@@ -10402,7 +10568,7 @@ private val TrackRowHeight = 72.dp
 
 /** A track row's title, after a [DownloadedMark] when the track is on the phone. */
 @Composable
-private fun TrackRowTitle(
+internal fun TrackRowTitle(
     title: String,
     downloaded: Boolean,
     style: androidx.compose.ui.text.TextStyle = MaterialTheme.typography.titleMedium,
@@ -10649,7 +10815,7 @@ private fun trackServiceName(track: SoundCloudTrack): String = when {
     else -> "SoundCloud"
 }
 
-private fun SoundCloudTrack.artistLine(): String =
+internal fun SoundCloudTrack.artistLine(): String =
     // Was just the uploader, so a collaboration listed one name here while the player showed
     // several.
     artistNames ?: "Unknown Artist"
@@ -10664,12 +10830,20 @@ private fun TrackCard(
     isPlaying: Boolean = false,
     onClick: () -> Unit,
     onFavoriteClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
     position: GroupPosition = GroupPosition.Single,
     // Chart position, for an artist's top tracks.
     number: Int? = null,
     flat: Boolean = false
 ) {
-    TrackRowFrame(position = position, isSelected = isSelected, onClick = onClick, flat = flat) {
+    val openTrackMenu = LocalOpenTrackMenu.current
+    TrackRowFrame(
+        position = position,
+        isSelected = isSelected,
+        onClick = onClick,
+        flat = flat,
+        onLongClick = onLongClick ?: { openTrackMenu(track, TrackMenuExtra()) }
+    ) {
         if (number != null) {
             Text(
                 text = number.toString(),
@@ -10745,6 +10919,7 @@ private fun DownloadedTrackCard(
     position: GroupPosition = GroupPosition.Single,
     flat: Boolean = false
 ) {
+    val openTrackMenu = LocalOpenTrackMenu.current
     val downloading = track.downloadState == DownloadState.DOWNLOADING
     val trailing = downloading || checked != null || onDeleteDownload != null
     TrackRowFrame(
@@ -10753,7 +10928,11 @@ private fun DownloadedTrackCard(
         isSelected = checked ?: isSelected,
         onClick = onClick,
         flat = flat,
-        onLongClick = onLongClick
+        onLongClick = onLongClick ?: if (checked == null) {
+            { openTrackMenu(track.toSoundCloudTrack(), TrackMenuExtra(remoteArtworkUrl = track.artworkUrl)) }
+        } else {
+            null
+        }
     ) {
         // Cached cover when the track is downloaded, so the row still shows artwork offline.
         TrackRowArtwork(track.displayArtworkUrl, isCurrent = isSelected, isPlaying = isPlaying)
@@ -10818,10 +10997,23 @@ private fun DownloadedTrackCard(
 private fun TrackDetailScreen(
     track: SoundCloudTrack,
     activeQueue: List<SoundCloudTrack>,
-    // Null when the queue's order isn't the listener's to change; [queueNote] says why.
+    pinnedQueueIds: Set<Long> = emptySet(),
+    queueUndo: MusicViewModel.QueueUndoEvent? = null,
+    waveRefilling: Boolean = false,
+    activeRadioKind: ActiveRadioKind? = null,
+    togetherState: com.example.myapplication.together.TogetherState = com.example.myapplication.together.TogetherState.Idle,
+    castingTo: String? = null,
+    playingFrom: String? = null,
+    // Null when the queue's order isn't the listener's to change (e.g. Listen Together guest).
     onReorderQueue: ((Int, Int) -> Unit)?,
     onPlayTrackFromQueue: (SoundCloudTrack) -> Unit,
-    queueNote: String? = null,
+    onRemoveFromQueue: (Int) -> Unit = {},
+    onClearUpNext: () -> Unit = {},
+    onUndoQueue: () -> Unit = {},
+    onDismissQueueUndo: () -> Unit = {},
+    onRequestMoreWave: () -> Unit = {},
+    onDisconnectCast: () -> Unit = {},
+    onOpenTogether: () -> Unit = {},
     isFavorite: Boolean,
     favoriteTrack: FavoriteTrack?,
     downloadState: DownloadState?,
@@ -10879,35 +11071,64 @@ private fun TrackDetailScreen(
     }
     val haptic = LocalHapticFeedback.current
     // The queue: a sheet from below that follows the finger both ways and settles on a spring.
-    // 1: out of sight, 0: all the way up.
-    val queueHidden = remember { Animatable(1f) }
+    // 1: out of sight, 0: all the way up. Bounded to [0f, 1f] so a fast close never overshoots past
+    // 1f and bounces back below it (which previously kept the invisible scrim alive and created a
+    // cooldown before the next open).
+    val queueHidden = remember { Animatable(1f).apply { updateBounds(lowerBound = 0f, upperBound = 1f) } }
+    var queueTargetOpen by remember { mutableStateOf(false) }
     val queueScope = rememberCoroutineScope()
     var queueHeightPx by remember { mutableFloatStateOf(1f) }
-    val showQueue by remember { androidx.compose.runtime.derivedStateOf { queueHidden.value < 1f } }
+    val showQueue by remember { androidx.compose.runtime.derivedStateOf { queueHidden.value < 0.995f } }
     val flingPx = with(LocalDensity.current) { QueueFlingVelocity.toPx() }
+    val openQueueFlingPx = with(LocalDensity.current) { QueueOpenFlingVelocity.toPx() }
+    val closeQueueFlingPx = with(LocalDensity.current) { QueueCloseFlingVelocity.toPx() }
+    // Where the sheet was when the finger took it.
+    var queueDragFrom by remember { mutableFloatStateOf(1f) }
+    val startQueueDrag: () -> Unit = {
+        // Grabbing or swiping up mid-close immediately cancels the close and treats the pull as
+        // opening from closed — zero cooldown.
+        queueDragFrom = if (!queueTargetOpen && queueHidden.value > 0.5f) 1f else queueHidden.value
+        queueScope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { queueHidden.stop() }
+    }
     // Moves the sheet by [dy] pixels (down is positive); what it could take of them.
     val dragQueue: (Float) -> Float = { dy ->
+        if (dy < 0f && !queueTargetOpen) queueTargetOpen = true
         val before = queueHidden.value
         val after = (before + dy / queueHeightPx).coerceIn(0f, 1f)
         // Undispatched: moved in this very frame, not the next, or it trails the finger.
         queueScope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { queueHidden.snapTo(after) }
         (after - before) * queueHeightPx
     }
-    // Where the sheet was when the finger took it: a fifth of the way from there is enough.
-    var queueDragFrom by remember { mutableFloatStateOf(1f) }
-    // Let go: a fling decides, else how far it came; the fling's speed carries into the spring.
+    // Let go: a light upward flick or short drag opens; closing uses a critically-damped spring so
+    // it finishes briskly with zero bounce or re-open cooldown.
     val releaseQueue: (Float) -> Unit = { velocity ->
+        val openingFromClosed = queueDragFrom > 0.5f
         val open = when {
-            kotlin.math.abs(velocity) > flingPx -> velocity < 0f
-            queueDragFrom > 0.5f -> queueHidden.value < 1f - QueueMeantFraction
-            else -> queueHidden.value < QueueMeantFraction
+            velocity < -openQueueFlingPx -> true
+            velocity > closeQueueFlingPx -> false
+            openingFromClosed -> queueHidden.value < 1f - QueueOpenMeantFraction
+            else -> queueHidden.value < QueueCloseMeantFraction
         }
+        queueTargetOpen = open
         queueScope.launch {
-            queueHidden.animateTo(if (open) 0f else 1f, QueueSpring, initialVelocity = velocity / queueHeightPx)
+            if (open) {
+                queueHidden.animateTo(0f, QueueOpenSpring, initialVelocity = velocity / queueHeightPx)
+            } else {
+                queueHidden.animateTo(1f, QueueCloseSpring, initialVelocity = velocity / queueHeightPx)
+                if (!queueTargetOpen) queueHidden.snapTo(1f)
+            }
         }
     }
     val setQueueOpen: (Boolean) -> Unit = { open ->
-        queueScope.launch { queueHidden.animateTo(if (open) 0f else 1f, QueueSpring) }
+        queueTargetOpen = open
+        queueScope.launch {
+            if (open) {
+                queueHidden.animateTo(0f, QueueOpenSpring)
+            } else {
+                queueHidden.animateTo(1f, QueueCloseSpring)
+                if (!queueTargetOpen) queueHidden.snapTo(1f)
+            }
+        }
     }
     // Pulled down, the whole player follows the finger — shrinking back, its corners rounding,
     // the screen it was opened from showing above it — and, let go far or fast enough, folds
@@ -11109,22 +11330,42 @@ private fun TrackDetailScreen(
             .pointerInput(Unit) {
                 val velocity = VelocityTracker()
                 var pulling = PlayerPull.Undecided
+                var dragStartMs = 0L
+                var totalDy = 0f
+                var lastDy = 0f
+                var sampleCount = 0
                 detectVerticalDragGestures(
-                    onDragStart = {
+                    onDragStart = { startOffset ->
                         velocity.resetTracking()
-                        queueDragFrom = queueHidden.value
+                        dragStartMs = android.os.SystemClock.uptimeMillis()
+                        velocity.addPosition(dragStartMs, startOffset)
+                        totalDy = 0f
+                        lastDy = 0f
+                        sampleCount = 0
                         pulling = when {
-                            queueHidden.value < 1f -> PlayerPull.Queue
+                            queueTargetOpen -> PlayerPull.Queue
                             collapse.value > 0f -> PlayerPull.Player
                             else -> PlayerPull.Undecided
                         }
-                        queueScope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { queueHidden.stop() }
-                        queueScope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { collapse.stop() }
+                        if (pulling == PlayerPull.Queue) {
+                            startQueueDrag()
+                        } else {
+                            queueScope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { collapse.stop() }
+                        }
                     },
                     onVerticalDrag = { change, dy ->
                         velocity.addPosition(change.uptimeMillis, change.position)
+                        totalDy += dy
+                        lastDy = dy
+                        sampleCount++
                         if (pulling == PlayerPull.Undecided) {
-                            pulling = if (dy < 0f) PlayerPull.Queue else PlayerPull.Player
+                            pulling = if (dy < 0f) {
+                                startQueueDrag()
+                                PlayerPull.Queue
+                            } else {
+                                queueScope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { collapse.stop() }
+                                PlayerPull.Player
+                            }
                         }
                         change.consume()
                         when (pulling) {
@@ -11136,7 +11377,13 @@ private fun TrackDetailScreen(
                         }
                     },
                     onDragEnd = {
-                        val speed = velocity.calculateVelocity().y
+                        var speed = velocity.calculateVelocity().y
+                        val elapsedMs = (android.os.SystemClock.uptimeMillis() - dragStartMs).coerceAtLeast(16L)
+                        // Fast short flicks can deliver only 1-2 samples after touch slop; guard
+                        // against VelocityTracker returning 0 when movement stayed directional.
+                        if (speed == 0f && sampleCount <= 2 && elapsedMs <= 180L && lastDy != 0f && (totalDy * lastDy > 0f)) {
+                            speed = totalDy * 1000f / elapsedMs
+                        }
                         when (pulling) {
                             PlayerPull.Queue -> releaseQueue(speed)
                             PlayerPull.Player -> releaseCollapse(speed)
@@ -11431,26 +11678,54 @@ private fun TrackDetailScreen(
         }
 
         if (showQueue) {
-            // The player dims as the sheet comes up; a tap on it sends the sheet back down.
+            // The player dims as the sheet comes up; only catch taps while open so closing never
+            // steals taps from the player controls or creates a re-open cooldown.
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .graphicsLayer { alpha = 1f - queueHidden.value }
+                    .graphicsLayer { alpha = (1f - queueHidden.value).coerceIn(0f, 1f) }
                     .background(Color.Black.copy(alpha = 0.5f))
-                    .pointerInput(Unit) { detectTapGestures { setQueueOpen(false) } }
+                    .then(
+                        if (queueTargetOpen) {
+                            Modifier.pointerInput(Unit) { detectTapGestures { setQueueOpen(false) } }
+                        } else {
+                            Modifier
+                        }
+                    )
             )
-            QueueManagerPanel(
+            QueueTimelinePanel(
                 activeQueue = activeQueue,
                 currentTrack = track,
                 isPlaying = isPlaying,
+                shuffleEnabled = shuffleEnabled,
+                repeatMode = repeatMode,
+                pinnedQueueIds = pinnedQueueIds,
+                queueUndo = queueUndo,
+                waveRefilling = waveRefilling,
+                activeRadioKind = activeRadioKind,
+                togetherState = togetherState,
+                castingTo = castingTo,
+                playingFrom = playingFrom,
                 onDismiss = { setQueueOpen(false) },
                 onReorder = onReorderQueue,
-                note = queueNote,
                 onPlayTrack = onPlayTrackFromQueue,
+                onRemoveTrack = onRemoveFromQueue,
+                onClearUpNext = onClearUpNext,
+                onUndoQueue = onUndoQueue,
+                onDismissQueueUndo = onDismissQueueUndo,
+                onToggleShuffle = onShuffle,
+                onCycleRepeat = onRepeat,
+                onRequestMoreWave = onRequestMoreWave,
+                onDisconnectCast = onDisconnectCast,
+                onOpenTogether = {
+                    setQueueOpen(false)
+                    onOpenTogether()
+                },
                 sheetOffset = { queueHidden.value * queueHeightPx },
-                onSheetDragStart = { queueDragFrom = queueHidden.value },
+                onSheetDragStart = startQueueDrag,
                 onSheetDrag = dragQueue,
                 onSheetRelease = releaseQueue,
+                backHandlerEnabled = queueTargetOpen,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
@@ -13510,369 +13785,15 @@ private fun TextShade(shown: Boolean, chat: Boolean) {
 // How far the player's panel reaches up over the cover (see PlayerLayout).
 private val PlayerPanelOverlap = 44.dp
 
-private val AUTO_SCROLL_EDGE = 170.dp
-private val AUTO_SCROLL_SPEED = 6.dp
-private const val SWAP_INTERVAL_MS = 90L
-
-@Composable
-private fun QueueManagerPanel(
-    activeQueue: List<SoundCloudTrack>,
-    currentTrack: SoundCloudTrack,
-    isPlaying: Boolean,
-    onDismiss: () -> Unit,
-    // Null: the order can't be changed, no row is dragged.
-    onReorder: ((Int, Int) -> Unit)?,
-    onPlayTrack: (SoundCloudTrack) -> Unit,
-    // The sheet's own movement, done by the screen that holds it: how far down it is, moving it,
-    // and letting it go with a speed.
-    sheetOffset: () -> Float,
-    onSheetDragStart: () -> Unit,
-    onSheetDrag: (Float) -> Float,
-    onSheetRelease: (Float) -> Unit,
-    modifier: Modifier = Modifier,
-    // A line over the queue: whose order it is, when not the listener's.
-    note: String? = null
-) {
-    val haptic = LocalHapticFeedback.current
-    val density = androidx.compose.ui.platform.LocalDensity.current
-    val downloadedIds = LocalDownloadedIds.current
-    val lazyListState = rememberLazyListState()
-    var draggedIndex by remember { mutableStateOf<Int?>(null) }
-    // The finger's absolute position inside the list, and where within the row it grabbed.
-    // Tracking the pointer rather than an accumulated delta is the whole point of this rewrite:
-    // the finger can hold still at an edge while rows scroll underneath it, and the drop target
-    // updates on its own. The old version accumulated a delta, so a stationary finger meant no
-    // reordering at all — the list scrolled away and the row was recycled, killing the gesture.
-    var pointerY by remember { mutableStateOf(0f) }
-    var grabOffset by remember { mutableStateOf(0f) }
-    var autoScroll by remember { mutableStateOf(0f) }
-    val coroutineScope = rememberCoroutineScope()
-
-    var lastSwapAt by remember { mutableStateOf(0L) }
-    val settleDrag: () -> Unit = {
-        val from = draggedIndex
-        val now = System.currentTimeMillis()
-        // The list needs a frame or two to lay out after a swap. Settling again before then
-        // compares the pointer against stale geometry and swaps the same pair repeatedly —
-        // that was one haptic and one ExoPlayer moveMediaItem *per frame*.
-        if (from != null && now - lastSwapAt >= SWAP_INTERVAL_MS) {
-            val info = lazyListState.layoutInfo
-            val y = pointerY
-            val target = info.visibleItemsInfo.firstOrNull { candidate ->
-                candidate.index != from && y >= candidate.offset && y <= candidate.offset + candidate.size
-            }
-            if (target != null) {
-                onReorder?.invoke(from, target.index)
-                draggedIndex = target.index
-                lastSwapAt = now
-                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-            }
-        }
-    }
-
-    LaunchedEffect(autoScroll) {
-        if (autoScroll == 0f) return@LaunchedEffect
-        while (kotlinx.coroutines.currentCoroutineContext().isActive) {
-            withFrameNanos { }
-            val consumed = lazyListState.scrollBy(autoScroll)
-            settleDrag()
-            // Hit the end of the list — nothing left to scroll, so stop burning frames.
-            if (consumed == 0f) break
-        }
-    }
-
-    BackHandler(onBack = onDismiss)
-
-    // The list at its top hands a pull downward to the sheet, which then follows the finger; a
-    // pull back up takes the sheet up first before the list scrolls again.
-    val sheetScroll = remember(onSheetDrag, onSheetRelease) {
-        object : NestedScrollConnection {
-            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                if (available.y < 0f && sheetOffset() > 0f) return Offset(0f, onSheetDrag(available.y))
-                return Offset.Zero
-            }
-
-            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
-                if (available.y > 0f && source == NestedScrollSource.UserInput) {
-                    if (sheetOffset() == 0f) onSheetDragStart()
-                    return Offset(0f, onSheetDrag(available.y))
-                }
-                return Offset.Zero
-            }
-
-            override suspend fun onPreFling(available: androidx.compose.ui.unit.Velocity): androidx.compose.ui.unit.Velocity {
-                if (sheetOffset() > 0f) {
-                    onSheetRelease(available.y)
-                    return available
-                }
-                return androidx.compose.ui.unit.Velocity.Zero
-            }
-        }
-    }
-
-        Card(
-            shape = AppShapes.bottomSheet,
-            colors = CardDefaults.cardColors(
-                // Nearly solid: the player behind is only dimmed now, not blurred.
-                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.96f)
-            ),
-            modifier = modifier
-                // Taps on the sheet stay on it rather than reaching the scrim behind.
-                .pointerInput(Unit) {}
-        ) {
-            Column(
-                modifier = Modifier.fillMaxSize()
-            ) {
-                // The handle, and the whole strip around it, drags the sheet.
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(36.dp)
-                        .pointerInput(Unit) {
-                            val velocity = VelocityTracker()
-                            detectVerticalDragGestures(
-                                onDragStart = {
-                                    velocity.resetTracking()
-                                    onSheetDragStart()
-                                },
-                                onVerticalDrag = { change, dy ->
-                                    velocity.addPosition(change.uptimeMillis, change.position)
-                                    change.consume()
-                                    onSheetDrag(dy)
-                                },
-                                onDragEnd = { onSheetRelease(velocity.calculateVelocity().y) },
-                                onDragCancel = { onSheetRelease(0f) }
-                            )
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(40.dp, 5.dp)
-                            .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f))
-                    )
-                }
-
-            val queueKeys = remember(activeQueue) {
-                val counts = HashMap<Long, Int>(activeQueue.size)
-                activeQueue.map { track ->
-                    val seen = counts[track.id] ?: 0
-                    counts[track.id] = seen + 1
-                    if (seen == 0) "queue-${track.id}" else "queue-${track.id}-$seen"
-                }
-            }
-            LazyColumn(
-                state = lazyListState,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .nestedScroll(sheetScroll)
-                    .weight(1f),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                if (note != null) {
-                    item(key = "queue-note") {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 8.dp, vertical = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Waves,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Text(
-                                text = note,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                }
-                if (activeQueue.isEmpty()) {
-                    item {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 48.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = tr("Очередь пуста"),
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                }
-                itemsIndexed(activeQueue, key = { index, _ -> queueKeys[index] }) { index, trackItem ->
-                    val currentIndex by rememberUpdatedState(index)
-                    val isCurrent = trackItem.id == currentTrack.id
-                    val isThisDragged = currentIndex == draggedIndex
-                    val scale by animateFloatAsState(
-                        targetValue = if (isThisDragged) 1.05f else 1f,
-                        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy),
-                        label = "dragScale"
-                    )
-                    val elevation = if (isThisDragged) 8.dp else 0.dp
-
-                    Card(
-                        // The whole row plays its track: only the words in it did, and a tap on
-                        // the cover or beside the title missed.
-                        onClick = {
-                            if (!isCurrent && draggedIndex == null) {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                onPlayTrack(trackItem)
-                            }
-                        },
-                        colors = CardDefaults.cardColors(
-                            containerColor = if (isCurrent) {
-                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.92f)
-                            } else {
-                                MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.55f)
-                            }
-                        ),
-                        elevation = CardDefaults.cardElevation(defaultElevation = elevation),
-                        shape = AppShapes.largeIncreased,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .zIndex(if (isThisDragged) 1f else 0f)
-                            .graphicsLayer {
-                                translationY = if (isThisDragged) {
-                                    // Sit exactly under the finger, wherever the list has
-                                    // scrolled to since the drag began.
-                                    val info = lazyListState.layoutInfo
-                                    val me = info.visibleItemsInfo
-                                        .firstOrNull { it.index == currentIndex }
-                                    if (me != null) {
-                                        pointerY - grabOffset - me.offset
-                                    } else {
-                                        0f
-                                    }
-                                } else {
-                                    0f
-                                }
-                                scaleX = scale
-                                scaleY = scale
-                                alpha = if (draggedIndex != null && !isThisDragged) 0.65f else 1f
-                            }
-                            // The dragged card is positioned by hand; letting the item
-                            // animation also drive it is what made it jump around.
-                            .then(if (isThisDragged) Modifier else Modifier.animateItem())
-                            .pointerInput(trackItem.id, onReorder != null) {
-                                if (onReorder == null) return@pointerInput
-                                detectDragGesturesAfterLongPress(
-                                    onDragStart = { start ->
-                                        val info = lazyListState.layoutInfo
-                                        val me = info.visibleItemsInfo
-                                            .firstOrNull { it.index == currentIndex }
-                                        if (me != null) {
-                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            draggedIndex = currentIndex
-                                            // Convert the touch, which arrives relative to this
-                                            // row, into the viewport space item offsets use.
-                                            pointerY = me.offset + start.y
-                                            grabOffset = start.y
-                                        }
-                                    },
-                                    onDrag = { change, dragAmount ->
-                                        if (draggedIndex == null) return@detectDragGesturesAfterLongPress
-                                        change.consume()
-                                        val bounds = lazyListState.layoutInfo
-                                        pointerY = (pointerY + dragAmount.y).coerceIn(
-                                            bounds.viewportStartOffset.toFloat(),
-                                            bounds.viewportEndOffset.toFloat()
-                                        )
-                                        settleDrag()
-
-                                        val info = lazyListState.layoutInfo
-                                        val top = info.viewportStartOffset.toFloat()
-                                        val bottom = info.viewportEndOffset.toFloat()
-                                        // Roughly the first/last two rows. One steady speed, not
-                                        // a ramp: a proportional speed makes the same gesture
-                                        // behave differently depending on exactly where the
-                                        // finger stopped.
-                                        val edge = with(density) { AUTO_SCROLL_EDGE.toPx() }
-                                        val step = with(density) { AUTO_SCROLL_SPEED.toPx() }
-                                        autoScroll = when {
-                                            pointerY > bottom - edge -> step
-                                            pointerY < top + edge -> -step
-                                            else -> 0f
-                                        }
-                                    },
-                                    onDragEnd = {
-                                        draggedIndex = null
-                                        autoScroll = 0f
-                                    },
-                                    onDragCancel = {
-                                        draggedIndex = null
-                                        autoScroll = 0f
-                                    }
-                                )
-                            }
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            if (onReorder != null) {
-                                Box(
-                                    modifier = Modifier.size(40.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.DragHandle,
-                                        contentDescription = "Drag to reorder",
-                                        tint = if (isCurrent) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f) else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                                        modifier = Modifier.size(24.dp)
-                                    )
-                                }
-
-                                Spacer(modifier = Modifier.width(8.dp))
-                            }
-
-                            TrackArtwork(
-                                artworkUrl = trackItem.artworkUrl,
-                                size = 50.dp,
-                                isPlaying = isCurrent && isPlaying
-                            )
-
-                            Spacer(modifier = Modifier.width(14.dp))
-
-                            Column(modifier = Modifier.weight(1f)) {
-                                TrackRowTitle(
-                                    title = trackItem.title ?: "Unknown Track",
-                                    downloaded = trackItem.id in downloadedIds,
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    color = if (isCurrent) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    text = trackItem.artistLine(),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = if (isCurrent) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f) else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-}
-
 // The queue sheet: how much of the screen it takes, how fast a flick of it has to be to count,
 // and how it settles — with the flick's speed carried in, a little give, no wobble.
 private const val QueueHeightFraction = 0.9f
-private const val QueueMeantFraction = 0.2f
+private const val QueueOpenMeantFraction = 0.10f
+private const val QueueCloseMeantFraction = 0.18f
+private val QueueOpenFlingVelocity = 340.dp
+private val QueueCloseFlingVelocity = 480.dp
+private val QueueOpenSpring = spring<Float>(dampingRatio = 0.88f, stiffness = 520f, visibilityThreshold = 0.002f)
+private val QueueCloseSpring = spring<Float>(dampingRatio = 1f, stiffness = 900f, visibilityThreshold = 0.005f)
 internal val QueueFlingVelocity = 700.dp
 internal val QueueSpring = spring<Float>(dampingRatio = 0.86f, stiffness = 360f)
 
@@ -13980,7 +13901,7 @@ class MorphingArtworkShape(
 }
 
 @Composable
-private fun TrackArtwork(
+internal fun TrackArtwork(
     artworkUrl: String?,
     size: Dp,
     isPlaying: Boolean = false,
@@ -14880,6 +14801,7 @@ private fun PlaylistDetailScreen(
     }
 
     val albumLibrary = LocalAlbumLibrary.current
+    val openTrackMenu = LocalOpenTrackMenu.current
     val tracks = playlist.tracks
     val isActive = currentTrackId != null && tracks.any { it.id == currentTrackId }
     val listState = rememberLazyListState()
@@ -14951,6 +14873,16 @@ private fun PlaylistDetailScreen(
                                     { onRemoveTrack(track) }
                                 } else {
                                     null
+                                },
+                                onLongClick = {
+                                    openTrackMenu(
+                                        track.toSoundCloudTrack(),
+                                        TrackMenuExtra(
+                                            remoteArtworkUrl = track.artworkUrl,
+                                            removeLabel = if (playlist.isLikedAlbum) tr("Убрать из подборки") else tr("Убрать из плейлиста"),
+                                            onRemoveFromCollection = { onRemoveTrack(track) }
+                                        )
+                                    )
                                 },
                                 flat = true
                             )
@@ -15643,6 +15575,8 @@ private fun VideoTileRow(
     currentTrackId: Long?,
     onPlay: (SoundCloudTrack) -> Unit
 ) {
+    val haptic = LocalHapticFeedback.current
+    val openTrackMenu = LocalOpenTrackMenu.current
     // A video's picture is YouTube's own, wide; a song's cover is square.
     val wide = tracks.firstOrNull()?.artworkUrl?.contains("/vi/") == true
     val width = if (wide) 216.dp else 148.dp
@@ -15660,7 +15594,16 @@ private fun VideoTileRow(
                 modifier = Modifier
                     .width(width)
                     .clip(shape)
-                    .clickable { onPlay(track) }
+                    .combinedClickable(
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onPlay(track)
+                        },
+                        onLongClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            openTrackMenu(track, TrackMenuExtra())
+                        }
+                    )
             ) {
                 Box(
                     modifier = Modifier

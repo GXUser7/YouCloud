@@ -84,10 +84,14 @@ export const app = $state({
   coverColors: stored('coverColors', true),
   liveBackdrop: stored('liveBackdrop', true),
   // Behind the full player, a matte wave in the cover's colours; moving to the sound, or only
-  // flowing, as [waveHears] says.
+  // flowing, as [waveHears] says. And a music video / Yandex videoshot behind it, with configurable blur.
   playerWave: stored('playerWave', true),
   waveLook: stored<WaveLook>('waveLook', 'dunes'),
   waveHears: stored('waveHears', true),
+  playerVideo: stored('playerVideo', true),
+  playerVideoBlur: stored('playerVideoBlur', 14),
+  videoYandex: stored('videoYandex', true),
+  videoYouTube: stored('videoYouTube', true),
   playerLook: stored<PlayerLook>('playerLook', 'classic'),
   showLiveInLiked: stored('showLiveInLiked', true),
   multiServiceWave: stored('multiServiceWave', false),
@@ -626,6 +630,111 @@ export function jump(index: number) {
   saveQueue()
   loadCurrent(true)
   refill()
+}
+
+/** Inserts [id] right after the currently playing track (or starts playing if idle). */
+export function playNext(id: string) {
+  const t = trackOf(id)
+  if (!t) return
+  if (!player.queue.length) {
+    playQueue([id], 0, t.title)
+    return
+  }
+  const nextQueue = [...player.queue]
+  nextQueue.splice(player.index + 1, 0, id)
+  player.queue = nextQueue
+  if (unshuffled) {
+    const playing = player.queue[player.index]
+    const at = unshuffled.indexOf(playing)
+    const copy = [...unshuffled]
+    copy.splice(at >= 0 ? at + 1 : copy.length, 0, id)
+    unshuffled = copy
+  }
+  saveQueue()
+  toast(tr('Будет играть следующим'))
+}
+
+/** Appends [id] to the end of the active queue (or starts playing if idle). */
+export function addToQueue(id: string) {
+  const t = trackOf(id)
+  if (!t) return
+  if (!player.queue.length) {
+    playQueue([id], 0, t.title)
+    return
+  }
+  player.queue = [...player.queue, id]
+  if (unshuffled) unshuffled = [...unshuffled, id]
+  saveQueue()
+  toast(tr('Добавлено в очередь'))
+}
+
+/** Safely removes the track at [index] across normal queue, My Wave, and radio modes. */
+export function removeFromQueue(index: number) {
+  if (index < 0 || index >= player.queue.length) return
+  const removedId = player.queue[index]
+  const wasPlaying = player.playing
+  const nextQueue = player.queue.filter((_, i) => i !== index)
+
+  if (unshuffled) {
+    const pos = unshuffled.indexOf(removedId)
+    if (pos >= 0) {
+      const copy = [...unshuffled]
+      copy.splice(pos, 1)
+      unshuffled = copy
+    }
+  }
+
+  if (!nextQueue.length) {
+    radioTold(trackOf(removedId), 'skip')
+    radioRequest++
+    transport++
+    detach()
+    for (const r of [...ahead.values()]) letGo(r)
+    planned = ''
+    player.queue = []
+    player.index = 0
+    player.playing = false
+    player.loading = false
+    player.position = 0
+    player.duration = 0
+    player.live = false
+    player.radio = null
+    player.wave = false
+    player.shuffle = false
+    player.context = ''
+    player.contextId = null
+    unshuffled = null
+    app.nowPlaying = false
+    saveQueue()
+    toast(tr('Убрано из очереди'))
+    return
+  }
+
+  if (index < player.index) {
+    player.queue = nextQueue
+    player.index -= 1
+    saveQueue()
+    toast(tr('Убрано из очереди'))
+    return
+  }
+
+  if (index > player.index) {
+    player.queue = nextQueue
+    saveQueue()
+    refill()
+    toast(tr('Убрано из очереди'))
+    return
+  }
+
+  // Removing the currently playing track advances to the next track (or previous if last).
+  radioTold(trackOf(removedId), 'skip')
+  transport++
+  player.queue = nextQueue
+  player.index = Math.min(index, nextQueue.length - 1)
+  saveQueue()
+  loadCurrent(wasPlaying)
+  refill()
+  toast(tr('Убрано из очереди'))
 }
 
 export function seek(seconds: number) {
@@ -1259,6 +1368,10 @@ const QUEUE_KEY = 'yc.queue'
 
 function saveQueue() {
   try {
+    if (!player.queue.length) {
+      localStorage.removeItem(QUEUE_KEY)
+      return
+    }
     const keep = player.queue.slice(Math.max(0, player.index - 50), player.index + 150)
     const index = player.index - Math.max(0, player.index - 50)
     localStorage.setItem(

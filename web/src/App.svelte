@@ -6,6 +6,8 @@
   import { app, currentTrack } from './lib/state.svelte'
   import { applyTheme, DEFAULT_SEED } from './lib/theme'
   import Snackbar from './components/Snackbar.svelte'
+  import ChatDialog from './components/ChatDialog.svelte'
+  import ShareDialog from './components/ShareDialog.svelte'
   import Backdrop from './components/Backdrop.svelte'
   import TopBar from './components/TopBar.svelte'
   import NowPlaying from './components/NowPlaying.svelte'
@@ -102,6 +104,8 @@
 {#if app.nowPlaying && currentTrack()}<NowPlaying />{/if}
 <Snackbar />
 <SoundCloudChallenge />
+<ShareDialog />
+<ChatDialog />
 
 <style>
   .shell {

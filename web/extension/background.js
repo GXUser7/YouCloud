@@ -326,7 +326,7 @@ async function youtubeCookies() {
  *  time it fetches yt-dlp, hence the long wait. */
 async function ytStream(message) {
   const videoId = String(message.videoId ?? '')
-  const answer = await askHelper({ type: 'yt-stream', videoId, fresh: !!message.fresh, live: !!message.live, cookies: await youtubeCookies() }, 120_000)
+  const answer = await askHelper({ type: 'yt-stream', videoId, fresh: !!message.fresh, live: !!message.live, video: !!message.video, cookies: await youtubeCookies() }, 120_000)
   return answer.error ? { error: answer.error } : { value: answer.value }
 }
 

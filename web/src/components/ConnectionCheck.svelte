@@ -74,64 +74,82 @@
 </script>
 
 <div class="check">
-  {#each SERVICES as s (s.id)}
-    {@const r = results[s.id]}
-    <div class="row" data-state={r.state}>
-      <span class="glyph"><ServiceGlyph service={s.id} size={22} /></span>
-      <div class="text">
-        <span class="name">{s.name}{#if r.route}<span class="route">{r.route === 'extension' ? tr('через расширение') : tr('через Worker')}</span>{/if}</span>
-        <span class="detail ellipsis">
-          {#if r.state === 'idle'}{tr('не проверялся')}{:else if r.state === 'busy'}{tr('спрашиваю «%s»…', QUERY)}{:else}{r.detail}{/if}
+  <div class="seg-list">
+    {#each SERVICES as s (s.id)}
+      {@const r = results[s.id]}
+      <div class="seg-item row" data-state={r.state}>
+        <span class="glyph"><ServiceGlyph service={s.id} size={22} /></span>
+        <div class="text">
+          <span class="name">
+            {s.name}
+            {#if r.route}
+              <span class="route">{r.route === 'extension' ? tr('через расширение') : tr('через Worker')}</span>
+            {/if}
+          </span>
+          <span class="detail ellipsis">
+            {#if r.state === 'idle'}{tr('не проверялся')}{:else if r.state === 'busy'}{tr('спрашиваю «%s»…', QUERY)}{:else}{r.detail}{/if}
+          </span>
+        </div>
+        <span class="status">
+          {#if r.state === 'busy'}
+            <LoadingIndicator size={32} contained={false} />
+          {:else if r.state === 'ok'}
+            <span class="ms">{tr('%s мс', r.ms)}</span><Icon name="check_circle" fill size={22} />
+          {:else if r.state === 'warn'}
+            <span class="ms">{tr('%s мс', r.ms)}</span><Icon name="warning" fill size={22} />
+          {:else if r.state === 'fail'}
+            <Icon name="error" fill size={22} />
+          {/if}
         </span>
       </div>
-      <span class="status">
-        {#if r.state === 'busy'}
-          <LoadingIndicator size={32} contained={false} />
-        {:else if r.state === 'ok'}
-          <span class="ms">{tr('%s мс', r.ms)}</span><Icon name="check_circle" fill size={24} />
-        {:else if r.state === 'warn'}
-          <span class="ms">{tr('%s мс', r.ms)}</span><Icon name="warning" fill size={24} />
-        {:else if r.state === 'fail'}
-          <Icon name="error" fill size={24} />
-        {/if}
-      </span>
-    </div>
-  {/each}
-  <p class="ext muted">
-    <Icon name="extension" size={18} />
-    {ext ? tr('Расширение YouCloud %s подключено: Яндекс и YouTube идут с твоего IP', ext) : tr('Расширения нет: Яндекс и аудио YouTube с Cloudflare не работают')}
-  </p>
-  <button class="btn tonal" disabled={busy} onclick={run}><Icon name="network_check" size={20} />{tr('Проверить связь')}</button>
+    {/each}
+  </div>
+
+  <div class="foot">
+    <p class="ext muted">
+      <Icon name="extension" size={18} />
+      <span>{ext ? tr('Расширение YouCloud %s подключено: Яндекс и YouTube идут с твоего IP', ext) : tr('Расширения нет: Яндекс и аудио YouTube с Cloudflare не работают')}</span>
+    </p>
+    <button class="btn tonal" disabled={busy} onclick={run}><Icon name="network_check" size={20} />{tr('Проверить связь')}</button>
+  </div>
 </div>
 
 <style>
   .check {
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 14px;
   }
   .row {
     display: flex;
     align-items: center;
     gap: 14px;
-    padding: 10px 0;
-    border-top: 1px solid var(--glass-line);
+    padding: 12px 16px;
+    background: color-mix(in oklab, var(--on-surface) 6%, transparent);
+    transition: background-color 220ms var(--ease-emph);
   }
   .glyph {
     width: 44px;
     height: 44px;
-    border-radius: 34%;
     display: grid;
     place-items: center;
     flex: none;
-    background: color-mix(in oklab, var(--on-surface) 8%, transparent);
+    clip-path: var(--shape-row);
+    background: color-mix(in oklab, var(--on-surface) 9%, transparent);
     color: var(--on-surface-variant);
-    transition: background-color 300ms;
+    transition:
+      clip-path var(--d-slow) var(--spring),
+      background-color 260ms var(--ease-emph),
+      color 260ms var(--ease-emph);
   }
   [data-state='ok'] .glyph {
+    clip-path: var(--shape-cookie9);
     background: var(--primary-container);
     color: var(--on-primary-container);
-    border-radius: 50%;
+  }
+  [data-state='warn'] .glyph {
+    background: var(--tertiary-container);
+    color: var(--on-tertiary-container);
   }
   [data-state='fail'] .glyph {
     background: var(--error-container);
@@ -142,25 +160,25 @@
     min-width: 0;
     display: flex;
     flex-direction: column;
+    gap: 2px;
   }
   .name {
     font-weight: 700;
     display: flex;
-    align-items: baseline;
+    align-items: center;
+    flex-wrap: wrap;
     gap: 8px;
   }
   .route {
-    font-size: 11.5px;
-    font-weight: 650;
-    color: var(--on-surface-variant);
-  }
-  .ext {
-    display: flex;
+    display: inline-flex;
     align-items: center;
-    gap: 8px;
-    font-size: 13px;
-    padding-top: 10px;
-    border-top: 1px solid var(--glass-line);
+    height: 22px;
+    padding: 0 9px;
+    border-radius: var(--r-full);
+    background: color-mix(in oklab, var(--on-surface) 9%, transparent);
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--on-surface-variant);
   }
   [data-state='warn'] .detail,
   [data-state='warn'] .status {
@@ -184,12 +202,27 @@
     color: var(--error);
   }
   .ms {
-    font-size: 13px;
+    padding: 3px 9px;
+    border-radius: var(--r-full);
+    background: color-mix(in oklab, var(--on-surface) 8%, transparent);
+    font-size: 12px;
+    font-weight: 700;
     font-variant-numeric: tabular-nums;
     color: var(--on-surface-variant);
   }
-  .btn {
-    align-self: flex-start;
-    margin-top: 10px;
+  .foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+  .ext {
+    flex: 1;
+    min-width: 220px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
   }
 </style>

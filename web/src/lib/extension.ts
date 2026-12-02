@@ -247,10 +247,21 @@ const READ_VERSION = { masaki: [0, 10, 0], extension: [0, 8, 0] }
 /** Whether the full player's wave may hear YouTube: the extension (or Masaki) lets the page read its sound. */
 export const youtubeReadable = () => !!version && !older(version, host === 'masaki' ? READ_VERSION.masaki : READ_VERSION.extension)
 
+const VIDEO_EXTENSION_VERSION = [0, 11, 0]
+const VIDEO_HELPER_VERSION = [1, 2, 0]
+
 /** Whether something beside the site finds YouTube's sound with yt-dlp: Masaki itself, or the helper. */
 export async function hostStreams(): Promise<boolean> {
   if (host === 'masaki') return !!version && !older(version, HOST_STREAM_VERSION)
   return !!(await helper())
+}
+
+/** Whether something beside the site finds YouTube's background video (<= 720p) with yt-dlp. */
+export async function hostVideoStreams(): Promise<boolean> {
+  if (host === 'masaki') return !!version && capabilities.has('yt-video')
+  if (!version || older(version, VIDEO_EXTENSION_VERSION)) return false
+  const info = await helper()
+  return !!info && !older(info.version, VIDEO_HELPER_VERSION)
 }
 
 /** yt-dlp's answer: the sound's link and when it runs out (ms); [live], a broadcast's HLS playlist.
@@ -273,6 +284,23 @@ export function hostStream(videoId: string, live = false, timeoutMs = 120_000): 
       else resolve(answer.value as HostStream)
     })
     post({ kind: 'yt-stream', id, videoId, live })
+  })
+}
+
+/** [videoId]'s <= 720p video stream (or live HLS playlist) from yt-dlp (Masaki 0.13+ or extension 0.11+ + helper 1.2+). */
+export function hostVideoStream(videoId: string, live = false, timeoutMs = 120_000): Promise<HostStream> {
+  const id = ++seq
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      waiting.delete(id)
+      reject(new Error(tr('yt-dlp не ответил')))
+    }, timeoutMs)
+    waiting.set(id, (answer) => {
+      clearTimeout(timer)
+      if (answer.error) reject(new Error(answer.error))
+      else resolve(answer.value as HostStream)
+    })
+    post({ kind: 'yt-stream', id, videoId, live, video: true })
   })
 }
 

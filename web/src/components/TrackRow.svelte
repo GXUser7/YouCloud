@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tr } from '../lib/i18n.svelte'
   import { track as trackOf } from '../lib/catalog'
-  import { go, isLiked, like, player, playTrack } from '../lib/state.svelte'
+  import { go, isLiked, like, player, playTrack, removeFromQueue } from '../lib/state.svelte'
   import { time } from '../lib/format'
   import Cover from './Cover.svelte'
   import EqBars from './EqBars.svelte'
@@ -16,6 +16,7 @@
     number,
     showAlbum = false,
     compact = false,
+    queueIndex,
     onplay,
   }: {
     id: string
@@ -25,6 +26,8 @@
     number?: number
     showAlbum?: boolean
     compact?: boolean
+    /** Position inside player.queue when rendered in a queue list (enables quick remove). */
+    queueIndex?: number
     /** Instead of playing [list] from this track: the queue jumps within itself. */
     onplay?: () => void
   } = $props()
@@ -35,6 +38,39 @@
   const current = $derived(player.queue[player.index] === id)
   const liked = $derived(isLiked(id))
   const unavailable = $derived(t.playable === false)
+
+  let menuRef = $state<{ openAt: (x: number, y: number) => void }>()
+  let pressTimer: ReturnType<typeof setTimeout> | undefined
+  let pressStart: { x: number; y: number } | null = null
+  let suppressClick = false
+
+  function cancelPress() {
+    clearTimeout(pressTimer)
+    pressTimer = undefined
+    pressStart = null
+  }
+  function onPointerDown(e: PointerEvent) {
+    if (e.pointerType !== 'touch') return
+    if ((e.target as HTMLElement).closest('button, a')) return
+    cancelPress()
+    pressStart = { x: e.clientX, y: e.clientY }
+    pressTimer = setTimeout(() => {
+      if (!pressStart) return
+      suppressClick = true
+      menuRef?.openAt(pressStart.x, pressStart.y)
+      pressStart = null
+      setTimeout(() => (suppressClick = false), 400)
+    }, 480)
+  }
+  function onPointerMove(e: PointerEvent) {
+    if (!pressStart) return
+    if (Math.hypot(e.clientX - pressStart.x, e.clientY - pressStart.y) > 10) cancelPress()
+  }
+  function onContextMenu(e: MouseEvent) {
+    if ((e.target as HTMLElement).closest('a')) return
+    e.preventDefault()
+    menuRef?.openAt(e.clientX, e.clientY)
+  }
 </script>
 
 <div
@@ -44,7 +80,13 @@
   class:unavailable
   role="button"
   tabindex="0"
+  onclick={(e) => { if (suppressClick) e.stopPropagation() }}
   ondblclick={(e) => { if (!(e.target as HTMLElement).closest('button, a')) play() }}
+  oncontextmenu={onContextMenu}
+  onpointerdown={onPointerDown}
+  onpointermove={onPointerMove}
+  onpointerup={cancelPress}
+  onpointercancel={cancelPress}
   onkeydown={(e) => e.target === e.currentTarget && e.key === 'Enter' && play()}
 >
   {#if number !== undefined}
@@ -75,7 +117,26 @@
   {#if showAlbum && t.album}
     <button class="album link ellipsis" onclick={() => go('set/' + t.album!.id)}>{t.album.title}</button>
   {/if}
-  {#if t.live}
+  {#if queueIndex !== undefined}
+    <span class="dur-slot">
+      {#if t.live}
+        <span class="dur"><span class="badge-live">{tr('Эфир')}</span></span>
+      {:else}
+        <span class="dur">{t.duration ? time(t.duration) : ''}</span>
+      {/if}
+      <button
+        class="icon-btn s rm"
+        onclick={(e) => {
+          e.stopPropagation()
+          removeFromQueue(queueIndex!)
+        }}
+        aria-label={tr('Убрать из очереди')}
+        title={tr('Убрать из очереди')}
+      >
+        <Icon name="close" size={18} />
+      </button>
+    </span>
+  {:else if t.live}
     <span class="dur"><span class="badge-live">{tr('Эфир')}</span></span>
   {:else}
     <!-- No length known (home's songs on YouTube, before it is asked for): nothing, not 0:00. -->
@@ -84,7 +145,7 @@
   <button class="icon-btn s heart" class:on={liked} class:keep={liked} onclick={() => like(id)} aria-label={tr('Нравится')}>
     <Icon name="favorite" fill={liked} size={22} />
   </button>
-  <span class="more"><TrackMenu {id} /></span>
+  <span class="more"><TrackMenu bind:this={menuRef} {id} {queueIndex} /></span>
 </div>
 
 <style>
@@ -99,6 +160,11 @@
     transition: background-color 200ms var(--ease-emph);
     position: relative;
     user-select: none;
+  }
+  .row.compact {
+    gap: 8px;
+    min-height: 64px;
+    padding: 6px 6px 6px 6px;
   }
   .row:hover,
   .row:focus-within {
@@ -133,8 +199,8 @@
     transition: none;
   }
   .compact .art {
-    width: 52px;
-    height: 52px;
+    width: 46px;
+    height: 46px;
   }
   .current .art {
     border-radius: 50%;
@@ -238,6 +304,21 @@
     text-decoration: underline;
     color: var(--on-surface);
   }
+  .dur-slot {
+    position: relative;
+    width: 40px;
+    height: 36px;
+    flex: none;
+    display: grid;
+    place-items: center;
+  }
+  .dur-slot > * {
+    grid-area: 1 / 1;
+  }
+  .dur-slot .dur {
+    width: auto;
+    transition: opacity 150ms var(--ease-emph);
+  }
   .dur {
     width: 44px;
     text-align: right;
@@ -246,20 +327,39 @@
     font-size: 14px;
     flex: none;
   }
+  .compact .dur {
+    font-size: 13px;
+  }
   .more { display: grid; place-items: center; flex: none; }
+  .rm {
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 150ms var(--ease-emph);
+  }
   .heart { opacity: 0.65; }
+  .row:hover .dur-slot .dur,
+  .row:focus-within .dur-slot .dur {
+    opacity: 0;
+  }
   .heart.keep,
   .row:hover .heart,
+  .row:hover .rm,
   .row:hover .more,
   .row:focus-within .heart,
+  .row:focus-within .rm,
   .row:focus-within .more {
     opacity: 1;
+    pointer-events: auto;
   }
   @container page (max-width: 600px) {
     .row { gap: 8px; padding-inline: 8px; }
     .num { display: none; }
-    .album, .dur, .heart { display: none; }
+    .album, .dur, .dur-slot, .heart { display: none; }
     .title { font-size: 15px; }
   }
-  @media (hover: none) { .heart { opacity: 1; } }
+  @media (hover: none) {
+    .heart { opacity: 1; }
+    .dur-slot .dur { opacity: 0; }
+    .rm { opacity: 1; pointer-events: auto; }
+  }
 </style>

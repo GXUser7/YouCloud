@@ -42,6 +42,10 @@ interface TogetherPlayer {
     fun skip(next: Boolean)
     fun seekTo(positionMs: Long)
     fun playQueue(track: SoundCloudTrack, queue: List<SoundCloudTrack>)
+    fun playNext(track: SoundCloudTrack) {}
+    fun addToQueue(track: SoundCloudTrack) {}
+    fun jumpToQueuedTrack(trackId: Long, fallbackTrack: SoundCloudTrack? = null) {}
+    fun removeFromQueueById(trackId: Long) {}
 
     /** On the host: whether the track playing came on by itself, the one before having ended. */
     fun changedByItself(): Boolean
@@ -231,6 +235,40 @@ class ListenTogether(
         return true
     }
 
+    /** Guest request: insert [track] right after the host's current track; false when not a guest. */
+    fun relayPlayNext(track: SoundCloudTrack): Boolean {
+        val host = (session.state.value as? TogetherState.Joined)?.host ?: return false
+        session.send(host.id, TogetherMessage(t = "cmd", c = "play_next", track = player.shareable(track).slim()))
+        return true
+    }
+
+    /** Guest request: append [track] to the end of the host's queue; false when not a guest. */
+    fun relayAddToQueue(track: SoundCloudTrack): Boolean {
+        val host = (session.state.value as? TogetherState.Joined)?.host ?: return false
+        session.send(host.id, TogetherMessage(t = "cmd", c = "add_queue", track = player.shareable(track).slim()))
+        return true
+    }
+
+    /** Guest request: jump to [track] inside the host's existing queue without replacing it. */
+    fun relayJump(track: SoundCloudTrack): Boolean {
+        val host = (session.state.value as? TogetherState.Joined)?.host ?: return false
+        session.send(host.id, TogetherMessage(t = "cmd", c = "jump", id = track.id, track = player.shareable(track).slim()))
+        return true
+    }
+
+    /** Guest request: remove [trackId] from the host's queue; false when not a guest. */
+    fun relayRemove(trackId: Long): Boolean {
+        val host = (session.state.value as? TogetherState.Joined)?.host ?: return false
+        session.send(host.id, TogetherMessage(t = "cmd", c = "remove", id = trackId))
+        return true
+    }
+
+    /** On the host: broadcast updated upcoming queue immediately instead of waiting for a heartbeat. */
+    fun notifyQueueChanged() {
+        if (guests().isEmpty()) return
+        scope.launch { broadcastState(withUpcoming = true) }
+    }
+
     // ------------------------------------------------------------------------------------- host
 
     private fun startHosting() {
@@ -309,6 +347,7 @@ class ListenTogether(
             player.setPlaying(false)
             broadcastState(withUpcoming = true)
             val until = now() + MAX_HOLD_MS
+            var rebroadcastSpotifyUrl = false
             while (holding == trackId) {
                 delay(GATE_TICK_MS)
                 if (player.currentTrackId.value != trackId) return@launch
@@ -318,7 +357,16 @@ class ListenTogether(
                     _waiting.value = false
                     return@launch
                 }
-                val ready = guestsReady(trackId) && player.isReadyFor(trackId)
+                val hostReady = player.isReadyFor(trackId)
+                // Spotify tracks resolve asynchronously on the host: as soon as the host finishes
+                // resolving, rebroadcast once so guests receive the host's exact audio source.
+                if (hostReady && !rebroadcastSpotifyUrl && !guestsReady(trackId) &&
+                    player.currentTrack.value?.let(TogetherServices::of) == TogetherServices.SPOTIFY
+                ) {
+                    rebroadcastSpotifyUrl = true
+                    broadcastState(withUpcoming = true)
+                }
+                val ready = guestsReady(trackId) && hostReady
                 if (ready || now() >= until) {
                     if (!ready) {
                         val slow = guests().filterNot { readyOf[it.id]?.contains(trackId) == true || failedOf[it.id] == trackId }
@@ -347,14 +395,23 @@ class ListenTogether(
     private suspend fun broadcastState(playing: Boolean? = null, at: Long? = null, withUpcoming: Boolean = false) {
         if (guests().isEmpty()) return
         val track = player.currentTrack.value ?: return
-        // Some guest without the service (or not said yet): addresses for the tracks, from here.
-        val needDirect = guests().any { TogetherServices.YANDEX !in (_guestServices.value[it.id] ?: emptySet()) }
-        val direct = if (needDirect) directUrl(track) else null
+        // Some guest without Yandex (or not said yet): addresses for Yandex tracks, from here.
+        // Spotify tracks ALWAYS share the host's resolved audio source (YouTube/Yandex/SoundCloud)
+        // so both phones play the exact same recording in sync even when signed into different services.
+        val needYandexDirect = guests().any { TogetherServices.YANDEX !in (_guestServices.value[it.id] ?: emptySet()) }
+        fun needsDirect(item: SoundCloudTrack): Boolean =
+            needYandexDirect || TogetherServices.of(item) == TogetherServices.SPOTIFY
+        val direct = if (needsDirect(track)) directUrl(track) else null
         val next = player.upcoming(UPCOMING)
         val nextIds = next.map { it.id }
         beatsSinceUpcoming++
         val sendUpcoming = withUpcoming || nextIds != sentUpcoming || beatsSinceUpcoming >= UPCOMING_EVERY_BEATS
-        val nextUrls = if (sendUpcoming && needDirect) next.map { directUrl(it) } else null
+        val anyNextNeedsDirect = needYandexDirect || next.any { TogetherServices.of(it) == TogetherServices.SPOTIFY }
+        val nextUrls = if (sendUpcoming && anyNextNeedsDirect) {
+            next.map { if (needsDirect(it)) directUrl(it) else null }
+        } else {
+            null
+        }
         saidPos = player.livePositionMs()
         saidAt = at ?: now()
         saidPlaying = playing ?: player.isPlaying.value
@@ -389,13 +446,20 @@ class ListenTogether(
      * Asked from a broadcast that is called off, the lookup goes on for the next one.
      */
     private suspend fun directUrl(track: SoundCloudTrack): String? {
-        directs[track.id]?.let { (found, url) -> if (url != null && now() - found < DIRECT_URL_TTL_MS) return url }
+        val isSpotify = TogetherServices.of(track) == TogetherServices.SPOTIFY
+        directs[track.id]?.let { (found, url) ->
+            if (url != null && now() - found < DIRECT_URL_TTL_MS && (!isSpotify || url.startsWith("https://"))) {
+                return url
+            }
+        }
         val lookup = resolving.getOrPut(track.id) {
             scope.async { runCatching { player.directUrlFor(track) }.getOrNull() }
         }
         val url = lookup.await()
         resolving.remove(track.id)
-        if (url != null) directs[track.id] = now() to url
+        if (url != null && (!isSpotify || url.startsWith("https://"))) {
+            directs[track.id] = now() to url
+        }
         return url
     }
 
@@ -421,17 +485,37 @@ class ListenTogether(
                 _notices.tryEmit(TogetherNotice.GuestCantPlay(name, track, message.why ?: TogetherServices.ERROR))
             }
             "cmd" -> {
+                var queueMutated = false
                 when (message.c) {
                     "toggle" -> player.togglePlayPause()
                     "next" -> player.skip(next = true)
                     "prev" -> player.skip(next = false)
                     "seek" -> message.pos?.let(player::seekTo)
-                    "play" -> message.track?.let { player.playQueue(it, message.queue.orEmpty().ifEmpty { listOf(it) }) }
+                    "play" -> {
+                        queueMutated = true
+                        message.track?.let { player.playQueue(it, message.queue.orEmpty().ifEmpty { listOf(it) }) }
+                    }
+                    "play_next" -> {
+                        queueMutated = true
+                        message.track?.let(player::playNext)
+                    }
+                    "add_queue" -> {
+                        queueMutated = true
+                        message.track?.let(player::addToQueue)
+                    }
+                    "jump" -> {
+                        queueMutated = true
+                        message.id?.let { player.jumpToQueuedTrack(it, message.track) }
+                    }
+                    "remove" -> {
+                        queueMutated = true
+                        message.id?.let(player::removeFromQueueById)
+                    }
                 }
                 // Told at once, not at the next heartbeat; a moment later, once the player has it.
                 scope.launch {
                     delay(250)
-                    broadcastState()
+                    broadcastState(withUpcoming = queueMutated)
                 }
             }
         }
@@ -541,12 +625,18 @@ class ListenTogether(
     }
 
     /**
-     * Whether the host's track, which this phone has but couldn't play, is worth following again:
-     * the host has an address for it now, which it hadn't before.
+     * Whether the host's track is worth following again: the host now sent a (or a newer) direct
+     * address for a track this phone failed to play, or for a Spotify track this phone hasn't
+     * finished loading yet so it can switch to the host's exact resolved audio source.
      */
     private fun retryWith(previous: TogetherMessage, message: TogetherMessage): Boolean {
-        val id = message.track?.id ?: return false
-        return player.failureOf(id) != null && previous.url == null && message.url != null
+        val track = message.track ?: return false
+        val id = track.id
+        if (message.url == null || message.url == previous.url) return false
+        if (player.failureOf(id) != null) return true
+        return TogetherServices.of(track) == TogetherServices.SPOTIFY &&
+            previous.url == null &&
+            !player.isReadyFor(id)
     }
 
     /** Plays at the moment the host said, from where it said: paused there till then. */

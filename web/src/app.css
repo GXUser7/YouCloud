@@ -63,6 +63,7 @@
   --state-hover: color-mix(in oklab, var(--on-surface) 7%, transparent);
   --state-press: color-mix(in oklab, var(--on-surface) 12%, transparent);
   --shadow: 0 18px 50px -20px color-mix(in oklab, #000 70%, transparent);
+  --island-shadow: 0 -10px 40px -26px color-mix(in oklab, #000 65%, transparent);
 
   color-scheme: dark;
   font-family: var(--font-body);
@@ -76,10 +77,11 @@
 }
 
 :root[data-theme='light'] {
-  --glass: color-mix(in oklab, var(--surface-container-lowest) 58%, transparent);
-  --glass-strong: color-mix(in oklab, var(--surface-container-lowest) 82%, transparent);
+  --glass: color-mix(in oklab, var(--surface-container-lowest) 68%, transparent);
+  --glass-strong: color-mix(in oklab, var(--surface-container-lowest) 86%, transparent);
   --glass-line: color-mix(in oklab, var(--on-surface) 8%, transparent);
-  --shadow: 0 18px 50px -24px color-mix(in oklab, var(--on-surface) 40%, transparent);
+  --shadow: 0 18px 46px -22px color-mix(in oklab, var(--on-surface) 24%, transparent);
+  --island-shadow: 0 14px 36px -20px color-mix(in oklab, var(--on-surface) 24%, transparent);
 }
 
 *,
@@ -758,6 +760,81 @@ button.chip:active {
   .track-list .row:has(.num) + .row::before { left: 68px; }
 }
 
+/* ---- M3 Expressive segmented lists (28/8/4 and compact 20/6/3) ---- */
+.seg-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.seg-list > .seg-item {
+  border-radius: var(--r-xs);
+}
+.seg-list > .seg-item:first-child {
+  border-top-left-radius: var(--r-xl);
+  border-top-right-radius: var(--r-xl);
+}
+.seg-list > .seg-item:last-child {
+  border-bottom-left-radius: var(--r-xl);
+  border-bottom-right-radius: var(--r-xl);
+}
+.seg-list > .seg-item:only-child {
+  border-radius: var(--r-xl);
+}
+.seg-list.compact {
+  gap: 3px;
+}
+.seg-list.compact > .seg-item {
+  border-radius: 6px;
+}
+.seg-list.compact > .seg-item:first-child {
+  border-top-left-radius: 20px;
+  border-top-right-radius: 20px;
+}
+.seg-list.compact > .seg-item:last-child {
+  border-bottom-left-radius: 20px;
+  border-bottom-right-radius: 20px;
+}
+.seg-list.compact > .seg-item:only-child {
+  border-radius: 20px;
+}
+
+/* ---- Tonal fields without 1px decorative borders ---- */
+.tonal-field {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 50px;
+  padding: 0 14px 0 16px;
+  border: 0;
+  border-radius: var(--r-full);
+  background: color-mix(in oklab, var(--on-surface) 8%, transparent);
+  color: var(--on-surface-variant);
+  transition:
+    background-color 180ms var(--ease-emph),
+    box-shadow 180ms var(--ease-emph);
+}
+.tonal-field:hover {
+  background: color-mix(in oklab, var(--on-surface) 11%, transparent);
+}
+.tonal-field:focus-within {
+  background: color-mix(in oklab, var(--on-surface) 12%, transparent);
+  box-shadow: 0 0 0 2px var(--primary);
+  color: var(--on-surface);
+}
+.tonal-field input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  outline: 0;
+  background: none;
+  font-size: 15px;
+  color: var(--on-surface);
+}
+.tonal-field input::placeholder {
+  color: var(--on-surface-variant);
+}
+
 @keyframes rise {
   from {
     opacity: 0;
@@ -800,6 +877,6 @@ button.chip:active {
   *::after {
     animation-duration: 1ms !important;
     animation-iteration-count: 1 !important;
-    transition-duration: 1ms !important;
+    transition-duration: 0s !important;
   }
 }

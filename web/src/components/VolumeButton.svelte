@@ -103,7 +103,7 @@
     background: var(--vb-pop, color-mix(in oklab, var(--surface-container-high) 86%, transparent));
     -webkit-backdrop-filter: var(--glass-blur);
     backdrop-filter: var(--glass-blur);
-    box-shadow: 0 18px 40px -16px #000a;
+    box-shadow: var(--overlay-shadow);
     translate: -50% 0;
     transform-origin: 50% 100%;
     animation: vb-in 260ms var(--ease-in-place);

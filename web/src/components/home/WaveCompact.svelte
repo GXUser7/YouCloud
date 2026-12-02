@@ -1,9 +1,7 @@
 <script lang="ts">
-  // «Моя волна» at the top of Yandex's home: its name and what it is on the left, its tuning under
-  // them — the mood, and how familiar the music is; on the right the wave itself, a shape that
-  // turns, morphs to the mood and plays it. What it plays now is the bar's to say, not repeated
-  // here. All in the scheme's colours (docs/DESIGN.md): the accent is the shape's alone, a picked
-  // chip is tonal, and nothing has a rim.
+  // «Моя волна» on Yandex Music's home: kinetic wave medallion on the left, clean theme-matched
+  // mood & familiarity chips on the right — no extra status clutter, no color coding per mood,
+  // and no duplicate Play button.
   import { tr } from '../../lib/i18n.svelte'
   import { pathFromRadii, waveRadii } from '../../lib/shapes'
   import { app, player, startWave, toggle, tuneWave, WAVE } from '../../lib/state.svelte'
@@ -12,54 +10,100 @@
 
   let { size = 'hero' }: { size?: 'hero' } = $props()
   let starting = $state(false)
+
   const mood = $derived(WAVE.moods.find((m) => m.seed === app.waveMood))
-  const shape = $derived(pathFromRadii(waveRadii(mood?.lobes ?? 8, mood?.depth ?? 0.13)))
-  const orbitShape = $derived(pathFromRadii(waveRadii(mood?.lobes ?? 8, Math.min((mood?.depth ?? 0.13) + 0.08, 0.26))))
+  const shape = $derived(pathFromRadii(waveRadii(mood?.lobes ?? 9, mood?.depth ?? 0.12)))
+  const midShape = $derived(pathFromRadii(waveRadii((mood?.lobes ?? 9) + 2, Math.min((mood?.depth ?? 0.12) + 0.05, 0.24))))
+  const outerShape = $derived(pathFromRadii(waveRadii(mood?.lobes ?? 9, Math.min((mood?.depth ?? 0.12) + 0.09, 0.28))))
   const on = $derived(player.wave && player.playing)
 
   async function wave() {
     if (starting) return
     if (player.wave) return toggle()
     starting = true
-    try { await startWave() } finally { starting = false }
+    try {
+      await startWave()
+    } finally {
+      starting = false
+    }
   }
-  // A picked chip picked again lets the wave go back to untuned.
+
+  // Picking a selected chip again returns that axis to untuned.
   const pick = (key: 'mood' | 'mode', seed: string, current: string | null) => tuneWave(key, current === seed ? null : seed)
 </script>
 
 <section class="wave glass rise {size}" class:playing={on} aria-label={tr('Моя волна')}>
-  <span class="glow" aria-hidden="true"></span>
+  <span class="aura primary" aria-hidden="true"></span>
+  <span class="aura secondary" aria-hidden="true"></span>
 
-  <header class="copy">
-    <h2 class="display">{tr('Моя волна')}</h2>
-    <p class="about">{tr('Бесконечный поток музыки, который подстраивается под тебя')}</p>
-  </header>
+  <div class="hero-side">
+    <div class="medallion">
+      <svg class="ring outer" viewBox="0 0 100 100" aria-hidden="true"><path d={outerShape} /></svg>
+      <svg class="ring mid" viewBox="0 0 100 100" aria-hidden="true"><path d={midShape} /></svg>
+      <button
+        type="button"
+        class="play"
+        onclick={wave}
+        disabled={starting}
+        aria-busy={starting}
+        aria-label={on ? tr('Пауза') : tr('Включить волну')}
+      >
+        <span class="play-face">
+          <svg viewBox="0 0 100 100" aria-hidden="true"><path d={shape} /></svg>
+          <span class="glyph">
+            {#if starting}
+              <LoadingIndicator size={44} contained={false} />
+            {:else}
+              <Icon name={on ? 'pause' : 'play_arrow'} fill size={54} />
+            {/if}
+          </span>
+        </span>
+      </button>
+      <span class="sr-only" role="status">{starting ? tr('Волна подбирает треки…') : on ? tr('Сейчас играет') : ''}</span>
+    </div>
 
-  <div class="invitation">
-    <svg class="orbit" viewBox="0 0 100 100" aria-hidden="true"><path d={orbitShape} /></svg>
-    <button class="play" onclick={wave} disabled={starting} aria-busy={starting} aria-label={on ? tr('Пауза') : tr('Включить волну')}>
-      <span class="play-face">
-        <svg viewBox="0 0 100 100" aria-hidden="true"><path d={shape} /></svg>
-        <span class="glyph">{#if starting}<LoadingIndicator size={48} contained={false} />{:else}<Icon name={on ? 'pause' : 'play_arrow'} fill size={64} />{/if}</span>
-      </span>
-    </button>
-    <span class="sr-only" role="status">{starting ? tr('Волна подбирает треки…') : on ? tr('Сейчас играет') : ''}</span>
+    <div class="copy">
+      <h2 class="display">{tr('Моя волна')}</h2>
+      <p class="about">{tr('Бесконечный поток музыки, который подстраивается под тебя')}</p>
+    </div>
   </div>
 
-  <div class="tuning">
-    {#each [{ key: 'mood' as const, label: tr('Настроение'), options: WAVE.moods, value: app.waveMood }, { key: 'mode' as const, label: tr('Знакомство'), options: WAVE.modes, value: app.waveMode }] as group (group.key)}
-      <div class="tuning-row">
-        <span class="label">{group.label}</span>
-        <div class="chips" role="radiogroup" aria-label={group.label}>
-          {#each group.options as m (m.seed)}
-            {@const picked = group.value === m.seed}
-            <button class="chip" class:picked role="radio" aria-checked={picked} onclick={() => pick(group.key, m.seed, group.value)}>
-              {#if picked}<span class="check" aria-hidden="true"><Icon name="check" size={18} weight={600} /></span>{/if}{m.title}
-            </button>
-          {/each}
-        </div>
-      </div>
-    {/each}
+  <div class="tuner">
+    <div class="chips" role="radiogroup" aria-label={tr('Настроение')}>
+      {#each WAVE.moods as m (m.seed)}
+        {@const picked = app.waveMood === m.seed}
+        <button
+          type="button"
+          class="chip mood"
+          class:picked
+          role="radio"
+          aria-checked={picked}
+          onclick={() => pick('mood', m.seed, app.waveMood)}
+        >
+          {#if picked}<span class="check" aria-hidden="true"><Icon name="check" size={16} weight={600} /></span>{/if}
+          <span>{m.title}</span>
+        </button>
+      {/each}
+    </div>
+
+    <div class="divider" aria-hidden="true"></div>
+
+    <div class="chips" role="radiogroup" aria-label={tr('Знакомство')}>
+      {#each WAVE.modes as m (m.seed)}
+        {@const picked = app.waveMode === m.seed}
+        <button
+          type="button"
+          class="chip mode"
+          class:picked
+          role="radio"
+          aria-checked={picked}
+          onclick={() => pick('mode', m.seed, app.waveMode)}
+        >
+          {#if picked}<span class="check" aria-hidden="true"><Icon name="check" size={16} weight={600} /></span>{/if}
+          <span>{m.title}</span>
+        </button>
+      {/each}
+    </div>
   </div>
 </section>
 
@@ -67,168 +111,253 @@
   .wave {
     position: relative;
     isolation: isolate;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    grid-template-areas:
-      'copy invitation'
-      'tuning invitation';
-    /* The words and the tuning sit together in the middle, not pushed apart by the shape's height. */
-    grid-template-rows: auto auto;
-    align-content: center;
-    column-gap: var(--gap);
-    row-gap: var(--gap);
-    padding: var(--pad);
+    overflow: clip;
     margin-top: var(--gap);
     border-radius: var(--r-2xl);
-    overflow: clip;
+    padding: clamp(20px, 2.2cqw, 28px);
+    display: grid;
+    grid-template-columns: minmax(0, 1.1fr) minmax(300px, 0.9fr);
+    align-items: center;
+    gap: clamp(18px, 2.2cqw, 28px);
   }
 
-  /* One soft light of the accent behind the shape, a little brighter while the wave plays. */
-  .glow {
+  .aura {
     position: absolute;
     z-index: -1;
-    width: 60%;
-    aspect-ratio: 1;
-    right: -16%;
-    top: 50%;
-    translate: 0 -50%;
     border-radius: 50%;
-    background: var(--primary);
-    -webkit-mask-image: radial-gradient(closest-side, #000 0%, #0007 45%, transparent 100%);
-    mask-image: radial-gradient(closest-side, #000 0%, #0007 45%, transparent 100%);
-    opacity: 0.12;
     pointer-events: none;
     transition: opacity var(--d-slow) var(--ease-emph);
     animation: breathe 9s ease-in-out infinite alternate;
   }
-  .playing .glow {
+  .aura.primary {
+    width: 48%;
+    aspect-ratio: 1;
+    left: -10%;
+    top: 50%;
+    translate: 0 -50%;
+    background: var(--primary);
+    -webkit-mask-image: radial-gradient(closest-side, #000 0%, #0007 42%, transparent 100%);
+    mask-image: radial-gradient(closest-side, #000 0%, #0007 42%, transparent 100%);
     opacity: 0.2;
+  }
+  .aura.secondary {
+    width: 44%;
+    aspect-ratio: 1;
+    right: -12%;
+    bottom: -24%;
+    background: var(--tertiary);
+    -webkit-mask-image: radial-gradient(closest-side, #000 0%, #0006 40%, transparent 100%);
+    mask-image: radial-gradient(closest-side, #000 0%, #0006 40%, transparent 100%);
+    opacity: 0.14;
+    animation-direction: alternate-reverse;
+  }
+  .playing .aura.primary {
+    opacity: 0.32;
+  }
+  .playing .aura.secondary {
+    opacity: 0.22;
+  }
+  :global(:root[data-theme='light']) .aura.primary {
+    opacity: 0.15;
+  }
+  :global(:root[data-theme='light']) .playing .aura.primary {
+    opacity: 0.24;
   }
   @keyframes breathe {
     to {
-      transform: scale(1.12);
+      transform: scale(1.1);
     }
   }
 
-  /* ---- What it is ---- */
-  .copy {
-    grid-area: copy;
+  /* ---- Left stage: kinetic medallion + headline ---- */
+  .hero-side {
     min-width: 0;
     display: flex;
-    flex-direction: column;
-    gap: 8px;
+    align-items: center;
+    gap: clamp(18px, 2cqw, 26px);
   }
-  /* A headline, not a second display title: the page's greeting above stays the largest words. */
-  h2 {
-    font-size: clamp(28px, 2.8cqw, 38px);
-    line-height: 1.1;
-    margin: 0;
-    overflow-wrap: anywhere;
-  }
-  .about {
-    max-width: 52ch;
-    font-size: 15px;
-    color: var(--on-surface-variant);
-    text-wrap: pretty;
-  }
-
-  /* ---- The wave: a shape that plays ---- */
-  .invitation {
-    grid-area: invitation;
+  .medallion {
     position: relative;
-    align-self: center;
-    width: clamp(180px, 15cqw, 220px);
+    flex: none;
+    width: clamp(144px, 12cqw, 174px);
     aspect-ratio: 1;
     display: grid;
     place-items: center;
   }
-  .orbit { position: absolute; inset: 0; width: 100%; height: 100%; fill: var(--primary); opacity: 0.08; animation: wave-turn 60s linear infinite reverse; pointer-events: none; transition: opacity var(--d-slow) var(--ease-emph); }
-  .playing .orbit { opacity: 0.14; }
-  .orbit > path { transition: d var(--d-slow) var(--spring); }
-  .play { width: 70%; aspect-ratio: 1; position: relative; display: grid; place-items: center; color: var(--on-primary); border-radius: 50%; transition: transform var(--d-spatial) var(--spring); }
-  .play-face { position: relative; display: grid; place-items: center; width: 100%; height: 100%; pointer-events: none; }
-  .play-face > svg { position: absolute; inset: 0; width: 100%; height: 100%; fill: var(--primary); overflow: visible; animation: wave-turn 60s linear infinite; }
-  .play-face > svg > path { transform-origin: 50px 50px; transition: rotate var(--d-spatial) var(--spring), d var(--d-slow) var(--spring), fill 220ms var(--ease-emph); }
-  .play:enabled:hover, .play:focus-visible { transform: translateY(-3px) scale(1.07); }
-  .play:enabled:hover .play-face > svg > path, .play:focus-visible .play-face > svg > path { rotate: 24deg; fill: color-mix(in oklab, var(--primary) 88%, var(--on-surface)); }
-  .play:enabled:active { transform: scale(0.94); }
-  .playing .play-face > svg > path { rotate: 22deg; }
-  .glyph { position: relative; display: grid; place-items: center; }
-  .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .ring {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    transition: opacity var(--d-slow) var(--ease-emph);
+  }
+  .ring.outer {
+    fill: var(--primary);
+    opacity: 0.12;
+    animation: wave-turn 58s linear infinite reverse;
+  }
+  .ring.mid {
+    inset: 7%;
+    width: 86%;
+    height: 86%;
+    fill: var(--primary);
+    opacity: 0.18;
+    animation: wave-turn 42s linear infinite;
+  }
+  .playing .ring.outer {
+    opacity: 0.2;
+  }
+  .playing .ring.mid {
+    opacity: 0.28;
+  }
+  .ring > path {
+    transition: d var(--d-slow) var(--spring);
+  }
+  .play {
+    position: relative;
+    width: 70%;
+    aspect-ratio: 1;
+    display: grid;
+    place-items: center;
+    color: var(--on-primary);
+    transition: transform var(--d-spatial) var(--spring);
+  }
+  .play-face {
+    position: relative;
+    display: grid;
+    place-items: center;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    filter: drop-shadow(0 16px 24px color-mix(in oklab, var(--primary) 38%, transparent));
+  }
+  .play-face > svg {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    fill: var(--primary);
+    overflow: visible;
+    animation: wave-turn 60s linear infinite;
+  }
+  .play-face > svg > path {
+    transform-origin: 50px 50px;
+    transition: rotate var(--d-spatial) var(--spring), d var(--d-slow) var(--spring), fill 220ms var(--ease-emph);
+  }
+  .play:enabled:hover,
+  .play:focus-visible {
+    transform: translateY(-2px) scale(1.06);
+  }
+  .play:enabled:hover .play-face > svg > path,
+  .play:focus-visible .play-face > svg > path {
+    rotate: 22deg;
+    fill: color-mix(in oklab, var(--primary) 88%, var(--on-surface));
+  }
+  .play:enabled:active {
+    transform: scale(0.94);
+  }
+  .playing .play-face > svg > path {
+    rotate: 18deg;
+  }
+  .glyph {
+    position: relative;
+    display: grid;
+    place-items: center;
+  }
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
   @keyframes wave-turn {
-    to { transform: rotate(1turn); }
+    to {
+      transform: rotate(1turn);
+    }
   }
 
-  /* ---- Tuning: tonal chips; the picked one in the accent, squarer, as a toggle that is on ---- */
-  .tuning {
-    grid-area: tuning;
-    align-self: start;
+  .copy {
     min-width: 0;
-    display: flex;
-    flex-wrap: wrap;
-    gap: 18px 32px;
-  }
-  .tuning-row {
     display: flex;
     flex-direction: column;
-    gap: 10px;
-    min-width: 0;
+    align-items: flex-start;
+    gap: 8px;
   }
-  .label {
-    font-size: 12px;
-    font-weight: 800;
-    letter-spacing: 0.1em;
-    text-transform: uppercase;
+  h2 {
+    font-size: clamp(28px, 3cqw, 42px);
+    line-height: 1.06;
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+  .about {
+    max-width: 36ch;
+    font-size: 14.5px;
     color: var(--on-surface-variant);
+    text-wrap: pretty;
+    line-height: 1.45;
+  }
+
+  /* ---- Right stage: clean theme-matched tuning chips ---- */
+  .tuner {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 16px 18px;
+    border-radius: var(--r-xl);
+    background: color-mix(in oklab, var(--on-surface) 5.5%, transparent);
+  }
+  .divider {
+    height: 1px;
+    background: color-mix(in oklab, var(--on-surface) 7%, transparent);
   }
   .chips {
     display: flex;
     flex-wrap: wrap;
-    gap: 8px;
+    gap: 7px;
   }
   .chip {
-    height: 40px;
-    padding: 0 18px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 36px;
+    padding: 0 15px;
     border-radius: var(--r-full);
-    background: color-mix(in oklab, var(--on-surface) 9%, transparent);
+    background: color-mix(in oklab, var(--on-surface) 8.5%, transparent);
     color: var(--on-surface);
-    font-size: 14px;
+    font-size: 13.5px;
     font-weight: 650;
     white-space: nowrap;
     transition:
-      background-color 300ms var(--ease-emph),
-      color 300ms var(--ease-emph),
+      background-color 240ms var(--ease-emph),
+      color 240ms var(--ease-emph),
       transform var(--d-fast) var(--spring-fast);
   }
   .chip:hover {
     background: color-mix(in oklab, var(--on-surface) 14%, transparent);
   }
   .chip:active {
-    border-radius: var(--r-s);
     transform: scale(0.95);
   }
-  /* Picked, as Material's filter chips are: a check in front, a tint of the scheme's colour and
-     squarer corners — marked, but quieter than the play shape, whose accent stays its own. */
-  .chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-  }
   .chip.picked {
-    padding-left: 12px;
-    border-radius: var(--r-s);
-    background: color-mix(in oklab, var(--primary) 24%, transparent);
-    color: var(--on-surface);
+    padding-left: 11px;
+    background: var(--primary-container);
+    color: var(--on-primary-container);
+    font-weight: 700;
+  }
+  .chip.mode.picked {
+    background: var(--secondary-container);
+    color: var(--on-secondary-container);
   }
   .chip.picked:hover {
-    background: color-mix(in oklab, var(--primary) 32%, transparent);
-  }
-  .chip.picked:active {
-    border-radius: var(--r-full);
+    filter: brightness(1.06);
   }
   .check {
     display: grid;
-    color: var(--primary);
     animation: check-in var(--d-fast) var(--spring-fast);
   }
   @keyframes check-in {
@@ -238,41 +367,43 @@
     }
   }
 
-  @container page (max-width: 760px) {
+  @container page (max-width: 900px) {
     .wave {
       grid-template-columns: minmax(0, 1fr);
-      grid-template-areas:
-        'copy'
-        'invitation'
-        'tuning';
-      grid-template-rows: auto;
     }
-    .glow {
-      width: 110%;
-      right: -5%;
-      top: 45%;
+    .aura.primary {
+      width: 90%;
+      left: 5%;
+      top: 26%;
     }
-    .invitation {
-      justify-self: center;
-      width: min(200px, 60cqw);
-    }
-    .tuning {
+  }
+  @container page (max-width: 560px) {
+    .hero-side {
       flex-direction: column;
-      gap: 18px;
+      text-align: center;
+      gap: 14px;
     }
-    h2 {
-      font-size: clamp(26px, 8cqw, 34px);
+    .medallion {
+      width: 136px;
     }
-    .about {
-      font-size: 14.5px;
+    .copy {
+      align-items: center;
     }
-    .chip {
-      height: 38px;
-      padding: 0 16px;
+    .tuner {
+      padding: 14px;
     }
   }
   @media (prefers-reduced-motion: reduce) {
-    .orbit, .play-face > svg, .glow { animation: none; }
-    .play, .play-face > svg > path, .orbit > path { transition: none; }
+    .ring.outer,
+    .ring.mid,
+    .play-face > svg,
+    .aura {
+      animation: none;
+    }
+    .play,
+    .play-face > svg > path,
+    .ring > path {
+      transition: none;
+    }
   }
 </style>

@@ -101,8 +101,14 @@
   }
   .tools {
     display: flex;
-    gap: 6px;
+    gap: 3px;
     align-items: center;
+  }
+  .tools .nav:first-of-type {
+    --r: 20px 6px 6px 20px;
+  }
+  .tools .nav:last-of-type {
+    --r: 6px 20px 20px 6px;
   }
   .tools button:disabled {
     opacity: 0.3;

@@ -232,12 +232,12 @@ internal class CastStreamServer(
                 respond(out, "404 Not Found", emptyMap())
                 return
             }
-            if (isHls(spec)) {
-                sendHls(spec, headOnly, out)
-                return
-            }
             try {
-                streamSpec(spec, range, headOnly, out)
+                if (isHls(spec)) {
+                    sendHls(spec, headOnly, out)
+                } else {
+                    streamSpec(spec, range, headOnly, out)
+                }
                 return
             } catch (e: OpenFailedException) {
                 if (spotifyId != null && attempt + 1 < maxAttempts) {
@@ -422,40 +422,47 @@ internal class CastStreamServer(
 
     /** Fallback for an unresolved placeholder URI that turned out to be HLS on demand. */
     private fun sendHls(spec: DataSpec, headOnly: Boolean, out: OutputStream) {
-        var playlistUri = spec.uri
-        var text = readText(spec)
-        if (text.contains("#EXT-X-STREAM-INF")) {
-            val variant = text.lines().map(String::trim).firstOrNull { it.isNotEmpty() && !it.startsWith("#") } ?: return
-            playlistUri = resolveAgainst(playlistUri, variant)
-            text = readText(spec.buildUpon().setUri(playlistUri).setKey(null).build())
-        }
-        val segments = mutableListOf<Uri>()
-        for (line in text.lines().map(String::trim)) {
-            if (line.startsWith("#EXT-X-MAP:")) {
-                MAP_URI.find(line)?.groupValues?.get(1)?.let { segments += resolveAgainst(playlistUri, it) }
-            } else if (line.isNotEmpty() && !line.startsWith("#")) {
-                segments += resolveAgainst(playlistUri, line)
-            }
-        }
         var headerSent = false
-        for (segment in segments) {
-            val source = dataSources.createDataSource()
-            try {
-                source.open(spec.buildUpon().setUri(segment).setKey(null).setPosition(0).setLength(C.LENGTH_UNSET.toLong()).build())
-                if (!headerSent) {
-                    val head = ByteArray(16)
-                    val n = readFully(source, head)
-                    respond(out, "200 OK", mapOf("Content-Type" to sniff(head, n)))
-                    headerSent = true
-                    if (headOnly) return
-                    out.write(head, 0, n)
-                }
-                copy(source, out)
-            } finally {
-                runCatching { source.close() }
+        try {
+            var playlistUri = spec.uri
+            var text = readText(spec)
+            if (text.contains("#EXT-X-STREAM-INF")) {
+                val variant = text.lines().map(String::trim).firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
+                    ?: throw OpenFailedException(IOException("Empty HLS variant playlist"))
+                playlistUri = resolveAgainst(playlistUri, variant)
+                text = readText(spec.buildUpon().setUri(playlistUri).setKey(null).build())
             }
+            val segments = mutableListOf<Uri>()
+            for (line in text.lines().map(String::trim)) {
+                if (line.startsWith("#EXT-X-MAP:")) {
+                    MAP_URI.find(line)?.groupValues?.get(1)?.let { segments += resolveAgainst(playlistUri, it) }
+                } else if (line.isNotEmpty() && !line.startsWith("#")) {
+                    segments += resolveAgainst(playlistUri, line)
+                }
+            }
+            for (segment in segments) {
+                val source = dataSources.createDataSource()
+                try {
+                    source.open(spec.buildUpon().setUri(segment).setKey(null).setPosition(0).setLength(C.LENGTH_UNSET.toLong()).build())
+                    if (!headerSent) {
+                        val head = ByteArray(16)
+                        val n = readFully(source, head)
+                        respond(out, "200 OK", mapOf("Content-Type" to sniff(head, n)))
+                        headerSent = true
+                        if (headOnly) return
+                        out.write(head, 0, n)
+                    }
+                    copy(source, out)
+                } finally {
+                    runCatching { source.close() }
+                }
+            }
+            if (!headerSent) throw OpenFailedException(IOException("No HLS segments served"))
+        } catch (e: OpenFailedException) {
+            throw e
+        } catch (e: IOException) {
+            if (headerSent) throw e else throw OpenFailedException(e)
         }
-        if (!headerSent) respond(out, "404 Not Found", emptyMap())
     }
 
     private fun readText(spec: DataSpec): String {

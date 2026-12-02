@@ -5,7 +5,7 @@
 
 import { tr } from './i18n.svelte'
 import type { RealtimeChannel, Session } from '@supabase/supabase-js'
-import { artistNames, type Service, type Track } from './catalog'
+import { artistNames, type Artist, type Service, type Track, type TrackSet } from './catalog'
 import { currentTrack, player } from './state.svelte'
 import { SUPABASE_KEY as KEY, SUPABASE_URL as URL, supabase } from './supabase'
 
@@ -127,7 +127,10 @@ async function refreshMe(session: Session | null) {
     .select('id,nick,name,color,avatar_v,share_listening,fav_artist,fav_track,fav_album')
     .eq('id', session.user.id)
     .single()
-  if (!error && data) social.me = data as Profile
+  if (!error && data) {
+    const next = data as Profile
+    if (JSON.stringify(social.me) !== JSON.stringify(next)) social.me = next
+  }
 }
 
 export async function nickAvailable(nick: string): Promise<boolean> {
@@ -177,6 +180,77 @@ export async function setShareListening(on: boolean) {
   social.me = { ...social.me, share_listening: on }
 }
 
+export type ShowcaseSlot = 'fav_artist' | 'fav_track' | 'fav_album'
+
+const SHOWCASE_SERVICES: Record<Service, string> = {
+  sc: 'soundcloud',
+  ya: 'yandex',
+  yt: 'youtube',
+  sp: 'spotify',
+}
+
+export function showcaseFromTrack(t: Track): ShowcaseItem {
+  let link = t.link ?? null
+  if (!link) {
+    if (t.ya) {
+      link = t.ya.albumId
+        ? `https://music.yandex.ru/album/${t.ya.albumId}/track/${t.ya.trackId}`
+        : `https://music.yandex.ru/track/${t.ya.trackId}`
+    } else if (t.yt?.videoId) {
+      link = `https://music.youtube.com/watch?v=${t.yt.videoId}`
+    } else if (t.sp?.id) {
+      link = `https://open.spotify.com/track/${t.sp.id}`
+    }
+  }
+  return {
+    title: t.title,
+    subtitle: artistNames(t) || null,
+    cover: t.cover?.startsWith('http') ? t.cover : null,
+    link,
+    service: SHOWCASE_SERVICES[t.service],
+  }
+}
+
+export function showcaseFromSet(s: TrackSet): ShowcaseItem {
+  let link = s.link ?? null
+  if (!link) {
+    if (s.id.startsWith('ya:al:')) link = `https://music.yandex.ru/album/${s.id.slice('ya:al:'.length)}`
+    else if (s.id.startsWith('sp:al:')) link = `https://open.spotify.com/album/${s.id.slice('sp:al:'.length)}`
+    else if (s.id.startsWith('yt:')) link = `https://music.youtube.com/playlist?list=${s.id.slice('yt:'.length)}`
+  }
+  return {
+    title: s.title,
+    subtitle: s.artist?.name || s.subtitle || null,
+    cover: s.cover?.startsWith('http') ? s.cover : null,
+    link,
+    service: SHOWCASE_SERVICES[s.service],
+  }
+}
+
+export function showcaseFromArtist(a: Artist): ShowcaseItem {
+  let link = a.link ?? null
+  if (!link) {
+    if (a.id.startsWith('ya:a:')) link = `https://music.yandex.ru/artist/${a.id.slice('ya:a:'.length)}`
+    else if (a.id.startsWith('sp:a:')) link = `https://open.spotify.com/artist/${a.id.slice('sp:a:'.length)}`
+    else if (a.id.startsWith('yt:')) link = `https://music.youtube.com/channel/${a.id.slice('yt:'.length)}`
+  }
+  return {
+    title: a.name,
+    subtitle: a.followers ?? null,
+    cover: a.image?.startsWith('http') ? a.image : null,
+    link,
+    service: SHOWCASE_SERVICES[a.service],
+  }
+}
+
+export async function setShowcase(slot: ShowcaseSlot, item: ShowcaseItem | null) {
+  if (!social.me) throw new Error(tr('Войди в аккаунт YouCloud'))
+  const patch = { [slot]: item }
+  const { error } = await supabase.from('profiles').update(patch).eq('id', social.me.id)
+  if (error) throw error
+  social.me = { ...social.me, [slot]: item }
+}
+
 // ------------------------------------------------------------------------------------ friends
 
 export async function loadFriends() {
@@ -206,26 +280,43 @@ export const removeFriend = (id: string) => changeFriend('remove_friend', id)
 
 // Changes to friends, friendships and profiles, as they happen. Bursts of them reload once.
 let channel: RealtimeChannel | null = null
-let reloadTimer: ReturnType<typeof setTimeout> | undefined
+let friendsReloadTimer: ReturnType<typeof setTimeout> | undefined
+let meReloadTimer: ReturnType<typeof setTimeout> | undefined
 
 function watch(on: boolean) {
   if (!on) {
     channel?.unsubscribe()
     channel = null
+    clearTimeout(friendsReloadTimer)
+    clearTimeout(meReloadTimer)
     return
   }
   if (channel) return
-  const reload = () => {
-    clearTimeout(reloadTimer)
-    reloadTimer = setTimeout(() => {
+  const reloadFriends = () => {
+    clearTimeout(friendsReloadTimer)
+    friendsReloadTimer = setTimeout(() => {
       loadFriends().catch(() => {})
+    }, 400)
+  }
+  const reloadMe = () => {
+    clearTimeout(meReloadTimer)
+    meReloadTimer = setTimeout(() => {
       supabase.auth.getSession().then(({ data }) => refreshMe(data.session))
     }, 400)
   }
   channel = supabase.channel('yc-friends')
-  for (const table of ['now_playing', 'friendships', 'profiles']) {
-    channel.on('postgres_changes', { event: '*', schema: 'public', table }, reload)
-  }
+  channel.on('postgres_changes', { event: '*', schema: 'public', table: 'now_playing' }, (payload) => {
+    const uid = (payload.new as { user_id?: string } | null)?.user_id ?? (payload.old as { user_id?: string } | null)?.user_id
+    // Own playback updates do not affect friends_overview or profiles and must not trigger refresh loops.
+    if (uid && uid === social.me?.id) return
+    reloadFriends()
+  })
+  channel.on('postgres_changes', { event: '*', schema: 'public', table: 'friendships' }, reloadFriends)
+  channel.on('postgres_changes', { event: '*', schema: 'public', table: 'profiles' }, (payload) => {
+    const pid = (payload.new as { id?: string } | null)?.id ?? (payload.old as { id?: string } | null)?.id
+    if (!pid || pid === social.me?.id) reloadMe()
+    if (!pid || pid !== social.me?.id) reloadFriends()
+  })
   channel.subscribe()
 }
 
@@ -264,13 +355,25 @@ type Snapshot = {
   duration_ms: number | null
 }
 
+function trackUrlOf(t: Track): string | null {
+  if (t.link?.startsWith('http')) return t.link
+  if (t.ya) {
+    return t.ya.albumId
+      ? `https://music.yandex.ru/album/${t.ya.albumId}/track/${t.ya.trackId}`
+      : `https://music.yandex.ru/track/${t.ya.trackId}`
+  }
+  if (t.yt?.videoId) return `https://music.youtube.com/watch?v=${t.yt.videoId}`
+  if (t.sp?.id) return `https://open.spotify.com/track/${t.sp.id}`
+  return null
+}
+
 function snapshot(t: Track, playing: boolean): Snapshot {
   return {
     title: t.title,
     artist: artistNames(t) || null,
     cover_url: t.cover?.startsWith('http') ? t.cover : null,
     service: SERVICE_NAMES[t.service],
-    track_url: t.link ?? null,
+    track_url: trackUrlOf(t),
     playing,
     started_at: playing ? new Date(Date.now() - player.position * 1000).toISOString() : null,
     duration_ms: Math.round((player.duration || t.duration) * 1000) || null,
@@ -309,14 +412,13 @@ function schedule() {
   }, SETTLE_MS)
 }
 
+let lastPublishKey = ''
 $effect.root(() => {
   $effect(() => {
     // What friends see changes with the track, playing or not, and with a jump within it.
-    void currentTrack()?.id
-    void player.playing
-    void player.seeks
-    void social.me?.id
-    void social.me?.share_listening
+    const key = `${currentTrack()?.id ?? ''}|${player.playing ? 1 : 0}|${player.seeks}|${social.me?.id ?? ''}|${social.me?.share_listening ? 1 : 0}`
+    if (key === lastPublishKey) return
+    lastPublishKey = key
     schedule()
   })
 })

@@ -877,6 +877,22 @@ internal object SpotifyAudio {
         (latestCachedStream(spotifyId)?.candidateKey ?: resolvedVariants[spotifyId]?.candidateKey)
             ?.takeIf { it.startsWith("ya:") }?.removePrefix("ya:")?.takeIf { it.isNotBlank() }
 
+    fun cachedSoundCloudTrackId(spotifyId: String): Long? =
+        (latestCachedStream(spotifyId)?.candidateKey ?: resolvedVariants[spotifyId]?.candidateKey)
+            ?.takeIf { it.startsWith("sc:") }?.removePrefix("sc:")?.toLongOrNull()
+
+    /**
+     * Fresh direct HTTPS audio URL already resolved on this device for a Spotify track (Yandex MP3
+     * or SoundCloud progressive MP3), so Listen Together can hand it straight to guests without a
+     * redundant lookup. YouTube signed URLs are IP/client-bound and shared via `ytmusic://track/<id>`
+     * instead.
+     */
+    fun cachedDirectStreamUrl(spotifyId: String): String? {
+        val stream = latestCachedStream(spotifyId) ?: return null
+        if (!stream.url.startsWith("https://")) return null
+        return if (stream.candidateKey.startsWith("ya:") || stream.candidateKey.startsWith("sc:")) stream.url else null
+    }
+
     private fun remember(key: String, stream: Stream): Stream {
         cache.put(key, (android.os.SystemClock.elapsedRealtime() + CACHE_TTL_MS) to stream)
         return stream

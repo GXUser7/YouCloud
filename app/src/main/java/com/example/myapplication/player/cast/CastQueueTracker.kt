@@ -138,16 +138,23 @@ internal class CastQueueState<T>(
         if (added.isEmpty()) return
         synchronized(lock) {
             val resolved = added.map(::resolveItemLocked)
-            if (castCountBeforeAdd != null &&
-                index >= castCountBeforeAdd &&
-                items.size >= castCountBeforeAdd + resolved.size
-            ) {
-                val tailMatches = (0 until resolved.size).all { i ->
+            if (castCountBeforeAdd != null && index >= castCountBeforeAdd && items.size > castCountBeforeAdd) {
+                // When CastPlayer's reported mediaItemCount lags behind tracker (e.g. mendQueueSoon or
+                // a radio refill batched against a lagging count), deduplicate any overlapping tail prefix
+                // already tracked starting at castCountBeforeAdd so items are never duplicated.
+                val trackedTailSize = items.size - castCountBeforeAdd
+                val overlapCheck = minOf(trackedTailSize, resolved.size)
+                val prefixMatches = overlapCheck > 0 && (0 until overlapCheck).all { i ->
                     val existingId = idOf(items[castCountBeforeAdd + i])
                     val addedId = idOf(resolved[i])
                     existingId.isNotBlank() && existingId == addedId
                 }
-                if (tailMatches) return
+                if (prefixMatches) {
+                    val remaining = if (resolved.size > overlapCheck) resolved.drop(overlapCheck) else emptyList()
+                    if (remaining.isEmpty()) return
+                    items.addAll(items.size, remaining)
+                    return
+                }
             }
             val hadItems = items.isNotEmpty()
             val safeIdx = index.coerceIn(0, items.size)

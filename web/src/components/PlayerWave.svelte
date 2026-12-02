@@ -11,7 +11,7 @@
   import { app, player, WAVE } from '../lib/state.svelte'
   import { BANDS, hear, stopHearing, type Levels } from '../lib/hearing'
 
-  let { around }: { around?: HTMLElement } = $props()
+  let { around, overlay = false }: { around?: HTMLElement; overlay?: boolean } = $props()
 
   type RGB = [number, number, number]
   type Colors = { bg: RGB; deep: RGB; mid: RGB; light: RGB }
@@ -211,8 +211,13 @@
       g.fillStyle = fill
       g.fill()
     }
-    g.fillStyle = css(C.bg, 0.5)
-    g.fillRect(0, 0, W, H)
+    if (!overlay) {
+      g.fillStyle = css(C.bg, 0.5)
+      g.fillRect(0, 0, W, H)
+    } else {
+      g.fillStyle = css(C.bg, 0.16)
+      g.fillRect(0, 0, W, H)
+    }
   }
 
   /** Where the cover is, as shares of the picture: the shape grows from under it. */
@@ -300,8 +305,12 @@
         ringAt = now
       }
 
-      s.fillStyle = css(shown.bg)
-      s.fillRect(0, 0, W, H)
+      if (overlay) {
+        s.clearRect(0, 0, W, H)
+      } else {
+        s.fillStyle = css(shown.bg)
+        s.fillRect(0, 0, W, H)
+      }
       const look = app.waveLook
       if (look === 'shape') shape(s, W, H, L, flow, shown, at, rings, dt)
       else if (look === 'tide') tide(s, W, H, L, flow, shown, slow)
@@ -311,8 +320,12 @@
       // Blurred onto the canvas a little larger than it, so its edges don't fade to nothing.
       const blur = BLUR[look] ?? 6
       const m = soft ? 0 : blur * 2
-      g.fillStyle = css(shown.bg)
-      g.fillRect(0, 0, W, H)
+      if (overlay) {
+        g.clearRect(0, 0, W, H)
+      } else {
+        g.fillStyle = css(shown.bg)
+        g.fillRect(0, 0, W, H)
+      }
       if (!soft) g.filter = `blur(${blur}px)`
       g.drawImage(scene, -m, -m, W + m * 2, H + m * 2)
       g.filter = 'none'
@@ -327,7 +340,7 @@
   })
 </script>
 
-<div class="wave" aria-hidden="true">
+<div class="wave" class:overlay aria-hidden="true">
   <canvas bind:this={canvas} class:soft></canvas>
   <svg class="grain">
     <filter id="wave-grain" x="0" y="0" width="100%" height="100%">
@@ -346,6 +359,15 @@
     pointer-events: none;
     background: var(--surface);
     animation: wave-in 900ms var(--ease-in-place);
+  }
+  .wave.overlay {
+    background: transparent;
+    opacity: 0.72;
+    mix-blend-mode: screen;
+  }
+  :global(:root[data-theme='light']) .wave.overlay {
+    opacity: 0.52;
+    mix-blend-mode: multiply;
   }
   @keyframes wave-in {
     from {

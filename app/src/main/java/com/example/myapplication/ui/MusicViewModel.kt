@@ -19,6 +19,7 @@ import com.example.myapplication.data.YouTubeStreams
 import com.example.myapplication.data.YtDlp
 import com.example.myapplication.data.TrackVideo
 import com.example.myapplication.data.ClipAligner
+import com.example.myapplication.data.YT_LIVE_URN
 import com.example.myapplication.data.YT_SET_REF
 import com.example.myapplication.data.YT_TRACK_URN
 import com.example.myapplication.data.YandexRotorEvent
@@ -833,18 +834,522 @@ class MusicViewModel(
     private val _activeQueue = MutableStateFlow<List<SoundCloudTrack>>(emptyList())
     val activeQueue = _activeQueue.asStateFlow()
 
+    // Track IDs explicitly inserted via playNext/addToQueue while a radio or wave is active:
+    // protected from dislike artist-purging and radio overwrites.
+    private val pinnedQueueIds = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
+    private val _pinnedQueueTrackIds = MutableStateFlow<Set<Long>>(emptySet())
+    val pinnedQueueTrackIds = _pinnedQueueTrackIds.asStateFlow()
+
+    /** Snapshot offered by the floating Undo pill after removing a track or clearing up-next. */
+    data class QueueUndoEvent(
+        val id: Long,
+        val message: String,
+        val tracks: List<SoundCloudTrack>,
+        val restoreIndex: Int,
+        val wasClearUpNext: Boolean,
+        val pinnedIds: Set<Long>,
+        val wasCurrentTrack: Boolean = false,
+        val resumePositionMs: Long = 0L
+    )
+
+    private var queueUndoSeq = 0L
+    private val _queueUndo = MutableStateFlow<QueueUndoEvent?>(null)
+    val queueUndo = _queueUndo.asStateFlow()
+
+    private val _waveRefilling = MutableStateFlow(false)
+    val waveRefilling = _waveRefilling.asStateFlow()
+
+    private var followHostJob: Job? = null
+    private var followUpcomingJob: Job? = null
+
+    private fun publishPinnedQueueIds() {
+        _pinnedQueueTrackIds.value = pinnedQueueIds.toSet()
+    }
+
+    fun dismissQueueUndo() {
+        _queueUndo.value = null
+    }
+
+    private fun currentQueueIndexLocked(queue: List<SoundCloudTrack>): Int {
+        if (queue.isEmpty()) return -1
+        val currentId = musicPlayer.currentTrackId.value ?: _currentPlayingTrack.value?.id
+        val playerIdx = musicPlayer.currentMediaItemIndex()
+        if (playerIdx in queue.indices && (currentId == null || queue[playerIdx].id == currentId)) {
+            return playerIdx
+        }
+        return if (currentId != null) queue.indexOfFirst { it.id == currentId } else -1
+    }
+
+    /**
+     * Keeps active radio/My Wave tail tracking valid after a queue mutation and reports whether
+     * fewer than [RADIO_AHEAD] tracks remain ahead of [newCurrentIndex] so the caller can refill.
+     */
+    private fun reconcileRadioAfterQueueEditLocked(
+        updated: List<SoundCloudTrack>,
+        newCurrentIndex: Int
+    ): Boolean {
+        if (!isAnyRadioActive) return false
+        if (updated.isEmpty()) {
+            clearYandexRadio()
+            return false
+        }
+        yandexRadio?.let { yr ->
+            yr.tailId = com.example.myapplication.player.QueueOperations.reconcileRadioTailId(updated, yr.tailId) { it.id }
+        }
+        trackRadio?.let { trs ->
+            trs.tailId = com.example.myapplication.player.QueueOperations.reconcileRadioTailId(updated, trs.tailId) { it.id }
+        }
+        multiWave?.let { mw ->
+            mw.tailId = com.example.myapplication.player.QueueOperations.reconcileRadioTailId(updated, mw.tailId) { it.id }
+        }
+        persistRadioState()
+        return newCurrentIndex in updated.indices && (updated.lastIndex - newCurrentIndex) < RADIO_AHEAD
+    }
+
     fun reorderActiveQueue(fromIndex: Int, toIndex: Int) {
-        // A radio or wave queue defines its own order (the queue sheet offers no dragging there either).
-        if (isAnyRadioActive) return
-        val list = _activeQueue.value.toMutableList()
-        if (fromIndex in list.indices && toIndex in list.indices) {
-            val element = list.removeAt(fromIndex)
-            list.add(toIndex, element)
-            _activeQueue.value = list
-            musicPlayer.moveMediaItem(fromIndex, toIndex)
-            if (!musicPlayer.shuffleEnabled.value) {
-                originalQueue = list
+        if (together.isGuest) return
+        if (fromIndex == toIndex) return
+        viewModelScope.launch {
+            var needRefillAt = -1
+            queueMutex.withLock {
+                val updated = com.example.myapplication.player.QueueOperations.moveItem(
+                    _activeQueue.value,
+                    fromIndex,
+                    toIndex
+                ) ?: return@withLock
+                _activeQueue.value = updated
+                musicPlayer.moveMediaItem(fromIndex, toIndex)
+                if (!musicPlayer.shuffleEnabled.value) {
+                    originalQueue = updated
+                }
+                if (isAnyRadioActive) {
+                    val curr = currentQueueIndexLocked(updated)
+                    if (reconcileRadioAfterQueueEditLocked(updated, curr)) {
+                        needRefillAt = curr
+                    }
+                }
+                together.notifyQueueChanged()
             }
+            if (needRefillAt >= 0) refillActiveRadio(needRefillAt)
+        }
+    }
+
+    /** Inserts [track] immediately after the currently playing track (or starts playing if idle). */
+    fun playNext(track: SoundCloudTrack) = playNextInternal(track, fromGuest = false)
+
+    private fun playNextInternal(track: SoundCloudTrack, fromGuest: Boolean) {
+        if (!fromGuest && together.isGuest) {
+            if (track.urn?.startsWith("local:") == true) {
+                Toast.makeText(context, tr("Этот трек есть только на вашем телефоне"), Toast.LENGTH_SHORT).show()
+                return
+            }
+            if (together.relayPlayNext(track)) {
+                Toast.makeText(context, tr("Будет играть следующим"), Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+        viewModelScope.launch {
+            var startDirectly = false
+            var resolveAtIndex = -1
+            var toastText: String? = null
+            queueMutex.withLock {
+                val currentQueue = _activeQueue.value
+                val currentIdx = currentQueueIndexLocked(currentQueue)
+                val result = com.example.myapplication.player.QueueOperations.playNext(
+                    currentQueue,
+                    currentIdx,
+                    track
+                ) { it.id }
+                when (val action = result.action) {
+                    com.example.myapplication.player.QueueOperations.InsertAction.StartPlaying -> {
+                        startDirectly = true
+                    }
+                    com.example.myapplication.player.QueueOperations.InsertAction.AlreadyPlaying -> {
+                        if (!fromGuest) toastText = tr("Сейчас играет")
+                    }
+                    com.example.myapplication.player.QueueOperations.InsertAction.AlreadyAtTarget -> {
+                        if (isAnyRadioActive) {
+                            pinnedQueueIds.add(track.id)
+                            publishPinnedQueueIds()
+                        }
+                        if (!fromGuest) toastText = tr("Будет играть следующим")
+                    }
+                    is com.example.myapplication.player.QueueOperations.InsertAction.Move -> {
+                        _activeQueue.value = result.updatedQueue
+                        if (!musicPlayer.shuffleEnabled.value) {
+                            originalQueue = result.updatedQueue
+                        } else if (originalQueue.none { it.id == track.id }) {
+                            originalQueue = originalQueue + track
+                        }
+                        musicPlayer.moveMediaItem(action.fromIndex, action.toIndex)
+                        if (isAnyRadioActive) {
+                            pinnedQueueIds.add(track.id)
+                            publishPinnedQueueIds()
+                            reconcileRadioAfterQueueEditLocked(result.updatedQueue, result.newCurrentIndex)
+                        }
+                        continuing?.cancel()
+                        together.notifyQueueChanged()
+                        if (!fromGuest) toastText = tr("Будет играть следующим")
+                    }
+                    is com.example.myapplication.player.QueueOperations.InsertAction.InsertAt -> {
+                        favoritesRepository.syncCredits(listOf(track))
+                        val streamUrl = localStreamUrl(track.id) ?: resolvedUrls[track.id] ?: placeholderStreamUrl(track)
+                        val queueTrack = track.toQueueTrack(streamUrl)
+                        if (musicPlayer.insertMediaItem(action.index, queueTrack)) {
+                            _activeQueue.value = result.updatedQueue
+                            if (!musicPlayer.shuffleEnabled.value) {
+                                originalQueue = result.updatedQueue
+                            } else if (originalQueue.none { it.id == track.id }) {
+                                val origCurr = currentQueue.getOrNull(currentIdx)?.id
+                                val origIdx = originalQueue.indexOfFirst { it.id == origCurr }
+                                originalQueue = originalQueue.toMutableList().apply {
+                                    if (origIdx >= 0) add(origIdx + 1, track) else add(track)
+                                }
+                            }
+                            if (isAnyRadioActive) {
+                                pinnedQueueIds.add(track.id)
+                                publishPinnedQueueIds()
+                                reconcileRadioAfterQueueEditLocked(result.updatedQueue, result.newCurrentIndex)
+                            }
+                            continuing?.cancel()
+                            together.notifyQueueChanged()
+                            resolveAtIndex = action.index
+                            if (!fromGuest) toastText = tr("Будет играть следующим")
+                        } else {
+                            startDirectly = true
+                        }
+                    }
+                }
+            }
+            toastText?.let { Toast.makeText(context, it, Toast.LENGTH_SHORT).show() }
+            if (startDirectly) {
+                playQueuedTrackInternal(track, listOf(track), keepMiniPlayer = true, fromGuest = fromGuest)
+            } else if (resolveAtIndex >= 0) {
+                resolveTrackIfNeeded(resolveAtIndex)
+            }
+        }
+    }
+
+    /** Appends [track] to the end of the active queue (or starts playing if idle). */
+    fun addToQueue(track: SoundCloudTrack) = addToQueueInternal(track, fromGuest = false)
+
+    private fun addToQueueInternal(track: SoundCloudTrack, fromGuest: Boolean) {
+        if (!fromGuest && together.isGuest) {
+            if (track.urn?.startsWith("local:") == true) {
+                Toast.makeText(context, tr("Этот трек есть только на вашем телефоне"), Toast.LENGTH_SHORT).show()
+                return
+            }
+            if (together.relayAddToQueue(track)) {
+                Toast.makeText(context, tr("Добавлено в очередь"), Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+        viewModelScope.launch {
+            var startDirectly = false
+            var resolveAtIndex = -1
+            var toastText: String? = null
+            queueMutex.withLock {
+                val currentQueue = _activeQueue.value
+                val currentIdx = currentQueueIndexLocked(currentQueue)
+                val result = com.example.myapplication.player.QueueOperations.addToQueue(
+                    currentQueue,
+                    currentIdx,
+                    track
+                ) { it.id }
+                when (val action = result.action) {
+                    com.example.myapplication.player.QueueOperations.InsertAction.StartPlaying -> {
+                        startDirectly = true
+                    }
+                    com.example.myapplication.player.QueueOperations.InsertAction.AlreadyPlaying -> {
+                        if (!fromGuest) toastText = tr("Сейчас играет")
+                    }
+                    com.example.myapplication.player.QueueOperations.InsertAction.AlreadyAtTarget -> {
+                        if (isAnyRadioActive) {
+                            pinnedQueueIds.add(track.id)
+                            publishPinnedQueueIds()
+                        }
+                        if (!fromGuest) toastText = tr("Добавлено в очередь")
+                    }
+                    is com.example.myapplication.player.QueueOperations.InsertAction.Move -> {
+                        _activeQueue.value = result.updatedQueue
+                        if (!musicPlayer.shuffleEnabled.value) {
+                            originalQueue = result.updatedQueue
+                        } else if (originalQueue.none { it.id == track.id }) {
+                            originalQueue = originalQueue + track
+                        }
+                        musicPlayer.moveMediaItem(action.fromIndex, action.toIndex)
+                        if (isAnyRadioActive) {
+                            pinnedQueueIds.add(track.id)
+                            publishPinnedQueueIds()
+                            reconcileRadioAfterQueueEditLocked(result.updatedQueue, result.newCurrentIndex)
+                        }
+                        continuing?.cancel()
+                        together.notifyQueueChanged()
+                        if (!fromGuest) toastText = tr("Добавлено в очередь")
+                    }
+                    is com.example.myapplication.player.QueueOperations.InsertAction.InsertAt -> {
+                        favoritesRepository.syncCredits(listOf(track))
+                        val streamUrl = localStreamUrl(track.id) ?: resolvedUrls[track.id] ?: placeholderStreamUrl(track)
+                        val queueTrack = track.toQueueTrack(streamUrl)
+                        if (musicPlayer.appendMediaItem(queueTrack)) {
+                            _activeQueue.value = result.updatedQueue
+                            if (!musicPlayer.shuffleEnabled.value) {
+                                originalQueue = result.updatedQueue
+                            } else if (originalQueue.none { it.id == track.id }) {
+                                originalQueue = originalQueue + track
+                            }
+                            if (isAnyRadioActive) {
+                                pinnedQueueIds.add(track.id)
+                                publishPinnedQueueIds()
+                                reconcileRadioAfterQueueEditLocked(result.updatedQueue, result.newCurrentIndex)
+                            }
+                            continuing?.cancel()
+                            together.notifyQueueChanged()
+                            if (action.index == result.newCurrentIndex + 1) {
+                                resolveAtIndex = action.index
+                            }
+                            if (!fromGuest) toastText = tr("Добавлено в очередь")
+                        } else {
+                            startDirectly = true
+                        }
+                    }
+                }
+            }
+            toastText?.let { Toast.makeText(context, it, Toast.LENGTH_SHORT).show() }
+            if (startDirectly) {
+                playQueuedTrackInternal(track, listOf(track), keepMiniPlayer = true, fromGuest = fromGuest)
+            } else if (resolveAtIndex >= 0) {
+                resolveTrackIfNeeded(resolveAtIndex)
+            }
+        }
+    }
+
+    /** Safely removes the track at [index] across normal, My Wave/radio, Listen Together, and Cast queues. */
+    fun removeFromQueue(index: Int) {
+        if (together.isGuest) {
+            val track = _activeQueue.value.getOrNull(index) ?: return
+            together.relayRemove(track.id)
+            return
+        }
+        viewModelScope.launch {
+            val refillAt = removeFromQueueLocked { index }
+            if (refillAt >= 0) refillActiveRadio(refillAt)
+        }
+    }
+
+    private fun removeFromQueueByIdInternal(trackId: Long) {
+        viewModelScope.launch {
+            val refillAt = removeFromQueueLocked(emitUndo = false) { queue -> queue.indexOfFirst { it.id == trackId } }
+            if (refillAt >= 0) refillActiveRadio(refillAt)
+        }
+    }
+
+    private suspend fun removeFromQueueLocked(
+        emitUndo: Boolean = true,
+        indexSelector: (List<SoundCloudTrack>) -> Int
+    ): Int {
+        var needRefillAt = -1
+        queueMutex.withLock {
+            val currentQueue = _activeQueue.value
+            val index = indexSelector(currentQueue)
+            val currentIdx = currentQueueIndexLocked(currentQueue)
+            val repeatAll = musicPlayer.repeatMode.value == androidx.media3.common.Player.REPEAT_MODE_ALL
+            val result = com.example.myapplication.player.QueueOperations.removeAt(
+                currentQueue,
+                index,
+                currentIdx,
+                repeatAll = repeatAll
+            ) ?: return@withLock
+
+            val wasPinned = pinnedQueueIds.remove(result.removedItem.id)
+            publishPinnedQueueIds()
+            val savedPositionMs = if (result.removedWasCurrent) musicPlayer.livePositionMs().coerceAtLeast(0L) else 0L
+            if (result.updatedQueue.isEmpty()) {
+                _activeQueue.value = emptyList()
+                originalQueue = emptyList()
+                resolvedUrls.clear()
+                pinnedQueueIds.clear()
+                publishPinnedQueueIds()
+                clearYandexRadio()
+                _currentPlayingTrack.value = null
+                _selectedTrack.value = null
+                _playingMixId.value = null
+                _playingFrom.value = null
+                musicPlayer.clearQueue()
+                together.notifyQueueChanged()
+            } else {
+                _activeQueue.value = result.updatedQueue
+                originalQueue = if (!musicPlayer.shuffleEnabled.value) {
+                    result.updatedQueue
+                } else {
+                    originalQueue.filterNot { it.id == result.removedItem.id }
+                }
+                musicPlayer.removeMediaItemAt(index)
+                if (result.removedWasCurrent && result.newCurrentIndex in result.updatedQueue.indices) {
+                    val nextTrack = result.updatedQueue[result.newCurrentIndex]
+                    _currentPlayingTrack.value = nextTrack
+                    if (_selectedTrack.value != null) _selectedTrack.value = nextTrack
+                }
+                if (reconcileRadioAfterQueueEditLocked(result.updatedQueue, result.newCurrentIndex)) {
+                    needRefillAt = result.newCurrentIndex
+                }
+                together.notifyQueueChanged()
+            }
+            if (emitUndo) {
+                _queueUndo.value = QueueUndoEvent(
+                    id = ++queueUndoSeq,
+                    message = tr("Удалено из очереди"),
+                    tracks = listOf(result.removedItem),
+                    restoreIndex = index,
+                    wasClearUpNext = false,
+                    pinnedIds = if (wasPinned) setOf(result.removedItem.id) else emptySet(),
+                    wasCurrentTrack = result.removedWasCurrent,
+                    resumePositionMs = savedPositionMs
+                )
+            }
+        }
+        return needRefillAt
+    }
+
+    /** Clears every track queued after the currently playing track while keeping current playback intact. */
+    fun clearUpNext() {
+        if (together.isGuest) return
+        viewModelScope.launch {
+            var needRefillAt = -1
+            queueMutex.withLock {
+                val currentQueue = _activeQueue.value
+                val currentIdx = currentQueueIndexLocked(currentQueue)
+                val result = com.example.myapplication.player.QueueOperations.clearUpNext(
+                    currentQueue,
+                    currentIdx
+                ) ?: return@withLock
+
+                val removedIds = result.removedItems.mapTo(HashSet()) { it.id }
+                val removedPinned = result.removedItems.mapNotNull { t -> t.id.takeIf { it in pinnedQueueIds } }.toSet()
+                pinnedQueueIds.removeAll(removedIds)
+                publishPinnedQueueIds()
+                _activeQueue.value = result.keptQueue
+                originalQueue = if (!musicPlayer.shuffleEnabled.value) {
+                    result.keptQueue
+                } else {
+                    originalQueue.filterNot { it.id in removedIds }
+                }
+                musicPlayer.removeMediaItemsRange(result.removeFromIndex, result.removeToIndexExclusive)
+                if (reconcileRadioAfterQueueEditLocked(result.keptQueue, currentIdx)) {
+                    needRefillAt = currentIdx
+                }
+                together.notifyQueueChanged()
+                _queueUndo.value = QueueUndoEvent(
+                    id = ++queueUndoSeq,
+                    message = tr("Очищено треков: %s", result.removedItems.size),
+                    tracks = result.removedItems,
+                    restoreIndex = result.removeFromIndex,
+                    wasClearUpNext = true,
+                    pinnedIds = removedPinned
+                )
+            }
+            if (needRefillAt >= 0) refillActiveRadio(needRefillAt)
+        }
+    }
+
+    /** Restores the most recent removed track or cleared up-next batch across Normal, Wave, Together, and Cast. */
+    fun undoQueueEdit() {
+        val event = _queueUndo.value ?: return
+        _queueUndo.value = null
+        if (together.isGuest) return
+        viewModelScope.launch {
+            var startDirectlyTrack: SoundCloudTrack? = null
+            var seekAfterStartMs = 0L
+            queueMutex.withLock {
+                val currentQueue = _activeQueue.value
+                val currentIdx = currentQueueIndexLocked(currentQueue)
+                if (!event.wasClearUpNext) {
+                    val track = event.tracks.firstOrNull() ?: return@withLock
+                    val res = com.example.myapplication.player.QueueOperations.restoreTrackAt(
+                        queue = currentQueue,
+                        currentIndex = currentIdx,
+                        track = track,
+                        targetIndex = event.restoreIndex
+                    ) { it.id } ?: return@withLock
+
+                    if (res.needsStartPlaying) {
+                        startDirectlyTrack = track
+                        seekAfterStartMs = event.resumePositionMs
+                        return@withLock
+                    }
+                    val streamUrl = localStreamUrl(track.id) ?: resolvedUrls[track.id] ?: placeholderStreamUrl(track)
+                    if (!musicPlayer.insertMediaItem(res.insertIndex, track.toQueueTrack(streamUrl))) {
+                        startDirectlyTrack = track
+                        seekAfterStartMs = event.resumePositionMs
+                        return@withLock
+                    }
+                    _activeQueue.value = res.updatedQueue
+                    if (!musicPlayer.shuffleEnabled.value) {
+                        originalQueue = res.updatedQueue
+                    } else if (originalQueue.none { it.id == track.id }) {
+                        originalQueue = originalQueue.toMutableList().apply {
+                            add(res.insertIndex.coerceIn(0, size), track)
+                        }
+                    }
+                    if (isAnyRadioActive) {
+                        pinnedQueueIds.addAll(event.pinnedIds)
+                        publishPinnedQueueIds()
+                        reconcileRadioAfterQueueEditLocked(res.updatedQueue, res.newCurrentIndex)
+                    }
+                    if (event.wasCurrentTrack) {
+                        musicPlayer.playQueuedItem(track.id)
+                        if (event.resumePositionMs > 0L) musicPlayer.seekTo(event.resumePositionMs)
+                        _currentPlayingTrack.value = track
+                        if (_selectedTrack.value != null) _selectedTrack.value = track
+                    }
+                    together.notifyQueueChanged()
+                } else {
+                    val res = com.example.myapplication.player.QueueOperations.restoreClearedUpNext(
+                        queue = currentQueue,
+                        currentIndex = currentIdx,
+                        removedTracks = event.tracks
+                    ) { it.id } ?: return@withLock
+
+                    val stubs = res.itemsToInsert.map { t ->
+                        t.toQueueTrack(localStreamUrl(t.id) ?: resolvedUrls[t.id] ?: placeholderStreamUrl(t))
+                    }
+                    if (!musicPlayer.insertMediaItems(res.insertIndex, stubs)) return@withLock
+                    _activeQueue.value = res.updatedQueue
+                    if (!musicPlayer.shuffleEnabled.value) {
+                        originalQueue = res.updatedQueue
+                    } else {
+                        val origIds = originalQueue.mapTo(HashSet()) { it.id }
+                        val missing = res.itemsToInsert.filter { it.id !in origIds }
+                        if (missing.isNotEmpty()) originalQueue = originalQueue + missing
+                    }
+                    if (isAnyRadioActive) {
+                        pinnedQueueIds.addAll(event.pinnedIds)
+                        publishPinnedQueueIds()
+                        reconcileRadioAfterQueueEditLocked(res.updatedQueue, currentIdx)
+                    }
+                    together.notifyQueueChanged()
+                }
+            }
+            startDirectlyTrack?.let { track ->
+                playQueuedTrackInternal(track, listOf(track), keepMiniPlayer = true)
+                if (seekAfterStartMs > 0L) {
+                    delay(150)
+                    if (musicPlayer.currentTrackId.value == track.id) musicPlayer.seekTo(seekAfterStartMs)
+                }
+            }
+        }
+    }
+
+    /** Downloads [track] for offline playback (re-downloads if already in favorites, else saves & downloads). */
+    fun downloadTrack(track: SoundCloudTrack) {
+        if (track.urn?.startsWith("local:") == true || track.liveVideoId != null) return
+        val existing = favoritesRepository.get(track.id)
+        if (existing != null) {
+            if (existing.downloadState != DownloadState.DOWNLOADED) {
+                redownloadTrack(track)
+            }
+        } else {
+            toggleFavorite(track)
         }
     }
     private val resolvedUrls = ConcurrentHashMap<Long, String>()
@@ -2015,6 +2520,7 @@ class MusicViewModel(
                 ensureActive()
                 queueMutex.withLock {
                     clearYandexRadio()
+                    _queueUndo.value = null
                     originalQueue = playableTracks
                     _activeQueue.value = queueToPlay
                     resolvedUrls.clear()
@@ -2085,15 +2591,18 @@ class MusicViewModel(
             }
             
             if (streamUrl.isNotEmpty()) {
-                resolvedUrls[track.id] = streamUrl
-                if (streamUrl != placeholderStreamUrl(track)) {
-                    // Update the player queue only when the resolved URL differs from the placeholder stub
-                    val updatedQueue = _activeQueue.value.map { t ->
-                        val localUrl = localStreamUrl(t.id)
-                        val fallbackUrl = placeholderStreamUrl(t)
-                        t.toQueueTrack(localUrl ?: resolvedUrls[t.id] ?: fallbackUrl)
+                queueMutex.withLock {
+                    if (_activeQueue.value.none { it.id == track.id }) return@withLock
+                    resolvedUrls[track.id] = streamUrl
+                    if (streamUrl != placeholderStreamUrl(track)) {
+                        // Update the player queue only when the resolved URL differs from the placeholder stub
+                        val updatedQueue = _activeQueue.value.map { t ->
+                            val localUrl = localStreamUrl(t.id)
+                            val fallbackUrl = placeholderStreamUrl(t)
+                            t.toQueueTrack(localUrl ?: resolvedUrls[t.id] ?: fallbackUrl)
+                        }
+                        musicPlayer.updateQueue(updatedQueue)
                     }
-                    musicPlayer.updateQueue(updatedQueue)
                 }
             }
         } catch (e: Exception) {
@@ -2144,6 +2653,7 @@ class MusicViewModel(
 
                 queueMutex.withLock {
                     clearYandexRadio()
+                    _queueUndo.value = null
                     resolvedUrls.clear()
                     resolvedUrls[track.id] = streamUrl
                     _activeQueue.value = listOf(track)
@@ -2213,23 +2723,32 @@ class MusicViewModel(
         Log.d("MusicViewModel", "Restored a queue of ${restored.size} from the playback service (radio=${_activeRadioKind.value})")
     }
 
-    private fun MusicPlayer.QueueItem.toStubTrack() = SoundCloudTrack(
-        id = id,
-        // Ids say where a track is from: Yandex ones are negative, imported files are timestamps.
-        urn = when {
-            uri?.startsWith("spotify://") == true -> android.net.Uri.parse(uri).lastPathSegment?.let { SPOTIFY_TRACK + it }
+    private fun MusicPlayer.QueueItem.toStubTrack(): SoundCloudTrack {
+        val parsedUri = uri?.let { runCatching { android.net.Uri.parse(it) }.getOrNull() }
+        val spotifyParsed = parsedUri?.takeIf { it.scheme == "spotify" }?.let(SpotifyAudio::fromUri)
+        val recoveredUrn = when {
+            spotifyParsed != null -> spotifyParsed.urn
+            parsedUri?.scheme == "spotify" -> parsedUri.lastPathSegment?.let { SPOTIFY_TRACK + it }
+            parsedUri?.scheme == "ytmusic" -> parsedUri.lastPathSegment?.let { YT_TRACK_URN + it }
+            parsedUri?.scheme == "ytlive" -> parsedUri.lastPathSegment?.let { YT_LIVE_URN + it }
             // A YouTube id is a hash; the saved queue is what knows the video behind it.
             id <= -YT_ID_BASE -> null
             id < 0 -> "yandex:track:${-id - 1_000_000_000L}"
             id > 100_000_000_000L -> "local:track:$id"
             else -> "soundcloud:tracks:$id"
-        },
-        kind = "track",
-        title = title,
-        artworkUrl = artworkUrl,
-        user = SoundCloudUser(username = artist),
-        streamable = true
-    )
+        }
+        return SoundCloudTrack(
+            id = id,
+            urn = recoveredUrn,
+            kind = "track",
+            title = title ?: spotifyParsed?.title,
+            artworkUrl = artworkUrl,
+            user = spotifyParsed?.user ?: SoundCloudUser(username = artist),
+            artists = spotifyParsed?.artists,
+            duration = durationMs.takeIf { it > 0L } ?: spotifyParsed?.duration ?: 0L,
+            streamable = true
+        )
+    }
 
     fun openYtMusicLogin() {
         _ytLoginOpen.value = true
@@ -2417,6 +2936,14 @@ class MusicViewModel(
                 if (together.isGuest) musicPlayer.seekPlayerTo(positionMs) else musicPlayer.seekTo(positionMs)
             override fun playQueue(track: SoundCloudTrack, queue: List<SoundCloudTrack>) =
                 playQueuedTrack(track, queue, fromGuest = true)
+            override fun playNext(track: SoundCloudTrack) = playNextInternal(track, fromGuest = true)
+            override fun addToQueue(track: SoundCloudTrack) = addToQueueInternal(track, fromGuest = true)
+            override fun jumpToQueuedTrack(trackId: Long, fallbackTrack: SoundCloudTrack?) {
+                if (!musicPlayer.playQueuedItem(trackId) && fallbackTrack != null) {
+                    playQueuedTrack(fallbackTrack, listOf(fallbackTrack), fromGuest = true)
+                }
+            }
+            override fun removeFromQueueById(trackId: Long) = removeFromQueueByIdInternal(trackId)
             override fun changedByItself() = musicPlayer.changedByItself()
             override fun upcoming(count: Int): List<SoundCloudTrack> {
                 val queue = _activeQueue.value
@@ -2436,12 +2963,37 @@ class MusicViewModel(
                     ?.takeIf { musicPlayer.failedTrackId.value == trackId }
                     ?.let(::whyNotPlaying)
             override suspend fun directUrlFor(track: SoundCloudTrack): String? {
+                val spId = track.spotifyId
+                if (spId != null) {
+                    // Share the exact audio source resolved on the host so guests stay in sync
+                    // even when they have different connected services or Spotify priority settings.
+                    SpotifyAudio.cachedYouTubeVideoId(spId)?.let { return "ytmusic://track/$it" }
+                    SpotifyAudio.cachedDirectStreamUrl(spId)?.let { return it }
+                    SpotifyAudio.cachedYandexTrackId(spId)?.let { yaId ->
+                        val token = settingsRepository.yandexTokenValue().takeIf { it.isNotBlank() }
+                        if (token != null) {
+                            YandexMusicApi.resolveTrackStream(yaId, token)?.let { return it }
+                        }
+                        return "yandex://track/$yaId"
+                    }
+                    SpotifyAudio.cachedSoundCloudTrackId(spId)?.let { scId ->
+                        val clientId = settingsRepository.clientId.value.takeIf { it.isNotBlank() }
+                        if (clientId != null) {
+                            val scTrack = runCatching { service.getTrack(scId, clientId) }.getOrNull()
+                            val scUrl = scTrack?.let {
+                                runCatching {
+                                    playbackResolver.resolve(it, clientId, progressiveFirst = true, progressiveOnly = true)
+                                }.getOrNull()
+                            }
+                            if (scUrl != null) return scUrl
+                        }
+                        return "soundcloud://track/$scId"
+                    }
+                    return null
+                }
                 val token = settingsRepository.yandexTokenValue().takeIf { it.isNotBlank() } ?: return null
-                val yandexId = when {
-                    track.urn?.startsWith("yandex:track:") == true -> track.urn.removePrefix("yandex:track:")
-                    track.spotifyId != null -> SpotifyAudio.cachedYandexTrackId(track.spotifyId!!)
-                    else -> null
-                } ?: return null
+                val yandexId = track.urn?.takeIf { it.startsWith("yandex:track:") }?.removePrefix("yandex:track:")
+                    ?: return null
                 return YandexMusicApi.resolveTrackStream(yandexId, token)
             }
             override fun shareable(track: SoundCloudTrack): SoundCloudTrack {
@@ -2500,6 +3052,8 @@ class MusicViewModel(
                 com.example.myapplication.player.SessionBridge.followingHost.value =
                     state is com.example.myapplication.together.TogetherState.Joined
                 if (state !is com.example.myapplication.together.TogetherState.Joined) {
+                    followHostJob?.cancel()
+                    followUpcomingJob?.cancel()
                     followFailures.clear()
                     warnedFailures.clear()
                 }
@@ -2573,8 +3127,11 @@ class MusicViewModel(
      * or, a Yandex track without Yandex Music here, by the address the host sent.
      */
     private fun followHost(track: SoundCloudTrack, url: String?, startMs: Long, playing: Boolean, next: List<Pair<SoundCloudTrack, String?>>) {
-        viewModelScope.launch {
+        followHostJob?.cancel()
+        followUpcomingJob?.cancel()
+        followHostJob = viewModelScope.launch {
             val streamUrl = guestStreamUrl(track, url, resolve = true)
+            ensureActive()
             if (streamUrl == null) {
                 val why = if (track.urn?.startsWith("local:") == true) {
                     TogetherServices.LOCAL
@@ -2588,36 +3145,51 @@ class MusicViewModel(
             followFailures.remove(track.id)
             warnedFailures.remove(track.id)
             val upcoming = guestUpcoming(track, next)
-            resolvedUrls[track.id] = streamUrl
-            upcoming.forEach { (t, u) -> resolvedUrls[t.id] = u }
-            val queue = listOf(track) + upcoming.map { it.first }
-            originalQueue = queue
-            _activeQueue.value = queue
-            musicPlayer.playQueue(
-                listOf(track.toQueueTrack(streamUrl)) + upcoming.map { (t, u) -> t.toQueueTrack(u) },
-                0,
-                startMs,
-                playing
-            )
-            _playingMixId.value = null
-            _playingFrom.value = null
-            _currentPlayingTrack.value = track
-            if (_selectedTrack.value != null) _selectedTrack.value = track
+            ensureActive()
+            queueMutex.withLock {
+                if (!together.isGuest) return@withLock
+                clearYandexRadio()
+                pinnedQueueIds.clear()
+                publishPinnedQueueIds()
+                _queueUndo.value = null
+                resolvedUrls[track.id] = streamUrl
+                upcoming.forEach { (t, u) -> resolvedUrls[t.id] = u }
+                val queue = listOf(track) + upcoming.map { it.first }
+                originalQueue = queue
+                _activeQueue.value = queue
+                musicPlayer.playQueue(
+                    listOf(track.toQueueTrack(streamUrl)) + upcoming.map { (t, u) -> t.toQueueTrack(u) },
+                    0,
+                    startMs,
+                    playing
+                )
+                _playingMixId.value = null
+                _playingFrom.value = null
+                _currentPlayingTrack.value = track
+                if (_selectedTrack.value != null) _selectedTrack.value = track
+            }
         }
     }
 
     /** On a guest: the host's next tracks after the one playing here, which plays on untouched. */
     private fun followHostUpcoming(next: List<Pair<SoundCloudTrack, String?>>) {
-        viewModelScope.launch {
+        followUpcomingJob?.cancel()
+        followUpcomingJob = viewModelScope.launch {
             val currentId = musicPlayer.currentTrackId.value ?: return@launch
             val current = _activeQueue.value.firstOrNull { it.id == currentId } ?: return@launch
             val upcoming = guestUpcoming(current, next)
-            val queue = listOf(current) + upcoming.map { it.first }
-            if (queue.map { it.id } == _activeQueue.value.map { it.id }) return@launch
-            upcoming.forEach { (t, u) -> resolvedUrls[t.id] = u }
-            if (musicPlayer.replaceUpcoming(upcoming.map { (t, u) -> t.toQueueTrack(u) })) {
-                originalQueue = queue
-                _activeQueue.value = queue
+            ensureActive()
+            queueMutex.withLock {
+                if (!together.isGuest || musicPlayer.currentTrackId.value != currentId) return@withLock
+                val queue = listOf(current) + upcoming.map { it.first }
+                val sameIds = queue.map { it.id } == _activeQueue.value.map { it.id }
+                val sameUrls = upcoming.all { (t, u) -> resolvedUrls[t.id] == u }
+                if (sameIds && sameUrls) return@withLock
+                upcoming.forEach { (t, u) -> resolvedUrls[t.id] = u }
+                if (musicPlayer.replaceUpcoming(upcoming.map { (t, u) -> t.toQueueTrack(u) })) {
+                    originalQueue = queue
+                    _activeQueue.value = queue
+                }
             }
         }
     }
@@ -2628,22 +3200,29 @@ class MusicViewModel(
             .mapNotNull { (t, hostUrl) -> guestStreamUrl(t, hostUrl, resolve = false)?.let { t to it } }
 
     /**
-     * How this phone plays a track the host plays: its own copy, its own service, or [hostUrl] (a
-     * Yandex track without Yandex Music here); null when it has no way. [resolve]: a SoundCloud
-     * track's stream found now — for the one to start at once — rather than as the player gets to it.
+     * How this phone plays a track the host plays: its own copy, host's exact resolved audio source
+     * (for Spotify sync or Yandex without Yandex Music here), its own service, or null when it has
+     * no way. [resolve]: a SoundCloud track's stream found now rather than as the player gets to it.
      */
     private suspend fun guestStreamUrl(track: SoundCloudTrack, hostUrl: String?, resolve: Boolean): String? {
         localStreamUrl(track.id)?.takeIf { it.isNotBlank() }?.let { return it }
         if (track.urn?.startsWith("local:") == true) return null
-        fun yandexDirect(): String? = hostUrl?.takeIf { url ->
-            val uri = android.net.Uri.parse(url)
-            uri.scheme == "https" && uri.host?.let { it == "yandex.net" || it.endsWith(".yandex.net") } == true
+        val isYandex = track.urn?.startsWith("yandex:") == true
+        val isSpotify = track.spotifyId != null
+        val hasYandex = settingsRepository.yandexTokenValue().isNotBlank()
+        val hasSc = settingsRepository.clientId.value.isNotBlank()
+        val validatedHostUrl = com.example.myapplication.player.QueueOperations.validateGuestStreamUrl(
+            hostUrl = hostUrl,
+            isSpotify = isSpotify,
+            isYandex = isYandex,
+            hasYandexToken = hasYandex,
+            hasSoundCloudClientId = hasSc
+        )
+        if (isYandex && !hasYandex) {
+            return validatedHostUrl
         }
-        if (track.urn?.startsWith("yandex:") == true && settingsRepository.yandexTokenValue().isBlank()) {
-            return yandexDirect()
-        }
-        if (track.spotifyId != null && settingsRepository.yandexTokenValue().isBlank()) {
-            yandexDirect()?.let { return it }
+        if (isSpotify && validatedHostUrl != null) {
+            return validatedHostUrl
         }
         serviceStreamUrl(track)?.let { return it }
         if (!resolve) return placeholderStreamUrl(track)
@@ -3357,8 +3936,11 @@ class MusicViewModel(
             return
         }
         // A YouTube broadcast YouTube Music files under a podcast names no channel: the watch
-        // page does.
-        val liveId = (_selectedTrack.value ?: _currentPlayingTrack.value)?.takeIf { permalinkUrl == null }?.liveVideoId
+        // page does. Check trackUrn directly too so opening a live channel from any track list works.
+        val liveId = trackUrn?.takeIf { permalinkUrl == null && it.startsWith(YT_LIVE_URN) }
+            ?.removePrefix(YT_LIVE_URN)
+            ?.takeIf { it.isNotBlank() }
+            ?: (_selectedTrack.value ?: _currentPlayingTrack.value)?.takeIf { permalinkUrl == null }?.liveVideoId
         if (liveId != null) {
             viewModelScope.launch {
                 val owner = runCatching { com.example.myapplication.data.YouTubeWeb.videoOwner(liveId, settingsRepository.ytMusicAuth()) }.getOrNull()
@@ -6057,10 +6639,17 @@ class MusicViewModel(
         trackRadioSession: TrackRadioSession? = null,
         multiWaveSession: MultiWaveSession? = null
     ) {
-        if (!fromQueueManager && together.relayPlay(track, customQueue ?: listOf(track))) return
-        // Picked in a radio/wave queue: played where it is, as a skip would. Rebuilt from the
-        // list on screen, the queue would lose freshly appended tracks and drop the radio tail.
-        if (fromQueueManager && isAnyRadioActive && musicPlayer.playQueuedItem(track.id)) return
+        if (together.isGuest) {
+            if (fromQueueManager) {
+                together.relayJump(track)
+            } else {
+                together.relayPlay(track, customQueue ?: listOf(track))
+            }
+            return
+        }
+        // Picked inside the active queue: jump directly where it stands without rebuilding the
+        // timeline, dropping prefetched streams, reloading Cast, or losing a radio/wave tail.
+        if (fromQueueManager && musicPlayer.playQueuedItem(track.id)) return
         val startingRadio = radio != null || trackRadioSession != null || multiWaveSession != null
         playMixJob?.cancel()
         playbackStartJob?.cancel()
@@ -6141,6 +6730,9 @@ class MusicViewModel(
                 queueMutex.withLock {
                     if (!isFromQueueManager) {
                         originalQueue = playableTracks
+                        pinnedQueueIds.clear()
+                        publishPinnedQueueIds()
+                        _queueUndo.value = null
                     }
                     if (!startingRadio && !fromQueueManager) clearYandexRadio(keepSeedId = track.id)
                     _activeQueue.value = queueToPlay
@@ -7064,6 +7656,9 @@ class MusicViewModel(
         yandexRadio = null
         trackRadio = null
         multiWave = null
+        pinnedQueueIds.clear()
+        publishPinnedQueueIds()
+        _waveRefilling.value = false
         syncRadioState()
     }
 
@@ -7271,7 +7866,7 @@ class MusicViewModel(
                     if (idx >= 0) {
                         val beforeAndCurrent = current.subList(0, idx + 1)
                         val after = current.subList(idx + 1, current.size)
-                        val cleanedAfter = after.filterNot { sessionMixer.isDisliked(it) }
+                        val cleanedAfter = after.filterNot { it.id !in pinnedQueueIds && sessionMixer.isDisliked(it) }
                         if (cleanedAfter.size != after.size) {
                             val updated = beforeAndCurrent + cleanedAfter
                             val stubs = updated.map { t ->
@@ -7942,14 +8537,17 @@ class MusicViewModel(
     }
 
     private suspend fun appendRadioTracks(
-        tailId: Long?,
+        isStillActive: () -> Boolean,
+        tailIdProvider: () -> Long?,
         more: List<SoundCloudTrack>,
         label: String,
         onTailUpdated: (Long) -> Unit
     ) {
         queueMutex.withLock {
+            if (!isStillActive()) return@withLock
             val current = _activeQueue.value
-            if (current.none { it.id == tailId }) return@withLock
+            val tailId = tailIdProvider()
+            if (tailId == null || current.none { it.id == tailId }) return@withLock
             val existingFingerprints = current.mapTo(HashSet()) { waveTrackFingerprint(it) }
             val fresh = more.filter { track ->
                 current.none { it.id == track.id } && waveTrackFingerprint(track) !in existingFingerprints
@@ -7963,16 +8561,24 @@ class MusicViewModel(
             })
             onTailUpdated(fresh.last().id)
             persistRadioState()
+            together.notifyQueueChanged()
             Log.d("MusicViewModel", "$label: ${fresh.size} more tracks, ${extended.size} queued")
             if (musicPlayer.ended.value) musicPlayer.skipNext()
         }
     }
 
-    private fun refillActiveRadio(index: Int) {
+    /** Forces an immediate additional batch of tracks in the active My Wave or track radio. */
+    fun requestMoreWaveTracks() {
+        if (!isAnyRadioActive || together.isGuest) return
+        val idx = currentQueueIndexLocked(_activeQueue.value).coerceAtLeast(0)
+        refillActiveRadio(idx, force = true)
+    }
+
+    private fun refillActiveRadio(index: Int, force: Boolean = false) {
         when {
-            multiWave != null -> refillMultiServiceWave(index)
-            yandexRadio != null -> refillYandexRadio(index)
-            trackRadio != null -> refillTrackRadio(index)
+            multiWave != null -> refillMultiServiceWave(index, force = force)
+            yandexRadio != null -> refillYandexRadio(index, force = force)
+            trackRadio != null -> refillTrackRadio(index, force = force)
         }
     }
 
@@ -7982,7 +8588,7 @@ class MusicViewModel(
      * same seed, with everything given so far as heard. A queue that has played out meanwhile
      * (more couldn't be had in time) plays on into what came.
      */
-    private fun refillYandexRadio(index: Int) {
+    private fun refillYandexRadio(index: Int, force: Boolean = false) {
         val radio = yandexRadio ?: return
         val queue = _activeQueue.value
         if (queue.none { it.id == radio.tailId }) {
@@ -7991,13 +8597,19 @@ class MusicViewModel(
             syncRadioState()
             return
         }
-        if (radio.refilling || queue.size - 1 - index >= RADIO_AHEAD) return
+        if (radio.refilling || (!force && queue.size - 1 - index >= RADIO_AHEAD)) return
         radio.refilling = true
+        _waveRefilling.value = true
         viewModelScope.launch {
             try {
                 val (more, _) = fetchYandexRadioBatch(radio, targetCount = RADIO_AHEAD)
                 if (more.isEmpty() || yandexRadio !== radio) return@launch
-                appendRadioTracks(radio.tailId, more, "Yandex radio") { newTail ->
+                appendRadioTracks(
+                    isStillActive = { yandexRadio === radio },
+                    tailIdProvider = { radio.tailId },
+                    more = more,
+                    label = "Yandex radio"
+                ) { newTail ->
                     if (yandexRadio === radio) radio.tailId = newTail
                 }
             } catch (e: CancellationException) {
@@ -8006,11 +8618,12 @@ class MusicViewModel(
                 Log.w("MusicViewModel", "Yandex radio couldn't get more tracks", e)
             } finally {
                 radio.refilling = false
+                _waveRefilling.value = false
             }
         }
     }
 
-    private fun refillTrackRadio(index: Int) {
+    private fun refillTrackRadio(index: Int, force: Boolean = false) {
         val session = trackRadio ?: return
         val queue = _activeQueue.value
         if (queue.none { it.id == session.tailId }) {
@@ -8018,8 +8631,9 @@ class MusicViewModel(
             syncRadioState()
             return
         }
-        if (session.refilling || queue.size - 1 - index >= RADIO_AHEAD) return
+        if (session.refilling || (!force && queue.size - 1 - index >= RADIO_AHEAD)) return
         session.refilling = true
+        _waveRefilling.value = true
         viewModelScope.launch {
             try {
                 val seed = session.mixer.pickSeed(session.source, session.seedPool.toList()) ?: return@launch
@@ -8040,7 +8654,12 @@ class MusicViewModel(
                 )
                 if (more.isEmpty() || trackRadio !== session) return@launch
                 session.rememberSeeds(more)
-                appendRadioTracks(session.tailId, more, "${session.source} radio") { newTail ->
+                appendRadioTracks(
+                    isStillActive = { trackRadio === session },
+                    tailIdProvider = { session.tailId },
+                    more = more,
+                    label = "${session.source} radio"
+                ) { newTail ->
                     if (trackRadio === session) session.tailId = newTail
                 }
             } catch (e: CancellationException) {
@@ -8049,11 +8668,12 @@ class MusicViewModel(
                 Log.w("MusicViewModel", "${session.source} radio couldn't get more tracks", e)
             } finally {
                 session.refilling = false
+                _waveRefilling.value = false
             }
         }
     }
 
-    private fun refillMultiServiceWave(index: Int) {
+    private fun refillMultiServiceWave(index: Int, force: Boolean = false) {
         val session = multiWave ?: return
         val queue = _activeQueue.value
         if (queue.none { it.id == session.tailId }) {
@@ -8061,14 +8681,20 @@ class MusicViewModel(
             syncRadioState()
             return
         }
-        if (session.refilling || queue.size - 1 - index >= RADIO_AHEAD) return
+        if (session.refilling || (!force && queue.size - 1 - index >= RADIO_AHEAD)) return
         session.refilling = true
+        _waveRefilling.value = true
         viewModelScope.launch {
             try {
                 val target = maxOf(RADIO_AHEAD + 4, session.sources.size * 2)
                 val (more, _) = fetchMultiServiceWaveBatch(session, targetCount = target)
                 if (more.isEmpty() || multiWave !== session) return@launch
-                appendRadioTracks(session.tailId, more, "Multi-service wave") { newTail ->
+                appendRadioTracks(
+                    isStillActive = { multiWave === session },
+                    tailIdProvider = { session.tailId },
+                    more = more,
+                    label = "Multi-service wave"
+                ) { newTail ->
                     if (multiWave === session) session.tailId = newTail
                 }
             } catch (e: CancellationException) {
@@ -8077,6 +8703,7 @@ class MusicViewModel(
                 Log.w("MusicViewModel", "Multi-service wave couldn't get more tracks", e)
             } finally {
                 session.refilling = false
+                _waveRefilling.value = false
             }
         }
     }
@@ -8130,6 +8757,9 @@ class MusicViewModel(
                 }
                 radioPlayingId = trackId
                 radioPlayedMs = 0L
+                if (left != null && left != trackId && pinnedQueueIds.remove(left)) {
+                    publishPinnedQueueIds()
+                }
                 if (!isAnyRadioActive || trackId == null) return@collect
                 val index = _activeQueue.value.indexOfFirst { it.id == trackId }
                 if (index < 0) return@collect

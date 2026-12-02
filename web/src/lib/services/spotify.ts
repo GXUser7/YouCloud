@@ -1108,6 +1108,29 @@ export function playingVariant(trackId: string): string | null {
   return loadStoredMatches()[trackId]?.label ?? null
 }
 
+/** YouTube videoId already resolved for a Spotify track (or awaited if resolution is in flight). */
+export async function awaitYouTubeVideoId(trackId: string): Promise<string | null> {
+  const fromState = (state: MatchState | undefined): string | null => {
+    if (!state) return null
+    const cur = state.candidates[state.index]
+    if (cur?.kind === 'yt') return cur.videoId
+    const anyYt = state.candidates.find((c): c is Extract<Candidate, { kind: 'yt' }> => c.kind === 'yt')
+    return anyYt?.videoId ?? null
+  }
+  const cached = fromState(resolved.get(trackId)) ?? loadStoredMatches()[trackId]?.videoId ?? null
+  if (cached) return cached
+  const inflight = resolving.get(`${trackId}:full`) ?? resolving.get(trackId)
+  if (inflight) {
+    try {
+      const state = await inflight
+      return fromState(state) ?? loadStoredMatches()[trackId]?.videoId ?? null
+    } catch {
+      return null
+    }
+  }
+  return null
+}
+
 export function showPlayingVariant(trackId: string) {
   const label = playingVariant(trackId) ?? tr('Вариант ещё подбирается…')
   toast(tr('Источник Spotify: %s', label))
