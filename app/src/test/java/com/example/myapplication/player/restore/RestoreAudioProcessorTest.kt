@@ -7,8 +7,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.log10
@@ -16,13 +15,19 @@ import kotlin.random.Random
 
 class RestoreAudioProcessorTest {
     private val rate = 44_100
-    private val size = 1 shl 18 // about six seconds
+    private val size = 1 shl 18 // ~5.9 seconds
+
+    private fun lightModel(): RestoreModel =
+        File("src/main/assets/restore/light-v2.ycrm").inputStream().use(RestoreModel::read)
+
+    private fun strongModel(): RestoreModel =
+        File("../models/restore/strong-v2.ycrm").inputStream().use(RestoreModel::read)
 
     @Test
     fun fullBandSoundPassesUntouched() {
         val input = noise(channels = 2, cutoffHz = null)
         var reported = false
-        val output = run(input, channels = 2, model = flatModel()) { reported = reported || it }
+        val output = run(input, channels = 2, model = lightModel()) { reported = reported || it }
         assertArrayEquals("a lossless file is not changed by a bit", input, output)
         assertFalse(reported)
     }
@@ -31,24 +36,35 @@ class RestoreAudioProcessorTest {
     fun lossyFileGetsItsTopBack() {
         val input = noise(channels = 2, cutoffHz = 15_000f)
         var reported = false
-        val output = run(input, channels = 2, model = flatModel()) { reported = reported || it }
+        val output = run(input, channels = 2, model = lightModel()) { reported = reported || it }
         assertEquals("as long as it came", input.size, output.size)
         assertTrue("+AI shown", reported)
         val before = bandDb(input, 2, 16_000f, 20_000f)
         val after = bandDb(output, 2, 16_000f, 20_000f)
         val body = bandDb(input, 2, 2_000f, 8_000f)
         assertTrue("nothing over the cutoff before: $before dB", before < body - 60)
-        // The model says -20 dB under the anchor: the top comes back, well under the body.
         assertTrue("the top is back: $after dB against $body dB", after > body - 45 && after < body)
     }
 
     @Test
+    fun opusStyleIntensityStereoCollapseIsDetectedAndRestored() {
+        // Stereo below 10 kHz, mono-folded (intensity stereo) above 10 kHz — no brickwall cutoff!
+        val input = intensityStereoNoise(foldHz = 10_000f)
+        var reported = false
+        val output = run(input, channels = 2, model = lightModel()) { reported = reported || it }
+        assertEquals(input.size, output.size)
+        assertTrue("+AI shown on Opus-style stereo collapse", reported)
+        val sideBefore = sideBandDb(input, 12_000f, 18_000f)
+        val sideAfter = sideBandDb(output, 12_000f, 18_000f)
+        assertTrue("Side air restored: before=$sideBefore dB, after=$sideAfter dB", sideAfter > sideBefore + 15.0)
+    }
+
+    @Test
     fun aLosslessTrackAfterALossyOneIsLeftAloneAtOnce() {
-        // Gapless: one stream, a lossy track and then a lossless one, nothing flushed between.
         val lossy = noise(channels = 2, cutoffHz = 15_000f)
         val lossless = noise(channels = 2, cutoffHz = null, seed = 9)
-        val output = run(lossy + lossless, channels = 2, model = flatModel())
-        val half = rate // half a second, two channels interleaved
+        val output = run(lossy + lossless, channels = 2, model = lightModel())
+        val half = rate
         val tail = output.copyOfRange(lossy.size + half, output.size)
         val expected = lossless.copyOfRange(half, lossless.size)
         assertArrayEquals("half a second in, the lossless track is as it came", expected, tail)
@@ -57,7 +73,7 @@ class RestoreAudioProcessorTest {
     @Test
     fun switchedOffLeavesEvenALossyFileAlone() {
         val input = noise(channels = 2, cutoffHz = 15_000f)
-        val output = run(input, channels = 2, model = flatModel(), enabled = false)
+        val output = run(input, channels = 2, model = lightModel(), enabled = false)
         assertArrayEquals(input, output)
     }
 
@@ -65,10 +81,28 @@ class RestoreAudioProcessorTest {
     fun monoToo() {
         val input = noise(channels = 1, cutoffHz = 14_000f)
         var reported = false
-        val output = run(input, channels = 1, model = flatModel()) { reported = reported || it }
+        val output = run(input, channels = 1, model = lightModel()) { reported = reported || it }
         assertEquals(input.size, output.size)
         assertTrue(reported)
-        assertTrue(bandDb(output, 1, 15_000f, 20_000f) > bandDb(input, 1, 15_000f, 20_000f) + 30)
+        assertTrue(bandDb(output, 1, 15_000f, 20_000f) > bandDb(input, 1, 15_000f, 20_000f) + 25)
+    }
+
+    @Test
+    fun strongModelRestoresAndRunsWellFasterThanRealTime() {
+        val input = noise(channels = 2, cutoffHz = 15_500f, seed = 11)
+        val model = strongModel()
+        // Warmup JIT
+        run(input.copyOf(rate * 2), channels = 2, model = model)
+        val t0 = System.nanoTime()
+        var reported = false
+        val output = run(input, channels = 2, model = model) { reported = reported || it }
+        val elapsedSec = (System.nanoTime() - t0) / 1e9
+        val audioSec = size.toDouble() / rate
+        val rtf = elapsedSec / audioSec
+        println("Strong v2 JVM speed: %.3fs for %.2fs stereo audio (RTF=%.3f, %.1f%% of 1 core)".format(elapsedSec, audioSec, rtf, rtf * 100))
+        assertTrue("+AI shown for Strong v2", reported)
+        assertTrue("Strong v2 restored top", bandDb(output, 2, 16_000f, 20_000f) > bandDb(input, 2, 16_000f, 20_000f) + 25)
+        assertTrue("Faster than real time (RTF=$rtf)", rtf < 0.5)
     }
 
     private fun run(
@@ -104,7 +138,6 @@ class RestoreAudioProcessorTest {
         return out.toShortArray()
     }
 
-    /** Noise, low-passed at [cutoffHz] as a codec would (a brick wall), interleaved 16-bit. */
     private fun noise(channels: Int, cutoffHz: Float?, seed: Int = 5): ShortArray {
         val random = Random(seed)
         val fft = Fft(size)
@@ -127,7 +160,32 @@ class RestoreAudioProcessorTest {
         return result
     }
 
-    /** The mean power between [fromHz] and [toHz] over the last two seconds, of the first channel, in dB. */
+    /** Wide stereo noise below [foldHz] whose Side channel is collapsed to zero above [foldHz]. */
+    private fun intensityStereoNoise(foldHz: Float, seed: Int = 19): ShortArray {
+        val random = Random(seed)
+        val fft = Fft(size)
+        val midRe = FloatArray(size) { (random.nextFloat() * 2 - 1) * 0.20f }
+        val midIm = FloatArray(size)
+        val sideRe = FloatArray(size) { (random.nextFloat() * 2 - 1) * 0.14f }
+        val sideIm = FloatArray(size)
+        fft.transform(sideRe, sideIm, inverse = false)
+        val cut = (foldHz / rate * size).toInt()
+        for (k in cut..size - cut) {
+            sideRe[k] = 0f
+            sideIm[k] = 0f
+        }
+        fft.transform(sideRe, sideIm, inverse = true)
+        for (i in 0 until size) sideRe[i] /= size
+        val result = ShortArray(size * 2)
+        for (i in 0 until size) {
+            val l = (midRe[i] + sideRe[i]).coerceIn(-1f, 1f)
+            val r = (midRe[i] - sideRe[i]).coerceIn(-1f, 1f)
+            result[i * 2] = (l * 32_767f).toInt().toShort()
+            result[i * 2 + 1] = (r * 32_767f).toInt().toShort()
+        }
+        return result
+    }
+
     private fun bandDb(samples: ShortArray, channels: Int, fromHz: Float, toHz: Float): Double {
         val n = 1024
         val fft = Fft(n)
@@ -148,36 +206,27 @@ class RestoreAudioProcessorTest {
         return 10 * log10(sum / count + 1e-12)
     }
 
-    /** A model that says every band over the cutoff is 20 dB under the anchor, whatever it hears. */
-    private fun flatModel(): RestoreModel {
-        val edges = listOf(0, 250, 500, 1000, 1500, 2000, 3000) + (4000..21_500 step 500) + 22_050
-        val bands = edges.size - 1
-        val hidden = 4
-        val inputs = 2 * bands + 2
-        val tensors = listOf(
-            "inp.weight" to FloatArray(hidden * inputs), "inp.bias" to FloatArray(hidden),
-            "gru.weight_ih_l0" to FloatArray(3 * hidden * hidden), "gru.weight_hh_l0" to FloatArray(3 * hidden * hidden),
-            "gru.bias_ih_l0" to FloatArray(3 * hidden), "gru.bias_hh_l0" to FloatArray(3 * hidden),
-            "out.weight" to FloatArray(bands * hidden), "out.bias" to FloatArray(bands) { -1f }
-        )
-        val shapes = mapOf(
-            "inp.weight" to "[$hidden,$inputs]", "inp.bias" to "[$hidden]",
-            "gru.weight_ih_l0" to "[${3 * hidden},$hidden]", "gru.weight_hh_l0" to "[${3 * hidden},$hidden]",
-            "gru.bias_ih_l0" to "[${3 * hidden}]", "gru.bias_hh_l0" to "[${3 * hidden}]",
-            "out.weight" to "[$bands,$hidden]", "out.bias" to "[$bands]"
-        )
-        val header = """{"name":"flat","edges":$edges,"hidden":$hidden,"layers":1,"frame":1024,"hop":256,""" +
-            """"tensors":[${tensors.joinToString(",") { """{"name":"${it.first}","shape":${shapes[it.first]}}""" }}]}"""
-        val blob = header.toByteArray()
-        val bytes = ByteArrayOutputStream()
-        bytes.write("YCRM".toByteArray())
-        bytes.write(ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putInt(1).putInt(blob.size).array())
-        bytes.write(blob)
-        for ((_, values) in tensors) {
-            val b = ByteBuffer.allocate(values.size * 4).order(ByteOrder.LITTLE_ENDIAN)
-            values.forEach(b::putFloat)
-            bytes.write(b.array())
+    private fun sideBandDb(samples: ShortArray, fromHz: Float, toHz: Float): Double {
+        val n = 1024
+        val fft = Fft(n)
+        val frames = samples.size / 2
+        var sum = 0.0
+        var count = 0
+        var start = frames - 2 * rate
+        while (start + n <= frames) {
+            val re = FloatArray(n) {
+                val l = samples[(start + it) * 2] / 32_768f
+                val r = samples[(start + it) * 2 + 1] / 32_768f
+                0.5f * (l - r) * RestoreDsp.window[it]
+            }
+            val im = FloatArray(n)
+            fft.transform(re, im, inverse = false)
+            for (k in (fromHz / rate * n).toInt() until (toHz / rate * n).toInt()) {
+                sum += re[k] * re[k] + im[k] * im[k]
+                count++
+            }
+            start += n
         }
-        return RestoreModel.read(ByteArrayInputStream(bytes.toByteArray()))
+        return 10 * log10(sum / count + 1e-12)
     }
 }

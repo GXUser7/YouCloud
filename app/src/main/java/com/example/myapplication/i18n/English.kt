@@ -934,7 +934,7 @@ internal object English {
     // Quality restoration, and where the sound goes.
     private fun HashMap<String, String>.part8() {
         put("Восстановление качества", "Quality restoration")
-        put("Модель возвращает верхние частоты, срезанные в MP3 и AAC до 160 кбит/с. Включается сама и только для сжатых треков, в плеере тогда «+AI»", "A model brings back the highs that MP3 and AAC up to 160 kbps cut off. It turns on by itself, only for compressed tracks, and the player then says “+AI”")
+        put("Нейросеть v2 восстанавливает верхние частоты, стерео-воздух и детали сжатых MP3, AAC и Opus. Включается сама, в плеере тогда «+AI»", "Neural model v2 restores missing highs, stereo air, and details in compressed MP3, AAC, and Opus. Turns on automatically, showing “+AI”")
         put("Модель", "Model")
         put("Лёгкая", "Light")
         put("Мощная", "Strong")
@@ -960,8 +960,8 @@ internal object English {
         put("Google Cast · в этой сети Wi-Fi", "Google Cast · on this Wi-Fi")
         put("Телевизоры и колонки с Google Cast появятся здесь, если они в той же сети Wi-Fi", "TVs and speakers with Google Cast show up here when they're on the same Wi-Fi")
         put("Выбрано", "Selected")
-        put("Мощная: полосы вдвое уже, точнее форма верха. Работает втрое тяжелее лёгкой — всё равно немного", "Strong: bands half as wide, the shape of the highs closer. Three times the light one's work — still little")
-        put("Лёгкая встроена и почти не нагружает телефон. Мощная точнее передаёт форму верха, %s МБ — скачается по нажатию", "The light one is built in and barely loads the phone. The strong one gets the shape of the highs closer, %s MB — downloaded on a tap")
+        put("Мощная v2: 72 полосы, многомасштабные свёртки и точная форма спектра. Чище стерео и атаки", "Strong v2: 72 bands, multi-scale convolutions, and finer spectral shaping for cleaner stereo and transients")
+        put("Лёгкая v2 встроена и почти не нагружает телефон. Мощная v2 точнее передаёт стерео и детали, %s МБ — скачается по нажатию", "Light v2 is built in and barely loads the phone. Strong v2 refines stereo and detail further, %s MB — downloaded on a tap")
         put("Плейлисты SoundCloud", "SoundCloud playlists")
         put("Плейлисты Яндекс Музыки", "Yandex Music playlists")
         put("Плейлисты YouTube Music", "YouTube Music playlists")

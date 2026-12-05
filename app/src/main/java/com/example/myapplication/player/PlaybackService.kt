@@ -307,7 +307,7 @@ class PlaybackService : MediaLibraryService() {
                 settledLossy = null
                 if (id != null) {
                     val on = preferences.getBoolean(com.example.myapplication.player.restore.RestoreModels.KEY_ENABLED, true)
-                    val restored = if (!on) false else verdict?.let { it > 0f && it < com.example.myapplication.player.restore.RestoreDsp.LOW_QUALITY_HZ }
+                    val restored = if (!on) false else verdict?.let { it > 0f }
                     com.example.myapplication.player.restore.RestoreState.trackStarted(id, restored)
                 }
             }

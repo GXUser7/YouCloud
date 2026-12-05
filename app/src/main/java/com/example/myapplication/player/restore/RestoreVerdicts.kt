@@ -9,7 +9,7 @@ import android.content.Context
  * for a few percent of one of the phone's cores, and a restored copy would be compressed again.
  */
 class RestoreVerdicts(context: Context) {
-    private val preferences = context.getSharedPreferences("restore_verdicts", Context.MODE_PRIVATE)
+    private val preferences = context.getSharedPreferences("restore_verdicts_v2", Context.MODE_PRIVATE)
 
     fun get(mediaId: String): Float? =
         if (preferences.contains(mediaId)) preferences.getFloat(mediaId, 0f) else null

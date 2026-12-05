@@ -7039,7 +7039,7 @@ private fun RestoreSettingsCard(settingsRepository: SettingsRepository) {
             SettingsSwitchRow(
                 icon = Icons.Default.AutoAwesome,
                 title = tr("Восстановление качества"),
-                subtitle = tr("Модель возвращает верхние частоты, срезанные в MP3 и AAC до 160 кбит/с. Включается сама и только для сжатых треков, в плеере тогда «+AI»"),
+                subtitle = tr("Нейросеть v2 восстанавливает верхние частоты, стерео-воздух и детали сжатых MP3, AAC и Opus. Включается сама, в плеере тогда «+AI»"),
                 checked = enabled,
                 onCheckedChange = settingsRepository::setRestoreEnabled
             )
@@ -7065,9 +7065,9 @@ private fun RestoreSettingsCard(settingsRepository: SettingsRepository) {
                                 is com.example.myapplication.player.restore.RestoreModels.Download.Failed ->
                                     tr("Мощная модель не скачалась. Нажмите «Мощная», чтобы попробовать ещё раз")
                                 else -> if (strong && ready) {
-                                    tr("Мощная: полосы вдвое уже, точнее форма верха. Работает втрое тяжелее лёгкой — всё равно немного")
+                                    tr("Мощная v2: 72 полосы, многомасштабные свёртки и точная форма спектра. Чище стерео и атаки")
                                 } else {
-                                    tr("Лёгкая встроена и почти не нагружает телефон. Мощная точнее передаёт форму верха, %s МБ — скачается по нажатию", "2")
+                                    tr("Лёгкая v2 встроена и почти не нагружает телефон. Мощная v2 точнее передаёт стерео и детали, %s МБ — скачается по нажатию", "1.6")
                                 }
                             },
                             style = MaterialTheme.typography.bodySmall,

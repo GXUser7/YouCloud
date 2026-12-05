@@ -1,6 +1,6 @@
 package com.example.myapplication.player.restore
 
-// The strong model's file as published in models/restore/ (tools/restore/train.py writes it): a
-// download that isn't exactly this is thrown away.
-internal const val STRONG_SIZE = 1964854L
-internal const val STRONG_SHA256 = "7c89bc03118653460882c4be64293ec0cc362c57d3b53833fbf8f516c0c115fd"
+// The strong v2 model's file as published in models/restore/ (tools/restore/train.py writes it):
+// a download that isn't exactly this is thrown away.
+internal const val STRONG_SIZE = 1691513L
+internal const val STRONG_SHA256 = "95edcf131317c7cb0f430531dd4c66b9d17772ba74723e6d4bb12edc755199af"

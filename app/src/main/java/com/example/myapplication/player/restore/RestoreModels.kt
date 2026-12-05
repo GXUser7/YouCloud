@@ -15,9 +15,10 @@ import java.io.IOException
 import java.security.MessageDigest
 
 /**
- * The two restoration models: the light one, in the app (300 KB, about 70 thousand weights), and
- * the strong one (2 MB, half a million), downloaded from the app's repository when asked for —
- * finer bands, twice the memory, closer to the original on songs neither has heard.
+ * The two YCRM v2 restoration models: the light one built into the app (~400 KB, ~202k weights,
+ * 52 perceptual Mid/Side bands), and the strong one (~1.6 MB, ~845k weights, 72 bands with
+ * multi-scale dilated convolutions and intra-band spectral tilt), downloaded from the repository
+ * when asked for.
  */
 object RestoreModels {
     private const val TAG = "RestoreModels"
@@ -25,13 +26,13 @@ object RestoreModels {
     // The settings, in the app's preferences: read by the playback service as they change.
     const val KEY_ENABLED = "restore_enabled"
     const val KEY_STRONG = "restore_strong"
-    private const val LIGHT_ASSET = "restore/light-v1.ycrm"
-    private const val STRONG_FILE = "restore/strong-v1.ycrm"
+    private const val LIGHT_ASSET = "restore/light-v2.ycrm"
+    private const val STRONG_FILE = "restore/strong-v2.ycrm"
+    private const val LEGACY_STRONG_FILE = "restore/strong-v1.ycrm"
 
     /** The strong model's file, its size and its SHA-256: a download that isn't exactly it is thrown away. */
     private val STRONG_URLS = listOf(
-        "https://raw.githubusercontent.com/GXUser7/YouCloud/main/models/restore/strong-v1.ycrm",
-        "https://raw.githubusercontent.com/GXUser7/YouCloud/claude/upbeat-hawking-vzmm6w/models/restore/strong-v1.ycrm"
+        "https://raw.githubusercontent.com/GXUser7/YouCloud/main/models/restore/strong-v2.ycrm"
     )
 
     sealed interface Download {
@@ -51,6 +52,8 @@ object RestoreModels {
     private var strongModel: RestoreModel? = null
 
     fun refresh(context: Context) {
+        // Remove legacy v1 download if present from an older version.
+        File(context.filesDir, LEGACY_STRONG_FILE).takeIf { it.exists() }?.delete()
         if (_strong.value is Download.Running) return
         _strong.value = if (strongFile(context).exists()) Download.Ready else Download.Absent
     }
