@@ -39,8 +39,83 @@ object AudioOutputs {
     val castingTo = MutableStateFlow<String?>(null)
 
     private val WIRED = setOf(AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_LINE_ANALOG, AudioDeviceInfo.TYPE_LINE_DIGITAL, AudioDeviceInfo.TYPE_AUX_LINE)
-    private val USB = setOf(AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_ACCESSORY, AudioDeviceInfo.TYPE_DOCK)
+    private val USB = setOf(AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_ACCESSORY, AudioDeviceInfo.TYPE_DOCK, AudioDeviceInfo.TYPE_DOCK_ANALOG)
     private val BLUETOOTH = setOf(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_BLE_SPEAKER)
+    private val HDMI = setOf(AudioDeviceInfo.TYPE_HDMI, AudioDeviceInfo.TYPE_HDMI_ARC, AudioDeviceInfo.TYPE_HDMI_EARC)
+
+    /** Lightweight snapshot of an [AudioDeviceInfo] for output-disconnect decisions and JVM tests. */
+    internal data class DeviceSnapshot(
+        val id: Int,
+        val type: Int,
+        val isSink: Boolean = true
+    )
+
+    internal data class RemovalDecision(
+        /** True when local playback should pause so audio does not fall back to the phone speaker. */
+        val shouldPause: Boolean,
+        /** True when [preferredDeviceId] referenced a removed output and should reset to system default. */
+        val clearPreferredDevice: Boolean
+    )
+
+    internal fun isBuiltinSpeakerType(type: Int): Boolean =
+        type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER ||
+            type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE
+
+    internal fun isBuiltinSpeaker(device: AudioDeviceInfo?): Boolean =
+        device != null && isBuiltinSpeakerType(device.type)
+
+    /**
+     * Whether [type] is an external media output (wired/USB headphones or DAC, Bluetooth A2DP/BLE
+     * media, hearing aid, dock, or HDMI) whose removal can fall back to the built-in speaker.
+     * Voice-call Bluetooth SCO, telephony, earpiece, and remote submix are intentionally excluded.
+     */
+    internal fun isExternalMediaOutputType(type: Int): Boolean =
+        type in BLUETOOTH ||
+            type in WIRED ||
+            type in USB ||
+            type in HDMI ||
+            type == AudioDeviceInfo.TYPE_HEARING_AID
+
+    /**
+     * Decides how local playback should react when [removed] audio devices disappear, given the
+     * currently connected [remaining] outputs.
+     *
+     * Pauses only when an external media output sink disappeared while local playback wanted to
+     * play, audio was not explicitly pinned to the phone's built-in speaker, Google Cast is not
+     * active, and no other external media output remains to take over.
+     */
+    internal fun evaluateDeviceRemoval(
+        removed: List<DeviceSnapshot>,
+        remaining: List<DeviceSnapshot>,
+        preferredDeviceId: Int?,
+        isCasting: Boolean,
+        wantsToPlay: Boolean
+    ): RemovalDecision {
+        val removedSinks = removed.filter { it.isSink }
+        if (removedSinks.isEmpty()) {
+            return RemovalDecision(shouldPause = false, clearPreferredDevice = false)
+        }
+        val removedSinkIds = removedSinks.mapTo(HashSet()) { it.id }
+        val clearPreferred = preferredDeviceId != null && preferredDeviceId in removedSinkIds
+        if (removedSinks.none { isExternalMediaOutputType(it.type) }) {
+            return RemovalDecision(shouldPause = false, clearPreferredDevice = clearPreferred)
+        }
+        if (isCasting || !wantsToPlay) {
+            return RemovalDecision(shouldPause = false, clearPreferredDevice = clearPreferred)
+        }
+        val activeRemainingSinks = remaining.filter { it.isSink && it.id !in removedSinkIds }
+        val pinnedToBuiltinSpeaker = preferredDeviceId != null &&
+            !clearPreferred &&
+            activeRemainingSinks.any { it.id == preferredDeviceId && isBuiltinSpeakerType(it.type) }
+        if (pinnedToBuiltinSpeaker) {
+            return RemovalDecision(shouldPause = false, clearPreferredDevice = false)
+        }
+        val hasRemainingExternalOutput = activeRemainingSinks.any { isExternalMediaOutputType(it.type) }
+        return RemovalDecision(
+            shouldPause = !hasRemainingExternalOutput,
+            clearPreferredDevice = clearPreferred
+        )
+    }
 
     private fun kindOf(type: Int): Kind? = when (type) {
         AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> Kind.Phone

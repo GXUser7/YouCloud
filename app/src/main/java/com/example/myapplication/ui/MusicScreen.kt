@@ -167,6 +167,17 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.SkipNext
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Album
+import androidx.compose.material.icons.rounded.Lyrics
+import androidx.compose.material.icons.rounded.SmartDisplay
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.RepeatOne
 import androidx.compose.material.icons.rounded.HeartBroken
@@ -11215,6 +11226,27 @@ private fun TrackDetailScreen(
         }
     }
     var showLyrics by remember(track.id) { mutableStateOf(false) }
+    // User can flip between video clip and static cover from the bottom capsule dock.
+    var showVideo by remember(track.id) { mutableStateOf(true) }
+    // Double-tapping a 16:9 clip toggles uncropped 16:9 <-> gentle ~4:5 fill.
+    var clipZoomed by remember(track.id) { mutableStateOf(false) }
+    // Single-tapping a 16:9 clip enters Pure Cinema Focus: controls fade out to a 2dp progress thread.
+    var cinemaMode by remember(track.id) { mutableStateOf(false) }
+    var fxOpen by remember(track.id) { mutableStateOf(false) }
+    var signalPathOpen by remember(track.id) { mutableStateOf(false) }
+    var spotifyVariantNonce by remember(track.id) { mutableIntStateOf(0) }
+    var microToastText by remember(track.id) { mutableStateOf<String?>(null) }
+    var microToastNonce by remember(track.id) { mutableIntStateOf(0) }
+    LaunchedEffect(microToastNonce) {
+        if (microToastText != null) {
+            delay(1_200L)
+            microToastText = null
+        }
+    }
+    val showMicroToast: (String) -> Unit = { message ->
+        microToastText = message
+        microToastNonce++
+    }
     // A broadcast has no lyrics; its chat is shown in their place.
     val liveId = track.liveVideoId
     val liveChat = remember(liveId) { liveId?.let { com.example.myapplication.data.YouTubeLiveChat(it, ytAuth) } }
@@ -11224,9 +11256,6 @@ private fun TrackDetailScreen(
     val atStart by remember(positionMs) { androidx.compose.runtime.derivedStateOf { positionMs() == 0L } }
     val showLoading = (downloadState != DownloadState.DOWNLOADED) &&
         (isBuffering || isLoading || (atStart && !isPlaying))
-    // Nothing is blurred under the queue any more: a scrim that follows the sheet dims the player,
-    // and a full-screen blur changing on every frame of a drag cost more than it gave.
-    val blurRadius = 0.dp
     // Lyrics take the cover's place: it blurs into a backdrop behind them.
     // Held, not read: the blurs read them as they draw (see lightBlur), so that while they move
     // only the blur is drawn again, not the player composed again on every frame.
@@ -11237,54 +11266,106 @@ private fun TrackDetailScreen(
     )
 
     // A music video plays in the cover's place. A vertical one (Yandex's videoshots) fills the
-    // whole player instead, and the panel turns to frosted glass over it.
+    // whole player instead, with a single-pass frosted backdrop behind lower controls.
     // The video on screen, and the one to take over from it, buffering unseen meanwhile. Keyed by
     // stream, so the player that buffered it carries on when it takes over.
+    // Pausing the hidden video decoder when the user toggles to Cover saves GPU/battery.
     val shownVideo = video ?: upcomingVideo
     var videoState: PlayerVideoState? = null
     for (candidate in listOfNotNull(shownVideo, upcomingVideo?.takeIf { it.url != shownVideo?.url })) {
-        val state = androidx.compose.runtime.key(candidate.url) { rememberPlayerVideoState(candidate, isPlaying, livePosition) }
+        val state = androidx.compose.runtime.key(candidate.url) {
+            rememberPlayerVideoState(candidate, isPlaying && showVideo, livePosition)
+        }
         if (candidate === shownVideo) videoState = state
     }
+    // Keep the stage toggle visible even after user switches to cover for this track.
+    var videoWasReady by remember(shownVideo?.url) { mutableStateOf(false) }
+    if (videoState?.showing == true) videoWasReady = true
+    val videoToggleAvailable = videoState != null && (videoState.showing || videoWasReady)
+    val activeVideo = videoState?.takeIf { showVideo }
     val videoShown by animateFloatAsState(
-        targetValue = if (videoState?.showing == true) 1f else 0f,
+        targetValue = if (activeVideo?.showing == true) 1f else 0f,
         animationSpec = tween(durationMillis = 500),
         label = "videoShown"
     )
-    val immersiveVideo = videoState?.takeIf { it.isPortrait }
-    // A video in the cover's place fills the whole background with copies of itself.
-    val backdropVideo = videoState?.takeIf { !it.isPortrait }
+    val immersiveVideo = activeVideo?.takeIf { it.isPortrait }
+    // A 16:9 music video fills the whole background with Ambilight/Copies glow.
+    val backdropVideo = activeVideo?.takeIf { !it.isPortrait }
     // Paused, a video blurs, as if it had stopped to wait.
     val pauseBlur = animateDpAsState(
-        targetValue = if (!isPlaying && videoState?.showing == true) 24.dp else 0.dp,
+        targetValue = if (!isPlaying && activeVideo?.showing == true) 24.dp else 0.dp,
         animationSpec = tween(durationMillis = 400),
         label = "videoPauseBlur"
     )
     // Turned sideways with a video playing: the video alone, on the whole screen.
     val landscape = LocalConfiguration.current.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
 
-    // Without a video the cover gets the same treatment: whole, between the status bar and the
-    // panel, its glow filling the screen around it and the panel frosted over it. Always, upright:
-    // the cover from edge to edge, without the glow, is gone.
+    val canCinema = !landscape && backdropVideo != null && videoShown > 0.5f && !lyricsShown
+    LaunchedEffect(canCinema) {
+        if (!canCinema && cinemaMode) cinemaMode = false
+    }
+    BackHandler(enabled = cinemaMode) { cinemaMode = false }
+    // Held as State<Float> and read strictly in draw phase (graphicsLayer / drawBehind).
+    val cinemaProgress = animateFloatAsState(
+        targetValue = if (cinemaMode) 1f else 0f,
+        animationSpec = tween(durationMillis = 340),
+        label = "cinemaFocusProgress"
+    )
+    val lyricsProgress = animateFloatAsState(
+        targetValue = if (lyricsShown) 1f else 0f,
+        animationSpec = tween(durationMillis = 320),
+        label = "lyricsOpenProgress"
+    )
+
+    val fromPhone = track.urn?.startsWith("local:") == true
+    val live = track.liveVideoId != null
+    val downloaded = !fromPhone && downloadState == DownloadState.DOWNLOADED
+    val restoreBadge by com.example.myapplication.player.restore.RestoreState.badge.collectAsState()
+    val enhanced = restoreBadge?.let { it.restored && it.mediaId == track.id.toString() } == true
+    val enhancedSlides = restoreBadge?.fromStart != false
+    val spId = track.spotifyId
+    var resolvedSpotifyVariant by remember(spId) {
+        mutableStateOf(spId?.let { com.example.myapplication.data.SpotifyAudio.resolvedVariant(context, it) })
+    }
+    LaunchedEffect(spId, isPlaying, isBuffering, isLoading, durationMs, spotifyVariantNonce) {
+        if (spId == null) {
+            resolvedSpotifyVariant = null
+            return@LaunchedEffect
+        }
+        val first = com.example.myapplication.data.SpotifyAudio.resolvedVariant(context, spId)
+        resolvedSpotifyVariant = first
+        if (first == null && (isLoading || isBuffering)) {
+            delay(600L)
+            val second = com.example.myapplication.data.SpotifyAudio.resolvedVariant(context, spId)
+            resolvedSpotifyVariant = second
+            if (second == null) {
+                delay(1_200L)
+                resolvedSpotifyVariant = com.example.myapplication.data.SpotifyAudio.resolvedVariant(context, spId)
+            }
+        }
+    }
+
+    // Without a video the cover gets the same treatment: whole, in the open viewing sanctuary,
+    // its glow filling 100% of the screen behind airy floating controls.
     val coverGlowMode = !landscape
     val coverGlow = rememberCoverGlow()
 
     // Swiping the cover (or the video) sideways moves to the track next to this one. While it is
-    // dragged it shrinks back from the edges, its glow goes out and the panel turns solid; it
+    // dragged it shrinks back from the edges, its glow goes out and the glass firms up; it
     // follows the finger and, let go far or fast enough, goes, and the next one comes in.
     val swipe = remember { Animatable(0f) }
     val swipeScope = rememberCoroutineScope()
     val currentTrackId by rememberUpdatedState(track.id)
     val currentHasNeighbour by rememberUpdatedState(hasNeighbourTrack)
     val currentOnSwipeTrack by rememberUpdatedState(onSwipeTrack)
-    // The moment a drag starts the glow goes out, the panel turns solid and the picture shrinks
+    // The moment a drag starts the glow goes out, the glass firms up and the picture shrinks
     // back — not by how far it has been dragged; they return once it has settled.
     val swipeActive = remember { Animatable(0f) }
     val swipeProgress: () -> Float = { swipeActive.value }
     // Whether the picture is swiped aside at all: only changes at the start and the end of a swipe.
     val swiping by remember { derivedStateOf { swipeActive.value > 0f } }
 
-    if (landscape && videoState != null && videoState.showing) {
+    if (landscape && activeVideo != null && activeVideo.showing) {
         // Pulled down, the video folds away into the mini player, as the player does upright; the
         // controls' taps and the seek bar's drags are theirs still.
         Box(
@@ -11341,7 +11422,7 @@ private fun TrackDetailScreen(
                         alpha = 1f - ((pulled - CollapseFadeFrom) / (1f - CollapseFadeFrom)).coerceIn(0f, 1f)
                     }
             ) {
-                FullScreenVideo(state = videoState, blur = { pauseBlur.value }, glowStyle = videoGlowStyle) {
+                FullScreenVideo(state = activeVideo, blur = { pauseBlur.value }, glowStyle = videoGlowStyle) {
                     LandscapeControls(
                         isPlaying = isPlaying,
                         live = track.liveVideoId != null,
@@ -11484,6 +11565,8 @@ private fun TrackDetailScreen(
             // Drawn over the app's own screens, so the player owns its whole backdrop.
             .background(MaterialTheme.colorScheme.background)
     ) {
+        val lightTheme = isLightTheme()
+        val panelBaseColor = PanelColors.container
         if (coverGlowMode) {
             VideoBackdrop(
                 state = coverGlow,
@@ -11493,9 +11576,7 @@ private fun TrackDetailScreen(
                     .fillMaxSize()
                     .graphicsLayer {
                         // Under a video's glow, which is opaque, it isn't drawn at all: it shows
-                        // only while that glow comes in, or goes out for a swipe. It was painted
-                        // unseen on every frame, and again in all its steps each time the cover
-                        // under the video settled back for a pause.
+                        // only while that glow comes in, or goes out for a swipe.
                         alpha = if (backdropVideo != null && videoShown >= 1f && swipeProgress() == 0f) {
                             0f
                         } else {
@@ -11504,7 +11585,7 @@ private fun TrackDetailScreen(
                     }
                     // Under the lyrics the glow blurs with the cover, or its near steps would
                     // stay sharper than the cover they come from.
-                    .lightBlur({ blurRadius + coverBlur.value }),
+                    .lightBlur({ coverBlur.value }),
                 held = { swiping }
             )
         }
@@ -11518,8 +11599,27 @@ private fun TrackDetailScreen(
                     .graphicsLayer { alpha = 1f - swipeProgress() }
                     // Paused, or under the lyrics, the glow blurs with the video, or its near steps
                     // would stay sharper than the video they come from.
-                    .lightBlur({ blurRadius + pauseBlur.value + coverBlur.value }),
+                    .lightBlur({ pauseBlur.value + coverBlur.value }),
                 held = { swiping }
+            )
+        }
+        if (!landscape && lightTheme && (immersiveVideo == null || videoShown < 1f)) {
+            // Subtle sunlit lifting veil in light theme so dark unboxed ink pops over cover glow.
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .drawBehind {
+                        val lift = (1f - lyricsProgress.value) * (if (immersiveVideo != null) 1f - videoShown else 1f)
+                        if (lift > 0f) {
+                            drawRect(
+                                brush = Brush.verticalGradient(
+                                    0f to Color.White.copy(alpha = 0.24f * lift),
+                                    0.55f to Color.White.copy(alpha = 0.34f * lift),
+                                    1f to Color.White.copy(alpha = 0.42f * lift)
+                                )
+                            )
+                        }
+                    }
             )
         }
         if (immersiveVideo != null) {
@@ -11530,10 +11630,10 @@ private fun TrackDetailScreen(
                         alpha = videoShown
                         swiped(swipe.value, swipeProgress(), rounded = false)
                     }
-                    .lightBlur({ coverBlur.value + blurRadius + pauseBlur.value })
+                    .lightBlur({ coverBlur.value + pauseBlur.value })
             ) {
                 VideoSurface(state = immersiveVideo, modifier = Modifier.fillMaxSize())
-                // Keeps the status bar and the buttons over the video legible.
+                // Keeps the status bar legible over bright vertical videoshots.
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -11542,79 +11642,165 @@ private fun TrackDetailScreen(
                         .background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.38f), Color.Transparent)))
                 )
             }
+            if (!landscape && videoShown > 0f) {
+                // Single-pass downsampled progressive frost over the lower half of 9:16 videoshot:
+                // zero hard card edge and zero redundant per-button blur passes.
+                FrostedVideoBackdrop(
+                    state = immersiveVideo,
+                    blur = 28.dp,
+                    topFadeFraction = 0.34f,
+                    alpha = { videoShown * (1f - swipeProgress()) * (1f - lyricsProgress.value) },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .fillMaxHeight(0.58f)
+                )
+            }
         }
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .blur(blurRadius)
-        ) {
-            PlayerLayout(
-                landscape = landscape,
-                artwork = {
+        if (!landscape) {
+            // Soft bottom atmospheric luminance scrim (zero hard card edge, zero extra blur):
+            // keeps unboxed text & icons crisp over bright covers and 9:16 videoshots.
+            val overVideoshot = immersiveVideo != null && videoShown > 0.01f
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .fillMaxHeight(0.62f)
+                    .drawBehind {
+                        val visibility = (1f - cinemaProgress.value) * (1f - lyricsProgress.value)
+                        if (visibility <= 0f) return@drawBehind
+                        val swipe = swipeProgress().coerceIn(0f, 1f)
+                        val mid = when {
+                            lightTheme -> 0.40f
+                            overVideoshot -> 0.28f
+                            else -> 0.16f
+                        }
+                        val lower = when {
+                            lightTheme -> 0.74f
+                            overVideoshot -> 0.56f
+                            else -> 0.44f
+                        }
+                        val bottom = when {
+                            lightTheme -> 0.88f
+                            overVideoshot -> 0.76f
+                            else -> 0.64f
+                        }
+                        val firmBoost = swipe * 0.22f
+                        drawRect(
+                            brush = Brush.verticalGradient(
+                                0f to Color.Transparent,
+                                0.28f to panelBaseColor.copy(alpha = (mid + firmBoost * 0.5f).coerceAtMost(0.95f) * visibility),
+                                0.62f to panelBaseColor.copy(alpha = (lower + firmBoost).coerceAtMost(0.96f) * visibility),
+                                1f to panelBaseColor.copy(alpha = (bottom + firmBoost).coerceAtMost(0.98f) * visibility)
+                            )
+                        )
+                    }
+            )
+        }
+
+        val onToggleLyricsAction: () -> Unit = {
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            cinemaMode = false
+            showLyrics = !showLyrics
+        }
+        val onOpenQueueAction: () -> Unit = {
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            setQueueOpen(true)
+        }
+        val onToggleVideoStage: () -> Unit = {
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            cinemaMode = false
+            showVideo = !showVideo
+            showMicroToast(if (showVideo) tr("Клип") else tr("Обложка"))
+        }
+        val onOpenTrackMenu: () -> Unit = {
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            onLongPressCover()
+        }
+        val currentIndex = activeQueue.indexOfFirst { it.id == track.id }
+        val nextTrack = if (currentIndex >= 0) activeQueue.getOrNull(currentIndex + 1) else null
+        val lyricsAvailable = !lyrics.isNullOrEmpty() || liveId != null
+        val hasAlbum = onAlbumClick != null && !live && !fromPhone &&
+            (track.urn?.startsWith("yandex:track:") == true || track.youTubeVideoId != null || track.spotifyId != null)
+        val swipeGestureModifier = Modifier.pointerInput(Unit) {
+            val velocity = VelocityTracker()
+            detectHorizontalDragGestures(
+                onDragStart = {
+                    velocity.resetTracking()
+                    swipeScope.launch { swipe.stop() }
+                    swipeScope.launch { swipeActive.animateTo(1f, tween(160)) }
+                },
+                onHorizontalDrag = { change, amount ->
+                    velocity.addPosition(change.uptimeMillis, change.position)
+                    change.consume()
+                    val towardNext = swipe.value + amount < 0
+                    // No track that way: it gives, but grudgingly.
+                    val give = if (currentHasNeighbour(towardNext)) 1f else 0.3f
+                    swipeScope.launch { swipe.snapTo(swipe.value + amount * give) }
+                },
+                onDragCancel = {
+                    swipeScope.launch {
+                        swipe.animateTo(0f, SwipeSettle)
+                        swipeActive.animateTo(0f, tween(260))
+                    }
+                },
+                onDragEnd = {
+                    val offset = swipe.value
+                    val speed = velocity.calculateVelocity().x
+                    val width = size.width.toFloat()
+                    val next = offset < 0
+                    val meant = kotlin.math.abs(offset) > width * 0.25f ||
+                        (kotlin.math.abs(speed) > SwipeFlingVelocity.toPx() &&
+                            kotlin.math.sign(speed) == kotlin.math.sign(offset) &&
+                            kotlin.math.abs(offset) > SwipeMinFling.toPx())
+                    swipeScope.launch {
+                        if (!meant || !currentHasNeighbour(next)) {
+                            swipe.animateTo(0f, SwipeSettle)
+                            swipeActive.animateTo(0f, tween(260))
+                            return@launch
+                        }
+                        val leaving = currentTrackId
+                        val side = if (next) -1f else 1f
+                        swipe.animateTo(side * width, tween(170, easing = FastOutLinearInEasing))
+                        currentOnSwipeTrack(next)
+                        // The next track's cover comes in from the other side
+                        // once the player has moved to it.
+                        kotlinx.coroutines.withTimeoutOrNull(900) {
+                            androidx.compose.runtime.snapshotFlow { currentTrackId }.first { it != leaving }
+                        }
+                        swipe.snapTo(-side * width * 0.55f)
+                        swipe.animateTo(0f, SwipeSettle)
+                        swipeActive.animateTo(0f, tween(260))
+                    }
+                }
+            )
+        }
+
+        if (!landscape) {
+            val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+            val dockClearance = FloatingDockHeight + FloatingDockBottomPadding + navBarBottom + 10.dp
+            val cinemaShift = remember { FloatBox(0f) }
+            val clipSubtitlesVisible = backdropVideo != null && videoShown > 0.5f && !lyrics.isNullOrEmpty() && !lyricsShown
+
+            androidx.compose.runtime.CompositionLocalProvider(LocalContentColor provides PanelColors.content) {
+            PortraitPlayerLayout(
+                onCinemaShiftMeasured = { cinemaShift.value = it },
+                sanctuary = {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .pointerInput(Unit) {
-                                val velocity = VelocityTracker()
-                                detectHorizontalDragGestures(
-                                    onDragStart = {
-                                        velocity.resetTracking()
-                                        swipeScope.launch { swipe.stop() }
-                                        swipeScope.launch { swipeActive.animateTo(1f, tween(160)) }
-                                    },
-                                    onHorizontalDrag = { change, amount ->
-                                        velocity.addPosition(change.uptimeMillis, change.position)
-                                        change.consume()
-                                        val towardNext = swipe.value + amount < 0
-                                        // No track that way: it gives, but grudgingly.
-                                        val give = if (currentHasNeighbour(towardNext)) 1f else 0.3f
-                                        swipeScope.launch { swipe.snapTo(swipe.value + amount * give) }
-                                    },
-                                    onDragCancel = {
-                                        swipeScope.launch {
-                                            swipe.animateTo(0f, SwipeSettle)
-                                            swipeActive.animateTo(0f, tween(260))
-                                        }
-                                    },
-                                    onDragEnd = {
-                                        val offset = swipe.value
-                                        val speed = velocity.calculateVelocity().x
-                                        val width = size.width.toFloat()
-                                        val next = offset < 0
-                                        val meant = kotlin.math.abs(offset) > width * 0.25f ||
-                                            (kotlin.math.abs(speed) > SwipeFlingVelocity.toPx() &&
-                                                kotlin.math.sign(speed) == kotlin.math.sign(offset) &&
-                                                kotlin.math.abs(offset) > SwipeMinFling.toPx())
-                                        swipeScope.launch {
-                                            if (!meant || !currentHasNeighbour(next)) {
-                                                swipe.animateTo(0f, SwipeSettle)
-                                                swipeActive.animateTo(0f, tween(260))
-                                                return@launch
-                                            }
-                                            val leaving = currentTrackId
-                                            val side = if (next) -1f else 1f
-                                            swipe.animateTo(side * width, tween(170, easing = FastOutLinearInEasing))
-                                            currentOnSwipeTrack(next)
-                                            // The next track's cover comes in from the other side
-                                            // once the player has moved to it.
-                                            kotlinx.coroutines.withTimeoutOrNull(900) {
-                                                androidx.compose.runtime.snapshotFlow { currentTrackId }.first { it != leaving }
-                                            }
-                                            swipe.snapTo(-side * width * 0.55f)
-                                            swipe.animateTo(0f, SwipeSettle)
-                                            swipeActive.animateTo(0f, tween(260))
-                                        }
-                                    }
-                                )
-                            }
+                            .then(if (!lyricsShown) swipeGestureModifier else Modifier)
                     ) {
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                // Over a vertical video the cover gives way to it once it plays.
-                                .graphicsLayer { alpha = if (immersiveVideo != null) 1f - videoShown else 1f }
-                                // Unbounded: cut at the edge of its box, which reaches under the
-                                // panel, the blur left a hard line across the panel's top.
+                                // Over a vertical video the cover gives way to it once it plays;
+                                // behind open lyrics, artwork softens cleanly into the sky.
+                                .graphicsLayer {
+                                    val baseAlpha = if (immersiveVideo != null) 1f - videoShown else 1f
+                                    alpha = baseAlpha * (1f - 0.65f * lyricsProgress.value)
+                                }
+                                // Unbounded: lets coverBlur spread smoothly into the open glow.
                                 .lightBlur({ coverBlur.value + pauseBlur.value }, unbounded = true)
                         ) {
                             PlayerArtwork(
@@ -11623,9 +11809,258 @@ private fun TrackDetailScreen(
                                 showLoading = showLoading,
                                 vibrator = vibrator,
                                 onLongPress = onLongPressCover,
-                                video = videoState?.takeIf { immersiveVideo == null },
+                                video = activeVideo?.takeIf { immersiveVideo == null },
                                 videoShown = videoShown,
                                 coverGlow = coverGlow.takeIf { coverGlowMode },
+                                swipeOffset = { swipe.value },
+                                swipeProgress = swipeProgress,
+                                portraitBorderless = true,
+                                clipZoomed = clipZoomed,
+                                clipBottomClearance = if (clipSubtitlesVisible) 66.dp else 12.dp,
+                                cinemaShiftY = { cinemaShift.value * cinemaProgress.value },
+                                onTap16x9Clip = {
+                                    cinemaMode = !cinemaMode
+                                },
+                                onDoubleTap16x9Clip = {
+                                    clipZoomed = !clipZoomed
+                                    cinemaMode = false
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    showMicroToast(if (clipZoomed) tr("Заполнить") else tr("16:9 Целиком"))
+                                }
+                            )
+                        }
+                        if (clipSubtitlesVisible) {
+                            ClipSyncedSubtitles(
+                                lines = lyrics.orEmpty(),
+                                positionMs = positionMs,
+                                onClick = onToggleLyricsAction,
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 22.dp, vertical = 4.dp)
+                                    .graphicsLayer {
+                                        alpha = (1f - cinemaProgress.value) * (1f - swipeProgress())
+                                        translationY = 10.dp.toPx() * cinemaProgress.value
+                                    }
+                            )
+                        }
+                    }
+                },
+                controls = {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 16.dp)
+                            .graphicsLayer {
+                                val hide = maxOf(cinemaProgress.value, lyricsProgress.value)
+                                alpha = 1f - hide
+                                translationY = 18.dp.toPx() * hide
+                            }
+                    ) {
+                        LocalTogether.current?.let { badge ->
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 22.dp)
+                                    .padding(bottom = 8.dp)
+                            ) {
+                                TogetherFloatingPill(
+                                    label = badge.label,
+                                    lightTheme = lightTheme,
+                                    swipeProgress = swipeProgress,
+                                    onClick = badge.onClick
+                                )
+                            }
+                        }
+                        PlayerIdentityBand(
+                            track = track,
+                            fromPhone = fromPhone,
+                            hasAlbum = hasAlbum,
+                            isFavorite = isFavorite,
+                            onArtistClick = onArtistClick,
+                            onAlbumClick = onAlbumClick,
+                            onFavoriteClick = onFavoriteClick,
+                            onTrackMenuClick = onOpenTrackMenu,
+                            modifier = Modifier.padding(start = 22.dp, end = 14.dp)
+                        )
+                        Spacer(modifier = Modifier.height(14.dp))
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 22.dp)
+                        ) {
+                            val signalWhisper: @Composable () -> Unit = {
+                                SignalPathWhisper(
+                                    track = track,
+                                    live = live,
+                                    downloaded = downloaded,
+                                    enhanced = enhanced,
+                                    enhancedSlides = enhancedSlides,
+                                    resolvedVariant = resolvedSpotifyVariant,
+                                    onClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        signalPathOpen = true
+                                    }
+                                )
+                            }
+                            if (live) {
+                                LiveSignalRow(
+                                    color = PanelColors.content,
+                                    whisper = signalWhisper
+                                )
+                            } else {
+                                PlayerWavySeekBar(
+                                    trackId = track.id,
+                                    positionMs = positionMs,
+                                    livePosition = livePosition,
+                                    isPlaying = isPlaying,
+                                    hidden = cinemaMode || lyricsShown,
+                                    durationMs = durationMs,
+                                    vibrator = vibrator,
+                                    onSeek = onSeek,
+                                    centerWhisper = signalWhisper
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(16.dp))
+                        ConnectedTransportRow(
+                            isPlaying = isPlaying,
+                            shuffleEnabled = shuffleEnabled,
+                            repeatMode = repeatMode,
+                            liveChat = liveChat,
+                            lyricsShown = lyricsShown,
+                            lightTheme = lightTheme,
+                            swipeProgress = swipeProgress,
+                            onPrevious = onPrevious,
+                            onTogglePlay = onTogglePlay,
+                            onNext = onNext,
+                            onShuffle = onShuffle,
+                            onDislike = onDislike,
+                            onRepeat = onRepeat,
+                            onToggleChat = onToggleLyricsAction,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp)
+                        )
+                    }
+                },
+                sky = {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        TextShade(shown = lyricsShown, chat = liveChat != null)
+                        AnimatedVisibility(
+                            visible = lyricsShown,
+                            enter = fadeIn(animationSpec = tween(350)),
+                            exit = fadeOut(animationSpec = tween(250)),
+                            modifier = Modifier.fillMaxSize()
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    // Swallow stray background taps while lyrics/chat sky is open so they
+                                    // never reach the faded-out controls beneath.
+                                    .pointerInput(Unit) { detectTapGestures { } }
+                            ) {
+                                if (liveChat != null) {
+                                    LiveChatOverlay(
+                                        chat = liveChat,
+                                        composing = chatComposing,
+                                        bottomClearance = dockClearance
+                                    )
+                                } else {
+                                    LyricsOverlay(
+                                        lines = lyrics.orEmpty(),
+                                        positionMs = positionMs,
+                                        onSeek = onSeek,
+                                        bottomClearance = dockClearance
+                                    )
+                                }
+                            }
+                        }
+                    }
+                },
+                dock = {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .navigationBarsPadding()
+                            .padding(start = 20.dp, end = 20.dp, bottom = FloatingDockBottomPadding)
+                            .graphicsLayer {
+                                alpha = 1f - cinemaProgress.value
+                                translationY = 20.dp.toPx() * cinemaProgress.value
+                            }
+                    ) {
+                        FloatingCapsuleDock(
+                            nextTrack = nextTrack,
+                            queueSize = activeQueue.size,
+                            live = live,
+                            liveChat = liveChat,
+                            lyricsAvailable = lyricsAvailable,
+                            lyricsShown = lyricsShown,
+                            trackFx = trackFx,
+                            videoAvailable = videoToggleAvailable,
+                            videoActive = showVideo,
+                            lightTheme = lightTheme,
+                            swipeProgress = swipeProgress,
+                            onOpenQueue = onOpenQueueAction,
+                            onToggleLyrics = onToggleLyricsAction,
+                            onOpenFx = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                fxOpen = true
+                            },
+                            onToggleVideo = onToggleVideoStage,
+                            onChatCompose = { chatComposing = true }
+                        )
+                    }
+                }
+            )
+            }
+            if (cinemaMode) {
+                // Single tap anywhere in Pure Cinema Focus smoothly restores player controls.
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(Unit) { detectTapGestures { cinemaMode = false } }
+                )
+            }
+            if (canCinema) {
+                CinemaProgressThread(
+                    positionMs = positionMs,
+                    livePosition = livePosition,
+                    durationMs = durationMs,
+                    isPlaying = isPlaying,
+                    active = cinemaMode,
+                    alpha = { cinemaProgress.value },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = 24.dp, vertical = 14.dp)
+                )
+            }
+        } else {
+            PlayerLayout(
+                landscape = true,
+                artwork = {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .then(if (!lyricsShown) swipeGestureModifier else Modifier)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer { alpha = if (immersiveVideo != null) 1f - videoShown else 1f }
+                                .lightBlur({ coverBlur.value + pauseBlur.value }, unbounded = true)
+                        ) {
+                            PlayerArtwork(
+                                track = track,
+                                isPlaying = isPlaying,
+                                showLoading = showLoading,
+                                vibrator = vibrator,
+                                onLongPress = onLongPressCover,
+                                video = activeVideo?.takeIf { immersiveVideo == null },
+                                videoShown = videoShown,
+                                coverGlow = null,
                                 swipeOffset = { swipe.value },
                                 swipeProgress = swipeProgress
                             )
@@ -11651,7 +12086,7 @@ private fun TrackDetailScreen(
                 },
                 panel = {
                     PlayerPanel(
-                        landscape = landscape,
+                        landscape = true,
                         glass = when {
                             immersiveVideo != null && videoShown > 0f -> {
                                 {
@@ -11661,17 +12096,9 @@ private fun TrackDetailScreen(
                                     )
                                 }
                             }
-                            // Over the copies of the video or the cover, already blurred: a tint makes
-                            // the frost.
-                            coverGlowMode || (backdropVideo != null && videoShown > 0f) -> {
+                            backdropVideo != null && videoShown > 0f -> {
                                 {
-                                    val frost = when {
-                                        backdropVideo != null && videoShown > 0f -> 1f - 0.58f * videoShown
-                                        // A cover's glow is as bright as the cover, often brighter than
-                                        // a video's: a little more colour keeps the panel readable —
-                                        // and in a light theme most of it, or the panel was the glow.
-                                        else -> lightened(CoverFrost)
-                                    }
+                                    val frost = 1f - 0.58f * videoShown
                                     val panel = PanelColors.container
                                     Box(
                                         modifier = Modifier
@@ -11704,24 +12131,76 @@ private fun TrackDetailScreen(
                         onShuffle = onShuffle,
                         onDislike = onDislike,
                         trackFx = trackFx,
-                        onTrackFxChange = onTrackFxChange,
                         liveChat = liveChat,
                         onChatCompose = { chatComposing = true },
                         onArtistClick = onArtistClick,
                         onAlbumClick = onAlbumClick,
-                        lyricsAvailable = !lyrics.isNullOrEmpty() || liveId != null,
+                        lyricsAvailable = lyricsAvailable,
                         lyricsShown = lyricsShown,
-                        onToggleLyrics = {
+                        onToggleLyrics = onToggleLyricsAction,
+                        onOpenQueue = onOpenQueueAction,
+                        onTrackMenuClick = onOpenTrackMenu,
+                        onOpenFx = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            showLyrics = !showLyrics
+                            fxOpen = true
                         },
-                        onOpenQueue = {
+                        onOpenSignalPath = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            setQueueOpen(true)
+                            signalPathOpen = true
                         },
-                        onSelectSpotifyVariant = onSelectSpotifyVariant
+                        videoAvailable = videoToggleAvailable,
+                        videoActive = showVideo,
+                        onToggleVideo = onToggleVideoStage,
+                        enhanced = enhanced,
+                        enhancedSlides = enhancedSlides,
+                        resolvedSpotifyVariant = resolvedSpotifyVariant,
+                        swipeProgress = swipeProgress
                     )
                 }
+            )
+        }
+
+        PlayerMicroToast(
+            text = microToastText,
+            lightTheme = lightTheme,
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 12.dp)
+        )
+
+        if (fxOpen && trackFx != null) {
+            TrackFxSheet(
+                fx = trackFx,
+                live = live,
+                onChange = onTrackFxChange,
+                onDismiss = { fxOpen = false }
+            )
+        }
+
+        if (signalPathOpen) {
+            SignalPathSheet(
+                track = track,
+                live = live,
+                downloaded = downloaded,
+                enhanced = enhanced,
+                trackFx = trackFx,
+                resolvedVariant = resolvedSpotifyVariant,
+                onSelectSpotifyVariant = { id, variant ->
+                    onSelectSpotifyVariant(id, variant)
+                    resolvedSpotifyVariant = variant.copy(isManualOverride = true)
+                    spotifyVariantNonce++
+                    signalPathOpen = false
+                },
+                onOpenTrackFx = if (trackFx != null) {
+                    {
+                        signalPathOpen = false
+                        fxOpen = true
+                    }
+                } else {
+                    null
+                },
+                onDismiss = { signalPathOpen = false }
             )
         }
 
@@ -11805,10 +12284,56 @@ internal const val PulledScrim = 0.45f
 // From this far down the player fades into the mini player.
 internal const val CollapseFadeFrom = 0.7f
 
+/** Plain mutable float box updated during measure and read in draw phase without triggering recomposition. */
+private class FloatBox(var value: Float = 0f)
+
 /**
- * Cover on top, panel at the bottom. The panel is measured first and keeps its natural height;
- * the cover takes whatever is left plus the overlap the panel's rounded top sits on, so tall
- * phones get a bigger cover and short ones never push the controls off screen.
+ * Borderless portrait layout ("Чистый воздух × M3E Connected Transport"):
+ * measures the floating dock and unboxed middle controls at natural height first, hands all
+ * remaining upper space to the Viewing Sanctuary (0–48% Y, zero buttons), and layers the
+ * full-height Lyrics/LiveChat sky above the middle controls and beneath the floating dock.
+ */
+@Composable
+private fun PortraitPlayerLayout(
+    sanctuary: @Composable () -> Unit,
+    controls: @Composable () -> Unit,
+    sky: @Composable () -> Unit,
+    dock: @Composable () -> Unit,
+    onCinemaShiftMeasured: (Float) -> Unit
+) {
+    Layout(
+        modifier = Modifier.fillMaxSize(),
+        content = {
+            Box { sanctuary() }
+            Box { controls() }
+            Box { sky() }
+            Box { dock() }
+        }
+    ) { measurables, constraints ->
+        val width = constraints.maxWidth
+        val height = constraints.maxHeight
+        val loose = Constraints(minWidth = width, maxWidth = width, minHeight = 0, maxHeight = height)
+        val dockPlaceable = measurables[3].measure(loose)
+        val controlsMaxH = (height - dockPlaceable.height).coerceAtLeast(0)
+        val controlsPlaceable = measurables[1].measure(
+            Constraints(minWidth = width, maxWidth = width, minHeight = 0, maxHeight = controlsMaxH)
+        )
+        val sanctuaryHeight = (height - dockPlaceable.height - controlsPlaceable.height)
+            .coerceAtLeast(120.dp.roundToPx().coerceAtMost(height))
+        val sanctuaryPlaceable = measurables[0].measure(Constraints.fixed(width, sanctuaryHeight))
+        val skyPlaceable = measurables[2].measure(Constraints.fixed(width, height))
+        onCinemaShiftMeasured(((height - sanctuaryHeight) / 2f).coerceAtLeast(0f))
+        layout(width, height) {
+            sanctuaryPlaceable.place(0, 0)
+            controlsPlaceable.place(0, height - dockPlaceable.height - controlsPlaceable.height)
+            skyPlaceable.place(0, 0)
+            dockPlaceable.place(0, height - dockPlaceable.height)
+        }
+    }
+}
+
+/**
+ * Cover on top, panel at the bottom (landscape uses side-by-side layout).
  */
 @Composable
 private fun PlayerLayout(
@@ -11862,21 +12387,31 @@ private fun PlayerArtwork(
     coverGlow: CoverGlow? = null,
     // Where a sideways swipe has the picture, and how far into it the screen is.
     swipeOffset: () -> Float = { 0f },
-    swipeProgress: () -> Float = { 0f }
+    swipeProgress: () -> Float = { 0f },
+    portraitBorderless: Boolean = false,
+    clipZoomed: Boolean = false,
+    clipBottomClearance: Dp = 12.dp,
+    cinemaShiftY: () -> Float = { 0f },
+    onTap16x9Clip: (() -> Unit)? = null,
+    onDoubleTap16x9Clip: (() -> Unit)? = null
 ) {
     val haptic = LocalHapticFeedback.current
     val coroutineScope = rememberCoroutineScope()
     val pressScale = remember { Animatable(1f) }
-    val playScale by animateFloatAsState(
+    val playScale = animateFloatAsState(
         targetValue = if (isPlaying) 1f else 1.04f,
         animationSpec = spring(stiffness = Spring.StiffnessLow),
         label = "artworkPlayScale"
     )
+    val clipInteractive = portraitBorderless && video != null && videoShown > 0.5f
+    val currentOnLongPress by rememberUpdatedState(onLongPress)
+    val currentOnTapClip by rememberUpdatedState(onTap16x9Clip)
+    val currentOnDoubleTapClip by rememberUpdatedState(onDoubleTap16x9Clip)
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .clipToBounds()
+            .then(if (portraitBorderless) Modifier else Modifier.clipToBounds())
             .background(
                 if (coverGlow != null) {
                     Color.Transparent
@@ -11884,8 +12419,18 @@ private fun PlayerArtwork(
                     MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = if (video != null) 1f - videoShown else 1f)
                 }
             )
-            .pointerInput(track.permalinkUrl) {
+            .pointerInput(track.permalinkUrl, clipInteractive) {
                 detectTapGestures(
+                    onTap = if (clipInteractive) {
+                        { currentOnTapClip?.invoke() }
+                    } else {
+                        null
+                    },
+                    onDoubleTap = if (clipInteractive) {
+                        { currentOnDoubleTapClip?.invoke() }
+                    } else {
+                        null
+                    },
                     onLongPress = {
                         // Long-pressing the cover opens the track's actions, with a heavy click
                         // and a spring pulse so the gesture reads as deliberate.
@@ -11904,7 +12449,7 @@ private fun PlayerArtwork(
                                 1f,
                                 animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy)
                             )
-                            onLongPress()
+                            currentOnLongPress()
                         }
                     }
                 )
@@ -11913,7 +12458,7 @@ private fun PlayerArtwork(
     ) {
         if (coverGlow != null) {
             // Paused, the cover settles back a little, as if set down.
-            val restScale by animateFloatAsState(
+            val restScale = animateFloatAsState(
                 targetValue = if (isPlaying) 1f else 0.9f,
                 animationSpec = spring(dampingRatio = Spring.DampingRatioLowBouncy, stiffness = Spring.StiffnessLow),
                 label = "coverRestScale"
@@ -11921,22 +12466,28 @@ private fun PlayerArtwork(
             GlowingCover(
                 artworkUrl = track.artworkUrl,
                 glow = coverGlow,
-                scale = { restScale * pressScale.value },
+                scale = { restScale.value * pressScale.value },
                 alpha = if (video != null) 1f - videoShown else 1f,
                 swipeOffset = swipeOffset,
-                swipeProgress = swipeProgress
+                swipeProgress = swipeProgress,
+                bottomGap = if (portraitBorderless) CoverBorderlessBottomGap else PlayerPanelOverlap + CoverBottomGap
             )
             if (video != null) {
                 AmbientVideo(
                     state = video,
                     top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 12.dp,
-                    bottom = PlayerPanelOverlap + 36.dp,
+                    bottom = if (portraitBorderless) clipBottomClearance else PlayerPanelOverlap + 36.dp,
                     overBackdrop = true,
                     alpha = videoShown,
                     edgeFade = { 1f - swipeProgress() },
+                    fit = true,
+                    zoomed = clipZoomed,
                     modifier = Modifier
                         .fillMaxSize()
-                        .graphicsLayer { swiped(swipeOffset(), swipeProgress(), rounded = false) }
+                        .graphicsLayer {
+                            swiped(swipeOffset(), swipeProgress(), rounded = false)
+                            translationY += cinemaShiftY()
+                        }
                 )
             }
         } else Box(
@@ -11944,8 +12495,9 @@ private fun PlayerArtwork(
                 .fillMaxSize()
                 .graphicsLayer {
                     swiped(swipeOffset(), swipeProgress())
-                    scaleX *= playScale * pressScale.value
-                    scaleY *= playScale * pressScale.value
+                    val s = playScale.value * pressScale.value
+                    scaleX *= s
+                    scaleY *= s
                 }
         ) {
             AsyncImage(
@@ -11956,8 +12508,6 @@ private fun PlayerArtwork(
                     .graphicsLayer { alpha = if (video != null) 1f - videoShown else 1f },
                 contentScale = ContentScale.Crop
             )
-            // The music video fades in over the cover once it plays: from the line the buttons
-            // over it start at, down to a little above the panel, glowing into the space around it.
             if (video != null) {
                 AmbientVideo(
                     state = video,
@@ -11965,13 +12515,13 @@ private fun PlayerArtwork(
                     bottom = PlayerPanelOverlap + 36.dp,
                     overBackdrop = true,
                     alpha = videoShown,
+                    fit = true,
                     modifier = Modifier.fillMaxSize()
                 )
             }
         }
 
-        // Keeps the status bar and the buttons over the cover legible on bright artwork. A video's
-        // glow is left at its own brightness, and so is the cover's: the buttons over it are glass.
+        // Keeps the status bar legible on non-glow covers (landscape).
         if (coverGlow == null) Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -11996,8 +12546,8 @@ private fun PlayerArtwork(
 }
 
 /**
- * The cover whole: a square as large as fits between the buttons at the top and the panel, its
- * picture recorded as [glow] for the glow that fills the rest of the screen.
+ * The cover whole: a square as large as fits comfortably in the upper viewing sanctuary, its
+ * picture recorded as [glow] for the live Ambilight/Copies backdrop filling the screen.
  */
 @Composable
 private fun GlowingCover(
@@ -12006,14 +12556,14 @@ private fun GlowingCover(
     scale: () -> Float,
     alpha: Float,
     swipeOffset: () -> Float,
-    swipeProgress: () -> Float
+    swipeProgress: () -> Float,
+    bottomGap: Dp = CoverBorderlessBottomGap
 ) {
     val statusBar = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val top = statusBar + CoverTopClearance
-        val bottom = PlayerPanelOverlap + CoverBottomGap
-        val room = maxHeight - top - bottom
-        val side = minOf(room, maxWidth - CoverSideMargin * 2).coerceAtLeast(96.dp)
+        val room = (maxHeight - top - bottomGap).coerceAtLeast(96.dp)
+        val side = minOf(room, maxWidth - CoverSideMargin * 2, CoverMaxSide).coerceAtLeast(96.dp)
         Box(
             modifier = Modifier
                 .align(Alignment.TopCenter)
@@ -12043,16 +12593,14 @@ private fun GlowingCover(
     }
 }
 
-// A square between the status bar and the panel, as large as fits with a margin all round it —
-// the same at the sides and over the panel, where its glow shows through. The panel is as tall for
-// every track, so the cover is as large for every track.
 private val CoverTopClearance = 16.dp
 private val CoverBottomGap = 16.dp
-private val CoverSideMargin = 16.dp
+private val CoverBorderlessBottomGap = 14.dp
+private val CoverSideMargin = 20.dp
+private val CoverMaxSide = 368.dp
 private val CoverCorner = 28.dp
-
-// How much of the panel's colour frosts it over the cover's glow.
-private const val CoverFrost = 0.55f
+private val FloatingDockHeight = 60.dp
+private val FloatingDockBottomPadding = 14.dp
 
 // The cover swiped sideways: how far it goes before it has shrunk all it will, and what a flick is.
 private val SwipeFlingVelocity = 900.dp
@@ -12072,8 +12620,9 @@ private fun androidx.compose.ui.graphics.GraphicsLayerScope.swiped(offset: Float
 }
 
 /**
- * The colour block: title, artists, seek bar, transport and what plays next. With [glass] it
- * stands on that (frosted video) instead of its solid colour.
+ * Side pane used in landscape orientation: shares the exact same editorial identity, wavy scrubber,
+ * Signal Path whisper, M3E Connected Transport Group, and Floating Capsule Dock as portrait,
+ * scaled neatly with [ScaleDownToFit].
  */
 @Composable
 private fun PlayerPanel(
@@ -12087,7 +12636,6 @@ private fun PlayerPanel(
     repeatMode: Int,
     shuffleEnabled: Boolean,
     positionMs: () -> Long,
-    // Where the player is this very frame (see MusicPlayer.livePositionMs), for the bar to follow.
     livePosition: () -> Long,
     durationMs: Long,
     vibrator: android.os.Vibrator?,
@@ -12098,11 +12646,8 @@ private fun PlayerPanel(
     onNext: () -> Unit,
     onRepeat: () -> Unit,
     onShuffle: () -> Unit,
-    // In the shuffle's place when there is one: "not for me", while the wave plays.
     onDislike: (() -> Unit)? = null,
     trackFx: com.example.myapplication.data.TrackFx? = null,
-    onTrackFxChange: (com.example.myapplication.data.TrackFx) -> Unit = {},
-    // A broadcast's chat: its switch in the repeat button's place, and its field over "Далее".
     liveChat: com.example.myapplication.data.YouTubeLiveChat? = null,
     onChatCompose: () -> Unit = {},
     onArtistClick: (SoundCloudUser) -> Unit,
@@ -12111,14 +12656,29 @@ private fun PlayerPanel(
     lyricsShown: Boolean,
     onToggleLyrics: () -> Unit,
     onOpenQueue: () -> Unit,
-    onSelectSpotifyVariant: (String, com.example.myapplication.data.SpotifyAudio.ResolvedVariant) -> Unit = { _, _ -> }
+    onTrackMenuClick: () -> Unit,
+    onOpenFx: () -> Unit,
+    onOpenSignalPath: () -> Unit,
+    videoAvailable: Boolean = false,
+    videoActive: Boolean = true,
+    onToggleVideo: () -> Unit = {},
+    enhanced: Boolean = false,
+    enhancedSlides: Boolean = true,
+    resolvedSpotifyVariant: com.example.myapplication.data.SpotifyAudio.ResolvedVariant? = null,
+    swipeProgress: () -> Float = { 0f }
 ) {
-    val haptic = LocalHapticFeedback.current
     val onPanel = PanelColors.content
+    val lightTheme = isLightTheme()
+    val fromPhone = track.urn?.startsWith("local:") == true
+    val live = track.liveVideoId != null
+    val downloaded = !fromPhone && downloadState == DownloadState.DOWNLOADED
+    val hasAlbum = onAlbumClick != null && !live && !fromPhone &&
+        (track.urn?.startsWith("yandex:track:") == true || track.youTubeVideoId != null || track.spotifyId != null)
+    val currentIndex = activeQueue.indexOfFirst { it.id == track.id }
+    val nextTrack = if (currentIndex >= 0) activeQueue.getOrNull(currentIndex + 1) else null
 
     Surface(
         modifier = if (landscape) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
-        // Rounded toward the cover: above it upright, beside it sideways.
         shape = if (landscape) {
             RoundedCornerShape(topStart = 44.dp, bottomStart = 44.dp)
         } else {
@@ -12129,9 +12689,6 @@ private fun PlayerPanel(
     ) {
         BoxWithConstraints {
             glass?.invoke(this)
-            // Sideways the panel is wide and short: its content keeps to a phone's width in the
-            // middle, centred up and down, set tighter, and never scrolls — on a phone too short
-            // even for that, it is drawn a little smaller instead.
             ScaleDownToFit(
                 enabled = landscape,
                 modifier = if (landscape) {
@@ -12145,350 +12702,92 @@ private fun PlayerPanel(
                     Modifier
                 }
             ) {
-            Column(
-                modifier = if (landscape) {
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 24.dp, vertical = 8.dp)
-                } else {
-                    Modifier
-                        .fillMaxWidth()
-                        .navigationBarsPadding()
-                        .padding(start = 24.dp, top = 24.dp, end = 24.dp, bottom = 16.dp)
-                },
-                verticalArrangement = Arrangement.Top
-            ) {
-                // A track added from the phone's own files is from no service, and its artist is only
-                // a name in the file: there is no page to go to.
-                val fromPhone = track.urn?.startsWith("local:") == true
-                val live = track.liveVideoId != null
-                val context = LocalContext.current
-                var fxOpen by remember { mutableStateOf(false) }
-                var spotifyVariantOpen by remember(track.id) { mutableStateOf(false) }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                // Gives way first when the row is full: the session's chip and the effects stay.
-                Box(modifier = Modifier.weight(1f)) {
-                // Where it is from, and, downloaded, a mark that it is on the phone.
-                val downloaded = !fromPhone && downloadState == DownloadState.DOWNLOADED
-                // Decided once a track and held to its end (see RestoreState.badge).
-                val restoreBadge by com.example.myapplication.player.restore.RestoreState.badge.collectAsState()
-                val enhanced = restoreBadge?.let { it.restored && it.mediaId == track.id.toString() } == true
-                val spId = track.spotifyId
-                OnPanelChip(
-                    text = trackServiceName(track),
-                    trailingIcon = if (downloaded) ServiceIcons.OnPhone else null,
-                    trailingIconDescription = tr("Скачан"),
-                    // Restored by the model as it plays: a lossy file, its lost top brought back.
-                    badge = if (enhanced) "+AI" else null,
-                    badgeDescription = tr("Улучшено моделью"),
-                    // Slides in with a new track; found while one plays, it is just there.
-                    badgeSlides = restoreBadge?.fromStart != false,
-                    modifier = if (spId != null) {
-                        Modifier
-                            .clip(RoundedCornerShape(12.dp))
-                            .combinedClickable(
-                                onClick = {
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    spotifyVariantOpen = true
-                                },
-                                onLongClick = {
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    spotifyVariantOpen = true
-                                }
-                            )
-                    } else {
-                        Modifier
-                    }
-                )
-                }
-                if (spotifyVariantOpen && track.spotifyId != null) {
-                    val spId = track.spotifyId!!
-                    val v = com.example.myapplication.data.SpotifyAudio.resolvedVariant(context, spId)
-                    val alternatives = com.example.myapplication.data.SpotifyAudio.alternativeVariants(spId)
-                    AlertDialog(
-                        onDismissRequest = { spotifyVariantOpen = false },
-                        title = { Text(tr("Источник звука (Spotify)")) },
-                        text = {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                if (v == null) {
-                                    Text(tr("Вариант ещё подбирается…"))
-                                } else {
-                                    val sec = (v.durationMs / 1000L).coerceAtLeast(0L)
-                                    val dur = "%d:%02d".format(sec / 60L, sec % 60L)
-                                    val modeText = when {
-                                        v.isManualOverride -> tr("Выбрано вручную")
-                                        v.matchMode == "isrc" -> tr("По ISRC (точное совпадение)")
-                                        v.matchMode == "popular" -> tr("Популярный вариант YouTube")
-                                        v.matchMode == "loose" -> tr("Свободная длительность")
-                                        else -> tr("Точное совпадение")
-                                    }
-                                    Text("${tr("Сервис")}: ${v.source}", style = MaterialTheme.typography.bodyMedium)
-                                    Text("${tr("Вариант")}: ${v.title}", style = MaterialTheme.typography.bodyMedium)
-                                    if (v.artist.isNotBlank()) {
-                                        Text("${tr("Канал / артист")}: ${v.artist}", style = MaterialTheme.typography.bodyMedium)
-                                    }
-                                    Text("${tr("Длительность")}: $dur · $modeText", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
-                                if (alternatives.size > 1) {
-                                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
-                                    Text(
-                                        text = tr("Выбрать другой источник"),
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                    alternatives.forEach { alt ->
-                                        val isCurrent = v?.candidateKey == alt.candidateKey
-                                        val altSec = (alt.durationMs / 1000L).coerceAtLeast(0L)
-                                        val altDur = "%d:%02d".format(altSec / 60L, altSec % 60L)
-                                        Surface(
-                                            onClick = {
-                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                onSelectSpotifyVariant(spId, alt)
-                                                spotifyVariantOpen = false
-                                            },
-                                            shape = RoundedCornerShape(14.dp),
-                                            color = if (isCurrent) MaterialTheme.colorScheme.primaryContainer
-                                            else MaterialTheme.colorScheme.surfaceContainerHigh,
-                                            modifier = Modifier.fillMaxWidth()
-                                        ) {
-                                            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                                                Text(
-                                                    text = "${alt.source} · $altDur" + if (isCurrent) " · " + tr("активен") else "",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = if (isCurrent) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.primary
-                                                )
-                                                Text(
-                                                    text = alt.title + (alt.artist.takeIf { it.isNotBlank() }?.let { " — $it" }.orEmpty()),
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        },
-                        dismissButton = {
-                            TextButton(onClick = {
-                                spotifyVariantOpen = false
-                                runCatching {
-                                    val intent = android.content.Intent(
-                                        android.content.Intent.ACTION_VIEW,
-                                        android.net.Uri.parse("https://open.spotify.com/track/$spId")
-                                    )
-                                    context.startActivity(intent)
-                                }
-                            }) {
-                                Text(tr("Открыть в Spotify"))
-                            }
-                        },
-                        confirmButton = {
-                            TextButton(onClick = { spotifyVariantOpen = false }) {
-                                Text(tr("Понятно"))
-                            }
-                        }
-                    )
-                }
-                LocalTogether.current?.let { badge ->
-                    Spacer(modifier = Modifier.width(8.dp))
-                    OnPanelChip(text = badge.label, modifier = Modifier.clip(RoundedCornerShape(12.dp)).clickable(onClick = badge.onClick))
-                }
-                if (trackFx != null) {
-                    Spacer(modifier = Modifier.width(8.dp))
-                    TrackFxButton(fx = trackFx, live = live, color = onPanel, onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        fxOpen = true
-                    })
-                }
-                }
-                if (fxOpen && trackFx != null) {
-                    TrackFxSheet(fx = trackFx, live = live, onChange = onTrackFxChange, onDismiss = { fxOpen = false })
-                }
-                Spacer(modifier = Modifier.height(if (landscape) 8.dp else 12.dp))
-                // A track of Yandex Music or YouTube Music is from an album: its title opens it.
-                val hasAlbum = onAlbumClick != null && !live && !fromPhone &&
-                    (track.urn?.startsWith("yandex:track:") == true || track.youTubeVideoId != null || track.spotifyId != null)
-                PlayerTitle(
-                    title = track.title ?: "Unknown Track",
-                    onClick = if (hasAlbum) {
-                        {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            onAlbumClick?.invoke(track)
-                        }
-                    } else {
-                        null
-                    }
-                )
-                Spacer(modifier = Modifier.height(if (landscape) 6.dp else 10.dp))
-
-                // Every credited artist gets its own tappable chip: a collaboration used to show a
-                // single name with no way to reach anyone else on the track.
-                val credited = remember(track) {
-                    track.artists?.takeIf { it.isNotEmpty() } ?: listOfNotNull(track.user)
-                }
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        .padding(horizontal = 20.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    if (credited.isEmpty()) {
-                        Text(
-                            text = "Unknown Artist",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = onPanel.copy(alpha = 0.8f)
+                    LocalTogether.current?.let { badge ->
+                        TogetherFloatingPill(
+                            label = badge.label,
+                            lightTheme = lightTheme,
+                            swipeProgress = swipeProgress,
+                            onClick = badge.onClick
                         )
                     }
-                    credited.forEach { artist ->
-                        Surface(
-                            onClick = {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                onArtistClick(artist)
-                            },
-                            enabled = !fromPhone,
-                            shape = CircleShape,
-                            color = onPanel.copy(alpha = 0.12f),
-                            contentColor = onPanel
-                        ) {
-                            Text(
-                                text = artist.username ?: "Unknown Artist",
-                                style = MaterialTheme.typography.titleSmall,
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(if (landscape) 6.dp else 14.dp))
-                // A broadcast has no length to seek along: in the bar's place, that it is on air.
-                if (live) {
-                    Column {
-                        LiveMark(color = onPanel)
-                        // Where the seek bar has its times: the panel is as tall on air as off it.
-                        Spacer(
-                            modifier = Modifier.height(
-                                with(LocalDensity.current) { MaterialTheme.typography.labelLarge.lineHeight.toDp() }
-                            )
+                    PlayerIdentityBand(
+                        track = track,
+                        fromPhone = fromPhone,
+                        hasAlbum = hasAlbum,
+                        isFavorite = isFavorite,
+                        onArtistClick = onArtistClick,
+                        onAlbumClick = onAlbumClick,
+                        onFavoriteClick = onFavoriteClick,
+                        onTrackMenuClick = onTrackMenuClick
+                    )
+                    val signalWhisper: @Composable () -> Unit = {
+                        SignalPathWhisper(
+                            track = track,
+                            live = live,
+                            downloaded = downloaded,
+                            enhanced = enhanced,
+                            enhancedSlides = enhancedSlides,
+                            resolvedVariant = resolvedSpotifyVariant,
+                            onClick = onOpenSignalPath
                         )
                     }
-                } else {
-                    PlayerSeekBar(
-                        trackId = track.id,
-                        positionMs = positionMs,
-                        livePosition = livePosition,
+                    if (live) {
+                        LiveSignalRow(color = onPanel, whisper = signalWhisper)
+                    } else {
+                        PlayerWavySeekBar(
+                            trackId = track.id,
+                            positionMs = positionMs,
+                            livePosition = livePosition,
+                            isPlaying = isPlaying,
+                            hidden = false,
+                            durationMs = durationMs,
+                            vibrator = vibrator,
+                            onSeek = onSeek,
+                            centerWhisper = signalWhisper
+                        )
+                    }
+                    ConnectedTransportRow(
                         isPlaying = isPlaying,
-                        durationMs = durationMs,
-                        vibrator = vibrator,
-                        onSeek = onSeek
+                        shuffleEnabled = shuffleEnabled,
+                        repeatMode = repeatMode,
+                        liveChat = liveChat,
+                        lyricsShown = lyricsShown,
+                        lightTheme = lightTheme,
+                        swipeProgress = swipeProgress,
+                        onPrevious = onPrevious,
+                        onTogglePlay = onTogglePlay,
+                        onNext = onNext,
+                        onShuffle = onShuffle,
+                        onDislike = onDislike,
+                        onRepeat = onRepeat,
+                        onToggleChat = onToggleLyrics,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    FloatingCapsuleDock(
+                        nextTrack = nextTrack,
+                        queueSize = activeQueue.size,
+                        live = live,
+                        liveChat = liveChat,
+                        lyricsAvailable = lyricsAvailable,
+                        lyricsShown = lyricsShown,
+                        trackFx = trackFx,
+                        videoAvailable = videoAvailable,
+                        videoActive = videoActive,
+                        lightTheme = lightTheme,
+                        swipeProgress = swipeProgress,
+                        onOpenQueue = onOpenQueue,
+                        onToggleLyrics = onToggleLyrics,
+                        onOpenFx = onOpenFx,
+                        onToggleVideo = onToggleVideo,
+                        onChatCompose = onChatCompose
                     )
                 }
-
-                Spacer(modifier = Modifier.height(if (landscape) 4.dp else 10.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    PanelIconButton(
-                        icon = if (isFavorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-                        contentDescription = if (isFavorite) tr("Убрать из любимых") else tr("В любимые"),
-                        onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            onFavoriteClick()
-                        },
-                        selected = isFavorite,
-                        size = 48.dp
-                    )
-                    PanelIconButton(
-                        icon = Icons.Rounded.SkipPrevious,
-                        contentDescription = tr("Предыдущий трек"),
-                        onClick = onPrevious,
-                        size = 68.dp,
-                        iconSize = 32.dp
-                    )
-                    PanelPlayButton(isPlaying = isPlaying, onClick = onTogglePlay)
-                    PanelIconButton(
-                        icon = Icons.Rounded.SkipNext,
-                        contentDescription = tr("Следующий трек"),
-                        onClick = onNext,
-                        size = 68.dp,
-                        iconSize = 32.dp
-                    )
-                    if (onDislike != null) {
-                        PanelIconButton(
-                            icon = Icons.Rounded.HeartBroken,
-                            contentDescription = tr("Не нравится"),
-                            onClick = {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                onDislike()
-                            },
-                            size = 48.dp
-                        )
-                    } else {
-                        PanelIconButton(
-                            icon = Icons.Rounded.Shuffle,
-                            contentDescription = if (shuffleEnabled) tr("Перемешивание включено") else tr("Перемешать"),
-                            onClick = {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                onShuffle()
-                            },
-                            selected = shuffleEnabled,
-                            size = 48.dp
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(if (landscape) 10.dp else 18.dp))
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    val currentIndex = activeQueue.indexOfFirst { it.id == track.id }
-                    val nextTrack = if (currentIndex >= 0) activeQueue.getOrNull(currentIndex + 1) else null
-                    if (liveChat != null && lyricsShown) {
-                        ChatComposerButton(chat = liveChat, onCompose = onChatCompose, modifier = Modifier.weight(1f))
-                    } else {
-                        QueuePeek(
-                            nextTrack = nextTrack,
-                            queueSize = activeQueue.size,
-                            chat = false,
-                            // A broadcast's chat has a button of its own, beside this.
-                            lyricsAvailable = lyricsAvailable && liveChat == null,
-                            lyricsShown = lyricsShown,
-                            onToggleLyrics = onToggleLyrics,
-                            onClick = onOpenQueue,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                    // A broadcast doesn't repeat: in the repeat button's place, its chat.
-                    if (liveChat != null) PanelIconButton(
-                        icon = Icons.Rounded.Forum,
-                        contentDescription = if (lyricsShown) tr("Скрыть чат") else tr("Чат трансляции"),
-                        onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            onToggleLyrics()
-                        },
-                        selected = lyricsShown,
-                        size = 64.dp
-                    ) else PanelIconButton(
-                        icon = if (repeatMode == Player.REPEAT_MODE_ONE) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat,
-                        contentDescription = when (repeatMode) {
-                            Player.REPEAT_MODE_ONE -> tr("Повтор трека")
-                            Player.REPEAT_MODE_ALL -> tr("Повтор очереди")
-                            else -> tr("Повтор выключен")
-                        },
-                        onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            onRepeat()
-                        },
-                        selected = repeatMode != Player.REPEAT_MODE_OFF,
-                        size = 64.dp
-                    )
-                }
-            }
             }
         }
     }
@@ -12628,10 +12927,11 @@ private fun WholeTitle(title: String, width: Int, onDismiss: () -> Unit) {
         onDismissRequest = onDismiss,
         properties = androidx.compose.ui.window.PopupProperties(focusable = true)
     ) {
+        val light = isLightTheme()
         Surface(
             onClick = onDismiss,
             shape = RoundedCornerShape(24.dp),
-            color = PanelColors.container,
+            color = PanelColors.container.copy(alpha = if (light) 0.96f else 0.92f),
             contentColor = PanelColors.content,
             shadowElevation = 8.dp,
             modifier = Modifier
@@ -12797,36 +13097,788 @@ private fun BoxScope.LandscapeControls(
 private const val LANDSCAPE_CONTROLS_HIDE_MS = 3_000L
 
 /**
- * The button for a track's effects, across from where it is from: lit while it has any. The same
- * pill as the chip saying where the track is from — its shape, its size, its lettering.
+ * Luminous borderless frosted glass for player floating controls (Prev/Next caps, paused Play
+ * pill, active flank toggles, Capsule Dock, micro-toast). Zero 1dp decorative borders and zero
+ * extra BlurEffect passes: over cover/16:9 glow, VideoBackdrop is already blurred; over 9:16
+ * videoshots, a single shared FrostedVideoBackdrop blurs the lower area once per frame.
+ */
+private fun Modifier.playerLuminousGlass(
+    shape: Shape,
+    panel: Color,
+    lightTheme: Boolean,
+    swipeProgress: () -> Float = { 0f },
+    baseAlphaDark: Float = 0.40f,
+    baseAlphaLight: Float = 0.66f,
+    firmAlphaDark: Float = 0.78f,
+    firmAlphaLight: Float = 0.88f
+): Modifier = this
+    .clip(shape)
+    .drawBehind {
+        val swipe = swipeProgress().coerceIn(0f, 1f)
+        val base = if (lightTheme) baseAlphaLight else baseAlphaDark
+        val firm = if (lightTheme) firmAlphaLight else firmAlphaDark
+        drawRect(panel.copy(alpha = base + (firm - base) * swipe))
+        drawRect(
+            brush = Brush.verticalGradient(
+                0f to Color.White.copy(alpha = if (lightTheme) 0.44f else 0.15f),
+                1f to Color.White.copy(alpha = if (lightTheme) 0.10f else 0.02f)
+            )
+        )
+    }
+
+/** Compact borderless Listen Together pill floating directly above the identity band when active. */
+@Composable
+private fun TogetherFloatingPill(
+    label: String,
+    lightTheme: Boolean,
+    swipeProgress: () -> Float,
+    onClick: () -> Unit
+) {
+    val onPanel = PanelColors.content
+    val panel = PanelColors.container
+    val haptic = LocalHapticFeedback.current
+    Row(
+        modifier = Modifier
+            .playerLuminousGlass(
+                shape = CircleShape,
+                panel = panel,
+                lightTheme = lightTheme,
+                swipeProgress = swipeProgress,
+                baseAlphaDark = 0.44f,
+                baseAlphaLight = 0.72f
+            )
+            .clickable {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                onClick()
+            }
+            .padding(start = 10.dp, end = 8.dp, top = 5.dp, bottom = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Groups,
+            contentDescription = null,
+            tint = PanelColors.accent,
+            modifier = Modifier.size(15.dp)
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.Bold,
+            color = onPanel,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Icon(
+            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+            contentDescription = null,
+            tint = onPanel.copy(alpha = 0.62f),
+            modifier = Modifier.size(15.dp)
+        )
+    }
+}
+
+/**
+ * Unboxed editorial identity band in the lower thumb zone:
+ * left holds fixed-height [PlayerTitle] (with [WholeTitle] popup and zero hidden album conflict)
+ * above crisp inline navigable Artist links + explicit Album link; right holds unboxed 44dp Heart
+ * and visible 44dp `•••` Track Menu.
  */
 @Composable
-private fun TrackFxButton(fx: com.example.myapplication.data.TrackFx, live: Boolean, color: Color, onClick: () -> Unit) {
-    // A broadcast's speed isn't changed: only its reverb counts.
-    val speed = if (live) 1f else fx.speed
-    val active = speed != 1f || fx.reverb > 0 || fx.volume != 100
-    val content = if (active) PanelColors.onAccent else color
-    Surface(
-        onClick = onClick,
-        shape = RoundedCornerShape(12.dp),
-        color = if (active) PanelColors.accent else color.copy(alpha = 0.12f),
-        contentColor = content
+private fun PlayerIdentityBand(
+    track: SoundCloudTrack,
+    fromPhone: Boolean,
+    hasAlbum: Boolean,
+    isFavorite: Boolean,
+    onArtistClick: (SoundCloudUser) -> Unit,
+    onAlbumClick: ((SoundCloudTrack) -> Unit)?,
+    onFavoriteClick: () -> Unit,
+    onTrackMenuClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val haptic = LocalHapticFeedback.current
+    val onPanel = PanelColors.content
+    val credited = remember(track) {
+        track.artists?.takeIf { it.isNotEmpty() } ?: listOfNotNull(track.user)
+    }
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            PlayerTitle(
+                title = track.title ?: "Unknown Track",
+                onClick = null
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                if (credited.isEmpty()) {
+                    Text(
+                        text = "Unknown Artist",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = onPanel.copy(alpha = 0.78f),
+                        maxLines = 1
+                    )
+                }
+                credited.forEachIndexed { index, artist ->
+                    if (index > 0) {
+                        Text(
+                            text = "·",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = onPanel.copy(alpha = 0.45f),
+                            modifier = Modifier.padding(horizontal = 2.dp)
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .heightIn(min = 30.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .then(
+                                if (!fromPhone) {
+                                    Modifier.clickable {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        onArtistClick(artist)
+                                    }
+                                } else {
+                                    Modifier
+                                }
+                            )
+                            .padding(horizontal = 3.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = artist.username ?: "Unknown Artist",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = onPanel.copy(alpha = 0.86f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (!fromPhone) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                contentDescription = null,
+                                tint = onPanel.copy(alpha = 0.56f),
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+                if (hasAlbum && onAlbumClick != null) {
+                    Text(
+                        text = "·",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = onPanel.copy(alpha = 0.45f),
+                        modifier = Modifier.padding(horizontal = 2.dp)
+                    )
+                    Row(
+                        modifier = Modifier
+                            .heightIn(min = 30.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onAlbumClick(track)
+                            }
+                            .padding(horizontal = 4.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Album,
+                            contentDescription = null,
+                            tint = onPanel.copy(alpha = 0.78f),
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = tr("Альбом"),
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = onPanel.copy(alpha = 0.86f),
+                            maxLines = 1
+                        )
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = onPanel.copy(alpha = 0.56f),
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(0.dp)
+        ) {
+            val heartScale = animateFloatAsState(
+                targetValue = if (isFavorite) 1.12f else 1f,
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioMediumBouncy,
+                    stiffness = Spring.StiffnessMediumLow
+                ),
+                label = "playerHeartScale"
+            )
+            val heartTint by animateColorAsState(
+                targetValue = if (isFavorite) PanelColors.accent else onPanel.copy(alpha = 0.88f),
+                animationSpec = tween(260),
+                label = "playerHeartTint"
+            )
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .clickable(
+                        role = Role.Button,
+                        onClick = onFavoriteClick
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = if (isFavorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                    contentDescription = if (isFavorite) tr("Убрать из любимых") else tr("В любимые"),
+                    tint = heartTint,
+                    modifier = Modifier
+                        .size(23.dp)
+                        .graphicsLayer {
+                            val s = heartScale.value
+                            scaleX = s
+                            scaleY = s
+                        }
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .clickable(
+                        role = Role.Button,
+                        onClick = onTrackMenuClick
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.MoreHoriz,
+                    contentDescription = tr("Меню трека"),
+                    tint = onPanel.copy(alpha = 0.88f),
+                    modifier = Modifier.size(24.dp)
+                )
+            }
+        }
+    }
+}
+
+private fun shortSourceName(source: String): String {
+    val low = source.lowercase()
+    return when {
+        "youtube" in low -> "YouTube"
+        "яндекс" in low || "yandex" in low -> tr("Яндекс")
+        "soundcloud" in low -> "SoundCloud"
+        else -> source
+    }
+}
+
+private fun signalSourceDotColor(
+    track: SoundCloudTrack,
+    live: Boolean,
+    resolvedSource: String?,
+    fallback: Color
+): Color {
+    if (live) return Color(0xFFFF3B30)
+    val label = (resolvedSource ?: "").lowercase()
+    return when {
+        "youtube" in label -> Color(0xFFFF4E45)
+        "яндекс" in label || "yandex" in label -> Color(0xFFF7C92A)
+        "soundcloud" in label -> Color(0xFFFF6D2E)
+        track.spotifyId != null -> Color(0xFF1ED760)
+        track.urn?.startsWith("yandex:") == true -> Color(0xFFF7C92A)
+        track.youTubeVideoId != null -> Color(0xFFFF4E45)
+        track.urn?.startsWith("local:") == true -> fallback
+        else -> Color(0xFFFF6D2E)
+    }
+}
+
+/**
+ * Quiet centered Signal Path Whisper directly between timestamps:
+ * reveals actual audio provenance (`Spotify → YouTube [OnPhone] [+AI] ›`) and opens [SignalPathSheet].
+ */
+@Composable
+private fun SignalPathWhisper(
+    track: SoundCloudTrack,
+    live: Boolean,
+    downloaded: Boolean,
+    enhanced: Boolean,
+    enhancedSlides: Boolean,
+    resolvedVariant: com.example.myapplication.data.SpotifyAudio.ResolvedVariant?,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val onPanel = PanelColors.content
+    val dotColor = signalSourceDotColor(track, live, resolvedVariant?.source, PanelColors.accent)
+    val label = when {
+        track.spotifyId != null && resolvedVariant != null -> "Spotify → ${shortSourceName(resolvedVariant.source)}"
+        track.spotifyId != null -> "Spotify"
+        else -> trackServiceName(track)
+    }
+    Row(
+        modifier = modifier
+            .clip(CircleShape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .background(dotColor, CircleShape)
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.SemiBold
+            ),
+            color = onPanel.copy(alpha = 0.80f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false)
+        )
+        if (downloaded) {
+            Icon(
+                imageVector = ServiceIcons.OnPhone,
+                contentDescription = tr("Скачан"),
+                tint = onPanel.copy(alpha = 0.80f),
+                modifier = Modifier.size(13.dp)
+            )
+        }
+        var shownAi by remember { mutableStateOf(enhanced) }
+        if (enhanced) shownAi = true
+        AnimatedVisibility(
+            visible = enhanced,
+            enter = if (enhancedSlides) {
+                expandHorizontally(
+                    spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessLow)
+                ) + fadeIn()
+            } else {
+                EnterTransition.None
+            },
+            exit = shrinkHorizontally() + fadeOut()
+        ) {
+            Text(
+                text = if (shownAi) "· +AI" else "",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold
+                ),
+                color = onPanel.copy(alpha = 0.82f),
+                maxLines = 1,
+                modifier = Modifier.semantics { contentDescription = tr("Улучшено моделью") }
+            )
+        }
+        Icon(
+            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+            contentDescription = null,
+            tint = onPanel.copy(alpha = 0.52f),
+            modifier = Modifier.size(14.dp)
+        )
+    }
+}
+
+/** Live broadcast row matching the wavy scrubber height cleanly, with Signal Path whisper. */
+@Composable
+private fun LiveSignalRow(
+    color: Color,
+    whisper: @Composable () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(58.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp)
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Icon(Icons.Rounded.Tune, contentDescription = null, modifier = Modifier.size(PanelChipIconSize))
-            Kicker(
-                text = when {
-                    speed != 1f -> "%.2f×".format(speed)
-                    fx.volume != 100 -> "${fx.volume}%"
-                    fx.reverb > 0 -> tr("Реверб")
-                    else -> tr("Эффекты")
-                },
-                color = content
+            Box(
+                modifier = Modifier
+                    .size(10.dp)
+                    .background(Color(0xFFFF3B30), CircleShape)
             )
+            Text(
+                text = tr("В эфире"),
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold,
+                color = color
+            )
+        }
+        whisper()
+    }
+}
+
+private fun formatTrackFxBrief(fx: com.example.myapplication.data.TrackFx, live: Boolean): String? {
+    val speed = if (live) 1f else fx.speed
+    return when {
+        speed != 1f -> "${"%.2f".format(speed).trimEnd('0').trimEnd('.')}×"
+        fx.volume != 100 -> "${fx.volume}%"
+        fx.reverb > 0 -> tr("Реверб")
+        else -> null
+    }
+}
+
+/**
+ * Signal Path bottom sheet ("Путь звука и источник"): replaces the generic AlertDialog with a
+ * borderless cover-themed ModalBottomSheet showing catalog & match mode, 1-tap alternative
+ * Spotify source switcher, Track FX & +AI status, downloaded state, and "Открыть в Spotify".
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SignalPathSheet(
+    track: SoundCloudTrack,
+    live: Boolean,
+    downloaded: Boolean,
+    enhanced: Boolean,
+    trackFx: com.example.myapplication.data.TrackFx?,
+    resolvedVariant: com.example.myapplication.data.SpotifyAudio.ResolvedVariant?,
+    onSelectSpotifyVariant: (String, com.example.myapplication.data.SpotifyAudio.ResolvedVariant) -> Unit,
+    onOpenTrackFx: (() -> Unit)?,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
+    val onPanel = PanelColors.content
+    val accent = PanelColors.accent
+    val spId = track.spotifyId
+    val alternatives = remember(spId, resolvedVariant?.candidateKey) {
+        spId?.let { com.example.myapplication.data.SpotifyAudio.alternativeVariants(it) }.orEmpty()
+    }
+    val tileColor = onPanel.copy(alpha = 0.08f)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp),
+        containerColor = PanelColors.container,
+        contentColor = onPanel,
+        dragHandle = {
+            Box(
+                modifier = Modifier
+                    .padding(top = 12.dp, bottom = 8.dp)
+                    .size(width = 36.dp, height = 4.dp)
+                    .clip(CircleShape)
+                    .background(onPanel.copy(alpha = 0.34f))
+            )
+        }
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 22.dp)
+                .padding(bottom = 26.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Kicker(text = tr("Путь звука"), color = accent)
+                Text(
+                    text = tr("Путь звука и источник"),
+                    style = MaterialTheme.typography.titleLarge,
+                    color = onPanel
+                )
+            }
+
+            // 1. Catalog & Match Mode
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = tileColor,
+                contentColor = onPanel,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Kicker(text = tr("Каталог"), color = onPanel.copy(alpha = 0.62f))
+                        if (downloaded) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = ServiceIcons.OnPhone,
+                                    contentDescription = null,
+                                    tint = accent,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = tr("Скачано на устройство"),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = accent
+                                )
+                            }
+                        }
+                    }
+                    if (spId != null) {
+                        if (resolvedVariant == null) {
+                            Text(
+                                text = "Spotify · ${tr("Вариант ещё подбирается…")}",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = onPanel
+                            )
+                        } else {
+                            val sec = (resolvedVariant.durationMs / 1000L).coerceAtLeast(0L)
+                            val dur = "%d:%02d".format(sec / 60L, sec % 60L)
+                            val modeText = when {
+                                resolvedVariant.isManualOverride -> tr("Выбрано вручную")
+                                resolvedVariant.matchMode == "isrc" -> tr("По ISRC (точное совпадение)")
+                                resolvedVariant.matchMode == "popular" -> tr("Популярный вариант YouTube")
+                                resolvedVariant.matchMode == "loose" -> tr("Свободная длительность")
+                                else -> tr("Точное совпадение")
+                            }
+                            Text(
+                                text = "Spotify → ${resolvedVariant.source}",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = onPanel
+                            )
+                            Text(
+                                text = resolvedVariant.title + (resolvedVariant.artist.takeIf { it.isNotBlank() }?.let { " — $it" }.orEmpty()),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = onPanel.copy(alpha = 0.85f),
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "$dur · $modeText",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = onPanel.copy(alpha = 0.65f)
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = trackServiceName(track),
+                            style = MaterialTheme.typography.titleMedium,
+                            color = onPanel
+                        )
+                        Text(
+                            text = when {
+                                live -> tr("Прямой эфир")
+                                downloaded -> tr("На устройстве")
+                                else -> tr("Онлайн-поток")
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = onPanel.copy(alpha = 0.68f)
+                        )
+                    }
+                }
+            }
+
+            // 2. Active stream + 1-tap alternative Spotify source switcher
+            if (spId != null && alternatives.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Kicker(
+                        text = if (alternatives.size > 1) tr("Выбрать другой источник") else tr("Активный аудиопоток"),
+                        color = onPanel.copy(alpha = 0.62f),
+                        modifier = Modifier.padding(start = 4.dp)
+                    )
+                    alternatives.forEach { alt ->
+                        val isCurrent = resolvedVariant?.candidateKey == alt.candidateKey
+                        val altSec = (alt.durationMs / 1000L).coerceAtLeast(0L)
+                        val altDur = "%d:%02d".format(altSec / 60L, altSec % 60L)
+                        val altDot = signalSourceDotColor(track, live = false, resolvedSource = alt.source, fallback = accent)
+                        Surface(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onSelectSpotifyVariant(spId, alt)
+                            },
+                            shape = RoundedCornerShape(18.dp),
+                            color = if (isCurrent) accent.copy(alpha = 0.16f) else tileColor,
+                            contentColor = onPanel,
+                            border = if (isCurrent) BorderStroke(1.5.dp, accent) else null,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .background(altDot, CircleShape)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "${alt.source} · $altDur",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = onPanel,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = alt.title + (alt.artist.takeIf { it.isNotBlank() }?.let { " — $it" }.orEmpty()),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = onPanel.copy(alpha = 0.72f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (isCurrent) {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = accent,
+                                        contentColor = PanelColors.onAccent
+                                    ) {
+                                        Text(
+                                            text = tr("Активен"),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Track FX & +AI Restore status row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (trackFx != null && onOpenTrackFx != null) {
+                    val fxSummary = formatTrackFxBrief(trackFx, live) ?: tr("Без эффектов")
+                    Surface(
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onOpenTrackFx()
+                        },
+                        shape = RoundedCornerShape(18.dp),
+                        color = if (!trackFx.isDefault) accent.copy(alpha = 0.16f) else tileColor,
+                        contentColor = onPanel,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Tune,
+                                    contentDescription = null,
+                                    tint = if (!trackFx.isDefault) accent else onPanel.copy(alpha = 0.72f),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Kicker(text = tr("Эффекты"), color = onPanel.copy(alpha = 0.62f))
+                            }
+                            Text(
+                                text = fxSummary,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = onPanel,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = tileColor,
+                    contentColor = onPanel,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.AutoAwesome,
+                                contentDescription = null,
+                                tint = onPanel.copy(alpha = if (enhanced) 0.92f else 0.56f),
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Kicker(text = tr("Восстановление +AI"), color = onPanel.copy(alpha = 0.62f))
+                        }
+                        Text(
+                            text = if (enhanced) tr("Активно") else tr("Не активно"),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = onPanel,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            // 4. Open in Spotify action
+            if (spId != null) {
+                Surface(
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onDismiss()
+                        runCatching {
+                            val intent = android.content.Intent(
+                                android.content.Intent.ACTION_VIEW,
+                                android.net.Uri.parse("https://open.spotify.com/track/$spId")
+                            )
+                            context.startActivity(intent)
+                        }
+                    },
+                    shape = RoundedCornerShape(18.dp),
+                    color = onPanel.copy(alpha = 0.11f),
+                    contentColor = onPanel,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 13.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Icon(
+                            imageVector = ServiceIcons.Spotify,
+                            contentDescription = null,
+                            tint = Color(0xFF1ED760),
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = tr("Открыть в Spotify"),
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                            contentDescription = null,
+                            tint = onPanel.copy(alpha = 0.65f),
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -12844,7 +13896,23 @@ private fun TrackFxSheet(
     onChange: (com.example.myapplication.data.TrackFx) -> Unit,
     onDismiss: () -> Unit
 ) {
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+    val onPanel = PanelColors.content
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp),
+        containerColor = PanelColors.container,
+        contentColor = onPanel,
+        dragHandle = {
+            Box(
+                modifier = Modifier
+                    .padding(top = 12.dp, bottom = 8.dp)
+                    .size(width = 36.dp, height = 4.dp)
+                    .clip(CircleShape)
+                    .background(onPanel.copy(alpha = 0.34f))
+            )
+        }
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -12998,120 +14066,257 @@ private fun LiveMark(color: Color) {
 }
 
 /**
- * The player's bar and its times. While the track plays the bar follows the player on every tick
- * (see [rememberPlaybackTick]), set on the slider's own state rather than composed: only the bar
- * is laid out and drawn again, on its own layer. Paused, it keeps to the last sample and to seeks.
- * The times under it change once a second, as they read. Dragged, it is the finger's until let go.
+ * Expressive M3E wavy seek bar + centered Signal Path whisper between timestamps.
+ *
+ * Performance invariant: reads [rememberPlaybackTick] and [livePosition] strictly inside Canvas
+ * draw phase (zero per-frame recomposition, zero Path allocations per frame), and stops ticking
+ * completely when paused, dragging, or [hidden] (0 idle wakeups). Timestamps use [derivedStateOf]
+ * updating at most once per second.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun PlayerSeekBar(
+private fun PlayerWavySeekBar(
     trackId: Long,
     positionMs: () -> Long,
     livePosition: () -> Long,
     isPlaying: Boolean,
+    hidden: Boolean,
     durationMs: Long,
     vibrator: android.os.Vibrator?,
-    onSeek: (Long) -> Unit
+    onSeek: (Long) -> Unit,
+    centerWhisper: @Composable () -> Unit
 ) {
     val onPanel = PanelColors.content
-    val interactionSource = remember { MutableInteractionSource() }
-    val colors = SliderDefaults.colors(
-        thumbColor = PanelColors.accent,
-        activeTrackColor = PanelColors.accent,
-        inactiveTrackColor = onPanel.copy(alpha = 0.18f),
-        activeTickColor = PanelColors.onAccent,
-        inactiveTickColor = PanelColors.accent
-    )
+    val accent = PanelColors.accent
+    val inactiveColor = onPanel.copy(alpha = 0.22f)
+    val density = LocalDensity.current
     val currentDuration by rememberUpdatedState(durationMs)
     val currentOnSeek by rememberUpdatedState(onSeek)
     val currentSampled by rememberUpdatedState(positionMs)
     val currentLive by rememberUpdatedState(livePosition)
+    val currentPlaying by rememberUpdatedState(isPlaying)
     fun ratioOf(ms: Long): Float {
         val duration = currentDuration
-        return if (duration > 0) ms.coerceIn(0L, duration).toFloat() / duration.toFloat() else 0f
+        return if (duration > 0L) ms.coerceIn(0L, duration).toFloat() / duration.toFloat() else 0f
     }
+
     var dragging by remember(trackId) { mutableStateOf(false) }
+    val dragFraction = remember(trackId) { mutableStateOf<Float?>(null) }
     val lastVibrated = remember(trackId) { floatArrayOf(0f) }
-    val state = remember(trackId) { SliderState(value = ratioOf(currentSampled())) }
-    state.onValueChange = { ratio ->
-        dragging = true
-        state.value = ratio
-        if (kotlin.math.abs(ratio - lastVibrated[0]) >= 0.02f) {
-            try {
-                vibrator?.vibrate(android.os.VibrationEffect.createPredefined(android.os.VibrationEffect.EFFECT_TICK))
-            } catch (e: Exception) {
-                // No vibrator, no tick.
-            }
-            lastVibrated[0] = ratio
-        }
+    val trackWidthPx = remember { FloatBox(1f) }
+    val thumbPadPx = with(density) { 4.dp.toPx() }
+    fun fractionAt(x: Float): Float {
+        val usable = (trackWidthPx.value - thumbPadPx * 2f).coerceAtLeast(1f)
+        return ((x - thumbPadPx) / usable).coerceIn(0f, 1f)
     }
-    state.onValueChangeFinished = {
-        currentOnSeek((state.value * currentDuration).toLong())
-        dragging = false
-    }
-    val tick = rememberPlaybackTick(running = isPlaying && !dragging)
-    LaunchedEffect(state, isPlaying, dragging, durationMs) {
-        if (dragging) return@LaunchedEffect
-        if (isPlaying) {
-            snapshotFlow { tick.longValue }.collect { state.value = ratioOf(currentLive()) }
-        } else {
-            snapshotFlow { currentSampled() }.collect { state.value = ratioOf(it) }
+    fun fireSeekTick() {
+        try {
+            vibrator?.vibrate(android.os.VibrationEffect.createPredefined(android.os.VibrationEffect.EFFECT_TICK))
+        } catch (_: Exception) {
+            // No vibrator, no tick.
         }
     }
 
-    Slider(
-        state = state,
-        colors = colors,
-        interactionSource = interactionSource,
-        thumb = { sliderState ->
-            SliderDefaults.Thumb(
-                interactionSource = interactionSource,
-                sliderState = sliderState,
-                colors = colors,
-                thumbSize = DpSize(5.dp, 44.dp)
-            )
-        },
-        track = { sliderState ->
-            SliderDefaults.Track(
-                sliderState = sliderState,
-                trackCornerSize = 8.dp,
-                modifier = Modifier.height(16.dp),
-                colors = colors,
-                thumbTrackGapSize = 6.dp
-            )
-        },
-        modifier = Modifier
-            .fillMaxWidth()
-            .graphicsLayer { }
+    // Stops completely when paused, dragging, or hidden in Cinema / Lyrics sky (0 idle wakeups).
+    val tick = rememberPlaybackTick(running = isPlaying && !dragging && !hidden)
+    // Held as State<Float> and read only inside Canvas draw phase.
+    val waveAmp = animateFloatAsState(
+        targetValue = if (isPlaying && !dragging && !hidden) 1f else 0f,
+        animationSpec = tween(durationMillis = 320),
+        label = "wavySeekAmplitude"
     )
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween
-    ) {
-        // Whole seconds: composed again once a second, not with every sample.
-        val seconds by remember(state) {
-            derivedStateOf {
-                if (dragging) (state.value * currentDuration).toLong() / 1000L else currentSampled() / 1000L
-            }
+    val thumbGrow = animateFloatAsState(
+        targetValue = if (dragging) 1f else 0f,
+        animationSpec = spring(dampingRatio = 0.7f, stiffness = Spring.StiffnessMediumLow),
+        label = "wavySeekThumbGrow"
+    )
+    val wavePath = remember { Path() }
+    val waveClock = remember(trackId) {
+        object {
+            var lastNanos = 0L
+            var phase = 0f
         }
-        Text(
-            formatDuration(seconds * 1000L),
-            style = MaterialTheme.typography.labelLarge,
-            color = onPanel.copy(alpha = 0.85f)
-        )
-        Text(
-            formatDuration(durationMs),
-            style = MaterialTheme.typography.labelLarge,
-            color = onPanel.copy(alpha = 0.85f)
-        )
+    }
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(32.dp)
+                .onSizeChanged { trackWidthPx.value = it.width.toFloat().coerceAtLeast(1f) }
+                .semantics {
+                    val f = dragFraction.value ?: ratioOf(currentSampled())
+                    progressBarRangeInfo = ProgressBarRangeInfo(f, 0f..1f)
+                }
+                .pointerInput(trackId) {
+                    detectTapGestures { offset ->
+                        if (currentDuration <= 0L) return@detectTapGestures
+                        val ratio = fractionAt(offset.x)
+                        fireSeekTick()
+                        currentOnSeek((ratio * currentDuration).toLong())
+                    }
+                }
+                .pointerInput(trackId) {
+                    detectHorizontalDragGestures(
+                        onDragStart = { offset ->
+                            if (currentDuration <= 0L) return@detectHorizontalDragGestures
+                            dragging = true
+                            val ratio = fractionAt(offset.x)
+                            dragFraction.value = ratio
+                            lastVibrated[0] = ratio
+                        },
+                        onHorizontalDrag = { change, _ ->
+                            if (!dragging || currentDuration <= 0L) return@detectHorizontalDragGestures
+                            change.consume()
+                            val ratio = fractionAt(change.position.x)
+                            dragFraction.value = ratio
+                            if (kotlin.math.abs(ratio - lastVibrated[0]) >= 0.02f) {
+                                fireSeekTick()
+                                lastVibrated[0] = ratio
+                            }
+                        },
+                        onDragEnd = {
+                            if (!dragging) return@detectHorizontalDragGestures
+                            val finalRatio = dragFraction.value
+                            if (finalRatio != null && currentDuration > 0L) {
+                                currentOnSeek((finalRatio * currentDuration).toLong())
+                            }
+                            dragging = false
+                            dragFraction.value = null
+                        },
+                        onDragCancel = {
+                            dragging = false
+                            dragFraction.value = null
+                        }
+                    )
+                }
+        ) {
+            val nowNanos = tick.longValue
+            if (currentPlaying && !dragging && nowNanos > 0L) {
+                val prev = waveClock.lastNanos
+                if (prev > 0L) {
+                    val dtSec = ((nowNanos - prev).coerceIn(0L, 100_000_000L)) / 1_000_000_000f
+                    waveClock.phase = (waveClock.phase + dtSec * 4.2f) % (2f * Math.PI.toFloat())
+                }
+                waveClock.lastNanos = nowNanos
+            } else if (!currentPlaying || dragging) {
+                waveClock.lastNanos = 0L
+            }
+
+            val ratio = (dragFraction.value ?: if (currentPlaying) ratioOf(currentLive()) else ratioOf(currentSampled()))
+                .coerceIn(0f, 1f)
+            val centerY = size.height / 2f
+            val startX = thumbPadPx
+            val endX = (size.width - thumbPadPx).coerceAtLeast(startX + 1f)
+            val thumbX = startX + (endX - startX) * ratio
+            val strokePx = 4.dp.toPx()
+            val gapPx = 6.dp.toPx()
+
+            // Inactive track + M3E right stop dot
+            val restStart = (thumbX + gapPx).coerceAtMost(endX)
+            if (endX > restStart + 1f) {
+                drawLine(
+                    color = inactiveColor,
+                    start = Offset(restStart, centerY),
+                    end = Offset(endX, centerY),
+                    strokeWidth = strokePx,
+                    cap = StrokeCap.Round
+                )
+                if (endX - restStart > 10.dp.toPx()) {
+                    drawCircle(
+                        color = accent.copy(alpha = 0.72f),
+                        radius = 2.dp.toPx(),
+                        center = Offset(endX, centerY)
+                    )
+                }
+            }
+
+            // Active track: expressive sine wave while playing, smoothly flat when paused/dragging
+            val activeEnd = (thumbX - gapPx).coerceAtLeast(startX)
+            if (activeEnd > startX + 1f) {
+                val ampPx = 3.dp.toPx() * waveAmp.value.coerceIn(0f, 1f)
+                if (ampPx < 0.15f) {
+                    drawLine(
+                        color = accent,
+                        start = Offset(startX, centerY),
+                        end = Offset(activeEnd, centerY),
+                        strokeWidth = strokePx,
+                        cap = StrokeCap.Round
+                    )
+                } else {
+                    val wavelengthPx = 28.dp.toPx()
+                    val omega = (2.0 * Math.PI / wavelengthPx).toFloat()
+                    val stepPx = 3.dp.toPx().coerceAtLeast(2f)
+                    val taperSpan = 10.dp.toPx()
+                    val span = activeEnd - startX
+                    wavePath.rewind()
+                    wavePath.moveTo(startX, centerY)
+                    var x = startX + stepPx
+                    while (x < activeEnd) {
+                        val edgeIn = ((x - startX) / taperSpan).coerceIn(0f, 1f)
+                        val edgeOut = ((activeEnd - x) / taperSpan).coerceIn(0f, 1f)
+                        val taper = min(edgeIn, edgeOut) * (span / (taperSpan * 1.5f)).coerceIn(0f, 1f)
+                        val y = centerY + sin(x * omega - waveClock.phase) * ampPx * taper
+                        wavePath.lineTo(x, y)
+                        x += stepPx
+                    }
+                    wavePath.lineTo(activeEnd, centerY)
+                    drawPath(
+                        path = wavePath,
+                        color = accent,
+                        style = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                    )
+                }
+            }
+
+            // Crisp vertical pill thumb
+            val thumbW = 4.5.dp.toPx()
+            val thumbH = (22.dp + 5.dp * thumbGrow.value).toPx()
+            drawRoundRect(
+                color = accent,
+                topLeft = Offset(thumbX - thumbW / 2f, centerY - thumbH / 2f),
+                size = Size(thumbW, thumbH),
+                cornerRadius = CornerRadius(thumbW / 2f, thumbW / 2f)
+            )
+        }
+
+        Spacer(modifier = Modifier.height(2.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            // Whole seconds: recomposes at most once per second, never per tick.
+            val seconds by remember(trackId) {
+                derivedStateOf {
+                    val d = dragFraction.value
+                    if (d != null) (d * currentDuration).toLong() / 1000L else currentSampled() / 1000L
+                }
+            }
+            Text(
+                text = formatDuration(seconds * 1000L),
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = onPanel.copy(alpha = 0.72f)
+            )
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(horizontal = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                centerWhisper()
+            }
+            Text(
+                text = formatDuration(durationMs),
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = onPanel.copy(alpha = 0.72f)
+            )
+        }
     }
 }
 
 /**
- * Colours of a play/pause toggle on a panel. It switches on like the other panel toggles:
- * accent fill while the track plays, a quiet tonal fill with an accent glyph while it is
- * paused — a paused player used to show the same lit-up button and looked as if it played.
+ * Colours of a play/pause toggle on a panel. Kept intact for MiniPlayer and collection panels.
  */
 @Composable
 private fun playToggleColors(isPlaying: Boolean): Pair<Color, Color> {
@@ -13128,122 +14333,772 @@ private fun playToggleColors(isPlaying: Boolean): Pair<Color, Color> {
     return container to content
 }
 
-/** Big play/pause on the panel: squarer and lit while playing, round and tonal while paused. */
+/**
+ * Hero M3 Expressive Connected Transport Row:
+ * symmetrical 44dp unboxed flanks (Shuffle/Dislike on left, Repeat/LiveChat on right) surrounding
+ * the 3-part fused Connected Transport Group (`Prev 66dp | Play/Pause 92dp | Next 66dp` × `70dp`,
+ * `4dp` gap, luminous borderless frosted glass caps & spring-morphing center hero).
+ */
 @Composable
-private fun PanelPlayButton(isPlaying: Boolean, onClick: () -> Unit) {
+private fun ConnectedTransportRow(
+    isPlaying: Boolean,
+    shuffleEnabled: Boolean,
+    repeatMode: Int,
+    liveChat: com.example.myapplication.data.YouTubeLiveChat?,
+    lyricsShown: Boolean,
+    lightTheme: Boolean,
+    swipeProgress: () -> Float,
+    onPrevious: () -> Unit,
+    onTogglePlay: () -> Unit,
+    onNext: () -> Unit,
+    onShuffle: () -> Unit,
+    onDislike: (() -> Unit)?,
+    onRepeat: () -> Unit,
+    onToggleChat: () -> Unit,
+    modifier: Modifier = Modifier
+) {
     val haptic = LocalHapticFeedback.current
-    val corner by animateDpAsState(
-        targetValue = if (isPlaying) 30.dp else 48.dp,
-        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessLow),
-        label = "panelPlayCorner"
+    val onPanel = PanelColors.content
+    val panel = PanelColors.container
+    val accent = PanelColors.accent
+    val onAccent = PanelColors.onAccent
+
+    BoxWithConstraints(modifier = modifier) {
+        val compact = maxWidth < 332.dp
+        val sideW = if (compact) 58.dp else 66.dp
+        val centerW = if (compact) 84.dp else 92.dp
+        val groupH = 70.dp
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            // Left flank: My Wave Dislike or Shuffle
+            if (onDislike != null) {
+                FlankToggleButton(
+                    icon = Icons.Rounded.HeartBroken,
+                    contentDescription = tr("Не нравится"),
+                    selected = false,
+                    lightTheme = lightTheme,
+                    swipeProgress = swipeProgress,
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onDislike()
+                    }
+                )
+            } else {
+                FlankToggleButton(
+                    icon = Icons.Rounded.Shuffle,
+                    contentDescription = if (shuffleEnabled) tr("Перемешивание включено") else tr("Перемешать"),
+                    selected = shuffleEnabled,
+                    lightTheme = lightTheme,
+                    swipeProgress = swipeProgress,
+                    onClick = onShuffle
+                )
+            }
+
+            // Center Hero: Connected 3-part Transport Group (Prev | Play/Pause | Next)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                // Prev cap
+                val prevInteraction = remember { MutableInteractionSource() }
+                val prevPressed by prevInteraction.collectIsPressedAsState()
+                val prevInnerCorner by animateDpAsState(
+                    targetValue = if (prevPressed) 22.dp else 13.dp,
+                    animationSpec = spring(dampingRatio = 0.6f, stiffness = Spring.StiffnessMediumLow),
+                    label = "connPrevCorner"
+                )
+                val prevScale = animateFloatAsState(
+                    targetValue = if (prevPressed) 0.95f else 1f,
+                    animationSpec = spring(dampingRatio = 0.6f, stiffness = Spring.StiffnessMediumLow),
+                    label = "connPrevScale"
+                )
+                val prevShape = RoundedCornerShape(
+                    topStart = 35.dp,
+                    bottomStart = 35.dp,
+                    topEnd = prevInnerCorner,
+                    bottomEnd = prevInnerCorner
+                )
+                Box(
+                    modifier = Modifier
+                        .size(width = sideW, height = groupH)
+                        .graphicsLayer {
+                            val s = prevScale.value
+                            scaleX = s
+                            scaleY = s
+                        }
+                        .playerLuminousGlass(
+                            shape = prevShape,
+                            panel = panel,
+                            lightTheme = lightTheme,
+                            swipeProgress = swipeProgress
+                        )
+                        .clickable(
+                            interactionSource = prevInteraction,
+                            indication = androidx.compose.material3.ripple(),
+                            role = Role.Button,
+                            onClick = onPrevious
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.SkipPrevious,
+                        contentDescription = tr("Предыдущий трек"),
+                        tint = onPanel,
+                        modifier = Modifier
+                            .padding(start = 3.dp)
+                            .size(30.dp)
+                    )
+                }
+
+                // Play / Pause center hero
+                val playInteraction = remember { MutableInteractionSource() }
+                val playPressed by playInteraction.collectIsPressedAsState()
+                val playCorner by animateDpAsState(
+                    targetValue = when {
+                        !isPlaying -> 35.dp
+                        playPressed -> 22.dp
+                        else -> 15.dp
+                    },
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioMediumBouncy,
+                        stiffness = Spring.StiffnessLow
+                    ),
+                    label = "connPlayCorner"
+                )
+                val playScale = animateFloatAsState(
+                    targetValue = if (playPressed) 0.94f else 1f,
+                    animationSpec = spring(dampingRatio = 0.6f, stiffness = Spring.StiffnessMediumLow),
+                    label = "connPlayScale"
+                )
+                val accentMix = animateFloatAsState(
+                    targetValue = if (isPlaying) 1f else 0f,
+                    animationSpec = tween(300),
+                    label = "connPlayAccentMix"
+                )
+                val playIconTint by animateColorAsState(
+                    targetValue = if (isPlaying) onAccent else accent,
+                    animationSpec = tween(280),
+                    label = "connPlayIconTint"
+                )
+                val playShape = RoundedCornerShape(playCorner)
+                Box(
+                    modifier = Modifier
+                        .size(width = centerW, height = groupH)
+                        .graphicsLayer {
+                            val s = playScale.value
+                            scaleX = s
+                            scaleY = s
+                        }
+                        .clip(playShape)
+                        .drawBehind {
+                            val mix = accentMix.value.coerceIn(0f, 1f)
+                            val glassAlpha = 1f - mix
+                            if (glassAlpha > 0f) {
+                                val swipe = swipeProgress().coerceIn(0f, 1f)
+                                val base = if (lightTheme) 0.74f else 0.44f
+                                val firm = if (lightTheme) 0.90f else 0.80f
+                                drawRect(panel.copy(alpha = (base + (firm - base) * swipe) * glassAlpha))
+                                drawRect(
+                                    brush = Brush.verticalGradient(
+                                        0f to Color.White.copy(alpha = (if (lightTheme) 0.52f else 0.20f) * glassAlpha),
+                                        1f to Color.White.copy(alpha = (if (lightTheme) 0.14f else 0.04f) * glassAlpha)
+                                    )
+                                )
+                            }
+                            if (mix > 0f) {
+                                drawRect(accent.copy(alpha = mix))
+                            }
+                        }
+                        .clickable(
+                            interactionSource = playInteraction,
+                            indication = androidx.compose.material3.ripple(),
+                            role = Role.Button,
+                            onClick = onTogglePlay
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                        contentDescription = if (isPlaying) tr("Пауза") else tr("Играть"),
+                        tint = playIconTint,
+                        modifier = Modifier.size(if (isPlaying) 34.dp else 38.dp)
+                    )
+                }
+
+                // Next cap
+                val nextInteraction = remember { MutableInteractionSource() }
+                val nextPressed by nextInteraction.collectIsPressedAsState()
+                val nextInnerCorner by animateDpAsState(
+                    targetValue = if (nextPressed) 22.dp else 13.dp,
+                    animationSpec = spring(dampingRatio = 0.6f, stiffness = Spring.StiffnessMediumLow),
+                    label = "connNextCorner"
+                )
+                val nextScale = animateFloatAsState(
+                    targetValue = if (nextPressed) 0.95f else 1f,
+                    animationSpec = spring(dampingRatio = 0.6f, stiffness = Spring.StiffnessMediumLow),
+                    label = "connNextScale"
+                )
+                val nextShape = RoundedCornerShape(
+                    topStart = nextInnerCorner,
+                    bottomStart = nextInnerCorner,
+                    topEnd = 35.dp,
+                    bottomEnd = 35.dp
+                )
+                Box(
+                    modifier = Modifier
+                        .size(width = sideW, height = groupH)
+                        .graphicsLayer {
+                            val s = nextScale.value
+                            scaleX = s
+                            scaleY = s
+                        }
+                        .playerLuminousGlass(
+                            shape = nextShape,
+                            panel = panel,
+                            lightTheme = lightTheme,
+                            swipeProgress = swipeProgress
+                        )
+                        .clickable(
+                            interactionSource = nextInteraction,
+                            indication = androidx.compose.material3.ripple(),
+                            role = Role.Button,
+                            onClick = onNext
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.SkipNext,
+                        contentDescription = tr("Следующий трек"),
+                        tint = onPanel,
+                        modifier = Modifier
+                            .padding(end = 3.dp)
+                            .size(30.dp)
+                    )
+                }
+            }
+
+            // Right flank: Live Chat (on broadcast) or Repeat
+            if (liveChat != null) {
+                FlankToggleButton(
+                    icon = Icons.Rounded.Forum,
+                    contentDescription = if (lyricsShown) tr("Скрыть чат") else tr("Чат трансляции"),
+                    selected = lyricsShown,
+                    lightTheme = lightTheme,
+                    swipeProgress = swipeProgress,
+                    onClick = onToggleChat
+                )
+            } else {
+                FlankToggleButton(
+                    icon = if (repeatMode == Player.REPEAT_MODE_ONE) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat,
+                    contentDescription = when (repeatMode) {
+                        Player.REPEAT_MODE_ONE -> tr("Повтор трека")
+                        Player.REPEAT_MODE_ALL -> tr("Повтор очереди")
+                        else -> tr("Повтор выключен")
+                    },
+                    selected = repeatMode != Player.REPEAT_MODE_OFF,
+                    lightTheme = lightTheme,
+                    swipeProgress = swipeProgress,
+                    onClick = onRepeat
+                )
+            }
+        }
+    }
+}
+
+/** Unboxed 44dp flank toggle that gently illuminates into a soft frosted squircle with accent dot when active. */
+@Composable
+private fun FlankToggleButton(
+    icon: ImageVector,
+    contentDescription: String,
+    selected: Boolean,
+    lightTheme: Boolean,
+    swipeProgress: () -> Float,
+    onClick: () -> Unit
+) {
+    val onPanel = PanelColors.content
+    val panel = PanelColors.container
+    val accent = PanelColors.accent
+    val activeMix = animateFloatAsState(
+        targetValue = if (selected) 1f else 0f,
+        animationSpec = tween(260),
+        label = "flankActiveMix"
     )
-    val (container, content) = playToggleColors(isPlaying)
-    Surface(
-        onClick = {
-            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-            onClick()
-        },
-        modifier = Modifier.size(96.dp),
-        shape = RoundedCornerShape(corner),
-        color = container,
-        contentColor = content
+    val corner by animateDpAsState(
+        targetValue = if (selected) 16.dp else 22.dp,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessLow),
+        label = "flankCorner"
+    )
+    val scale = animateFloatAsState(
+        targetValue = if (selected) 1.04f else 1f,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessLow),
+        label = "flankScale"
+    )
+    val iconTint by animateColorAsState(
+        targetValue = if (selected) accent else onPanel.copy(alpha = 0.78f),
+        animationSpec = tween(260),
+        label = "flankTint"
+    )
+    val shape = RoundedCornerShape(corner)
+    Box(
+        modifier = Modifier
+            .size(44.dp)
+            .graphicsLayer {
+                val s = scale.value
+                scaleX = s
+                scaleY = s
+            }
+            .clip(shape)
+            .drawBehind {
+                val mix = activeMix.value.coerceIn(0f, 1f)
+                if (mix > 0f) {
+                    val swipe = swipeProgress().coerceIn(0f, 1f)
+                    val base = if (lightTheme) 0.72f else 0.44f
+                    val firm = if (lightTheme) 0.88f else 0.76f
+                    drawRect(panel.copy(alpha = (base + (firm - base) * swipe) * mix))
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            0f to Color.White.copy(alpha = (if (lightTheme) 0.44f else 0.16f) * mix),
+                            1f to Color.White.copy(alpha = (if (lightTheme) 0.12f else 0.04f) * mix)
+                        )
+                    )
+                }
+            }
+            .clickable(role = Role.Button, onClick = onClick),
+        contentAlignment = Alignment.Center
     ) {
-        Box(contentAlignment = Alignment.Center) {
-            Icon(
-                imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                contentDescription = if (isPlaying) tr("Пауза") else tr("Играть"),
-                modifier = Modifier.size(44.dp)
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = iconTint,
+            modifier = Modifier.size(22.dp)
+        )
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 5.dp)
+                .size(4.dp)
+                .graphicsLayer {
+                    val m = activeMix.value
+                    alpha = m
+                    scaleX = m
+                    scaleY = m
+                }
+                .background(accent, CircleShape)
+        )
+    }
+}
+
+/**
+ * Single luminous floating frosted glass Capsule Dock (`height = 60.dp`, `CircleShape`, ZERO 1dp borders):
+ * - Left: 40dp next-track cover (`14.dp` radius) + "Далее" kicker + next track title (`onOpenQueue`),
+ *   or embedded [ChatComposerButton] while live stream chat is open.
+ * - Right: 42dp concentric actions — Lyrics toggle, Track FX (expands into accent value pill when active),
+ *   and Video/Cover stage toggle (shown only when a video is available).
+ */
+@Composable
+private fun FloatingCapsuleDock(
+    nextTrack: SoundCloudTrack?,
+    queueSize: Int,
+    live: Boolean,
+    liveChat: com.example.myapplication.data.YouTubeLiveChat?,
+    lyricsAvailable: Boolean,
+    lyricsShown: Boolean,
+    trackFx: com.example.myapplication.data.TrackFx?,
+    videoAvailable: Boolean,
+    videoActive: Boolean,
+    lightTheme: Boolean,
+    swipeProgress: () -> Float,
+    onOpenQueue: () -> Unit,
+    onToggleLyrics: () -> Unit,
+    onOpenFx: () -> Unit,
+    onToggleVideo: () -> Unit,
+    onChatCompose: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val onPanel = PanelColors.content
+    val panel = PanelColors.container
+    val accent = PanelColors.accent
+    val onAccent = PanelColors.onAccent
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(FloatingDockHeight)
+            .playerLuminousGlass(
+                shape = CircleShape,
+                panel = panel,
+                lightTheme = lightTheme,
+                swipeProgress = swipeProgress
             )
+            .padding(horizontal = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        if (liveChat != null && lyricsShown) {
+            ChatComposerButton(
+                chat = liveChat,
+                onCompose = onChatCompose,
+                embedded = true,
+                modifier = Modifier.weight(1f)
+            )
+            Surface(
+                onClick = onToggleLyrics,
+                shape = RoundedCornerShape(16.dp),
+                color = accent,
+                contentColor = onAccent,
+                modifier = Modifier.size(42.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Rounded.Forum,
+                        contentDescription = tr("Скрыть чат"),
+                        modifier = Modifier.size(21.dp)
+                    )
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onOpenQueue)
+                    .padding(end = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (nextTrack != null) {
+                    CoverImage(
+                        url = nextTrack.artworkUrl,
+                        size = 40.dp,
+                        shape = RoundedCornerShape(14.dp)
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(onPanel.copy(alpha = 0.12f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.QueueMusic,
+                            contentDescription = null,
+                            tint = onPanel,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Kicker(
+                        text = if (nextTrack != null) tr("Далее") else tr("Очередь"),
+                        color = onPanel.copy(alpha = 0.66f)
+                    )
+                    Text(
+                        text = nextTrack?.title ?: plural(queueSize, tr("трек"), tr("трека"), tr("треков")),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = onPanel,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                val showLyricsBtn = lyricsAvailable && liveChat == null
+                if (showLyricsBtn) {
+                    CapsuleDockIconButton(
+                        icon = Icons.Rounded.Lyrics,
+                        contentDescription = if (lyricsShown) tr("Скрыть текст") else tr("Текст песни"),
+                        selected = lyricsShown,
+                        onClick = onToggleLyrics
+                    )
+                }
+                if (trackFx != null) {
+                    val activeLabel = formatTrackFxBrief(trackFx, live)
+                    val fxActive = activeLabel != null
+                    val fxBg by animateColorAsState(
+                        targetValue = if (fxActive) accent else Color.Transparent,
+                        animationSpec = tween(250),
+                        label = "dockFxBg"
+                    )
+                    val fxFg by animateColorAsState(
+                        targetValue = if (fxActive) onAccent else onPanel.copy(alpha = 0.88f),
+                        animationSpec = tween(250),
+                        label = "dockFxFg"
+                    )
+                    Box(
+                        modifier = Modifier
+                            .animateContentSize(
+                                animationSpec = spring(
+                                    dampingRatio = Spring.DampingRatioMediumBouncy,
+                                    stiffness = Spring.StiffnessMediumLow
+                                )
+                            )
+                            .height(if (fxActive) 36.dp else 42.dp)
+                            .widthIn(min = 42.dp)
+                            .clip(if (fxActive) CircleShape else RoundedCornerShape(21.dp))
+                            .background(fxBg)
+                            .clickable(role = Role.Button, onClick = onOpenFx)
+                            .padding(horizontal = if (fxActive) 11.dp else 0.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (activeLabel != null) {
+                            Text(
+                                text = activeLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = fxFg,
+                                maxLines = 1
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Tune,
+                                contentDescription = tr("Эффекты трека"),
+                                tint = fxFg,
+                                modifier = Modifier.size(21.dp)
+                            )
+                        }
+                    }
+                }
+                if (videoAvailable) {
+                    CapsuleDockIconButton(
+                        icon = Icons.Rounded.SmartDisplay,
+                        contentDescription = if (videoActive) tr("Показать обложку") else tr("Показать клип"),
+                        selected = videoActive,
+                        onClick = onToggleVideo
+                    )
+                }
+                if (!showLyricsBtn && trackFx == null && !videoAvailable) {
+                    Box(
+                        modifier = Modifier
+                            .size(42.dp)
+                            .clip(CircleShape)
+                            .clickable(onClick = onOpenQueue),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardArrowUp,
+                            contentDescription = tr("Открыть очередь"),
+                            tint = onPanel.copy(alpha = 0.72f),
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CapsuleDockIconButton(
+    icon: ImageVector,
+    contentDescription: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val onPanel = PanelColors.content
+    val bg by animateColorAsState(
+        targetValue = if (selected) PanelColors.accent else Color.Transparent,
+        animationSpec = tween(250),
+        label = "dockBtnBg"
+    )
+    val fg by animateColorAsState(
+        targetValue = if (selected) PanelColors.onAccent else onPanel.copy(alpha = 0.88f),
+        animationSpec = tween(250),
+        label = "dockBtnFg"
+    )
+    val corner by animateDpAsState(
+        targetValue = if (selected) 16.dp else 21.dp,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessLow),
+        label = "dockBtnCorner"
+    )
+    Box(
+        modifier = Modifier
+            .size(42.dp)
+            .clip(RoundedCornerShape(corner))
+            .background(bg)
+            .clickable(role = Role.Button, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = fg,
+            modifier = Modifier.size(21.dp)
+        )
+    }
+}
+
+/**
+ * 2-line floating synced lyrics in the warm light corridor beneath a 16:9 music video.
+ * Keyed strictly by active line index via [derivedStateOf] so it recomposes only when the line
+ * changes (every few seconds), never per playback tick. Tapping opens the full lyrics sky.
+ */
+@Composable
+private fun ClipSyncedSubtitles(
+    lines: List<LyricLine>,
+    positionMs: () -> Long,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val currentIndex by remember(lines, positionMs) {
+        derivedStateOf { lines.indexOfLast { it.timeMs <= positionMs() + 300 } }
+    }
+    val onPanel = PanelColors.content
+    val light = isLightTheme()
+    val shadow = if (light) null else androidx.compose.ui.graphics.Shadow(
+        color = Color.Black.copy(alpha = 0.45f),
+        offset = Offset(0f, 2f),
+        blurRadius = 10f
+    )
+    val displayIndex = currentIndex.coerceAtLeast(0)
+    val activeLine = lines.getOrNull(displayIndex)?.text?.ifBlank { "♪" } ?: return
+    val nextLine = lines.getOrNull(displayIndex + 1)?.text?.takeIf { it.isNotBlank() }
+
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        AnimatedContent(
+            targetState = displayIndex to (activeLine to nextLine),
+            transitionSpec = {
+                fadeIn(tween(240)) togetherWith fadeOut(tween(180))
+            },
+            label = "clipSubtitlesLine"
+        ) { (idx, pair) ->
+            val (lineNow, lineAfter) = pair
+            val intro = currentIndex < 0 && idx == 0
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = lineNow,
+                    style = MaterialTheme.typography.titleSmall.copy(
+                        fontWeight = FontWeight.ExtraBold,
+                        shadow = shadow
+                    ),
+                    color = onPanel.copy(alpha = if (intro) 0.72f else 0.96f),
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (lineAfter != null) {
+                    Text(
+                        text = lineAfter,
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontWeight = FontWeight.SemiBold,
+                            shadow = shadow
+                        ),
+                        color = onPanel.copy(alpha = 0.64f),
+                        textAlign = TextAlign.Center,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
         }
     }
 }
 
 /**
- * "Далее": the next track in the queue; tapping it opens the queue. When the track has synced
- * lyrics, its end holds their switch instead of the arrow.
+ * Delicate 2dp glowing progress thread shown at the bottom in Pure Cinema Focus.
+ * Reads [rememberPlaybackTick] and [livePosition] strictly in draw phase; 0 ticks when inactive/paused.
  */
 @Composable
-private fun QueuePeek(
-    nextTrack: SoundCloudTrack?,
-    queueSize: Int,
-    // A broadcast: the switch is for its chat.
-    chat: Boolean,
-    lyricsAvailable: Boolean,
-    lyricsShown: Boolean,
-    onToggleLyrics: () -> Unit,
-    onClick: () -> Unit,
+private fun CinemaProgressThread(
+    positionMs: () -> Long,
+    livePosition: () -> Long,
+    durationMs: Long,
+    isPlaying: Boolean,
+    active: Boolean,
+    alpha: () -> Float,
+    modifier: Modifier = Modifier
+) {
+    val accent = PanelColors.accent
+    val trackBg = PanelColors.content.copy(alpha = 0.22f)
+    val currentDuration by rememberUpdatedState(durationMs)
+    val currentSampled by rememberUpdatedState(positionMs)
+    val currentLive by rememberUpdatedState(livePosition)
+    val currentPlaying by rememberUpdatedState(isPlaying)
+    val tick = rememberPlaybackTick(running = isPlaying && active)
+
+    Box(
+        modifier = modifier
+            .height(2.dp)
+            .drawBehind {
+                val a = alpha().coerceIn(0f, 1f)
+                if (a <= 0f) return@drawBehind
+                // Subscribe to tick in draw phase when running.
+                if (tick.longValue < 0L) return@drawBehind
+                val dur = currentDuration
+                val pos = if (currentPlaying) currentLive() else currentSampled()
+                val frac = if (dur > 0L) (pos.coerceIn(0L, dur).toFloat() / dur.toFloat()) else 0f
+                val r = size.height / 2f
+                drawRoundRect(
+                    color = trackBg.copy(alpha = trackBg.alpha * a),
+                    cornerRadius = CornerRadius(r, r)
+                )
+                val fillW = (size.width * frac).coerceAtLeast(0f)
+                if (fillW > 0.5f) {
+                    drawRoundRect(
+                        color = accent.copy(alpha = a),
+                        size = Size(fillW, size.height),
+                        cornerRadius = CornerRadius(r, r)
+                    )
+                }
+            }
+    )
+}
+
+/** 1.2s auto-fading borderless frosted micro-toast pill (16:9 Fit <-> Fill, Clip <-> Cover). */
+@Composable
+private fun PlayerMicroToast(
+    text: String?,
+    lightTheme: Boolean,
     modifier: Modifier = Modifier
 ) {
     val onPanel = PanelColors.content
-    Surface(
-        onClick = onClick,
-        modifier = modifier.height(64.dp),
-        shape = RoundedCornerShape(24.dp),
-        color = onPanel.copy(alpha = 0.10f),
-        contentColor = onPanel
+    val panel = PanelColors.container
+    var lastText by remember { mutableStateOf("") }
+    if (text != null) lastText = text
+    AnimatedVisibility(
+        visible = text != null,
+        enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.92f, animationSpec = tween(220)),
+        exit = fadeOut(tween(220)) + scaleOut(targetScale = 0.95f, animationSpec = tween(220)),
+        modifier = modifier
     ) {
-        Row(
-            modifier = Modifier.padding(start = 10.dp, end = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        Box(
+            modifier = Modifier
+                .playerLuminousGlass(
+                    shape = CircleShape,
+                    panel = panel,
+                    lightTheme = lightTheme,
+                    baseAlphaDark = 0.54f,
+                    baseAlphaLight = 0.80f
+                )
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            contentAlignment = Alignment.Center
         ) {
-            if (nextTrack != null) {
-                CoverImage(url = nextTrack.artworkUrl, size = 44.dp, shape = RoundedCornerShape(14.dp))
-            } else {
-                Box(
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(onPanel.copy(alpha = 0.12f)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = null)
-                }
-            }
-            Column(modifier = Modifier.weight(1f)) {
-                Kicker(
-                    text = if (nextTrack != null) tr("Далее") else tr("Очередь"),
-                    color = onPanel.copy(alpha = 0.72f)
-                )
-                Text(
-                    text = nextTrack?.title ?: plural(queueSize, tr("трек"), tr("трека"), tr("треков")),
-                    style = MaterialTheme.typography.titleSmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            if (lyricsAvailable) {
-                val container by animateColorAsState(
-                    targetValue = if (lyricsShown) PanelColors.accent else onPanel.copy(alpha = 0.12f),
-                    animationSpec = tween(250),
-                    label = "lyricsButtonContainer"
-                )
-                val content by animateColorAsState(
-                    targetValue = if (lyricsShown) PanelColors.onAccent else onPanel,
-                    animationSpec = tween(250),
-                    label = "lyricsButtonContent"
-                )
-                Surface(
-                    onClick = onToggleLyrics,
-                    modifier = Modifier.size(44.dp),
-                    shape = RoundedCornerShape(14.dp),
-                    color = container,
-                    contentColor = content
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            if (chat) Icons.Rounded.Forum else Icons.Default.Lyrics,
-                            contentDescription = when {
-                                chat -> if (lyricsShown) tr("Скрыть чат") else tr("Чат трансляции")
-                                else -> if (lyricsShown) tr("Скрыть текст") else tr("Текст песни")
-                            },
-                            modifier = Modifier.size(24.dp)
-                        )
-                    }
-                }
-            } else {
-                Icon(Icons.Default.KeyboardArrowUp, contentDescription = tr("Открыть очередь"))
-            }
+            Text(
+                text = lastText,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Bold,
+                color = onPanel,
+                maxLines = 1
+            )
         }
     }
 }
@@ -13260,7 +15115,11 @@ private fun QueuePeek(
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun LiveChatOverlay(chat: com.example.myapplication.data.YouTubeLiveChat, composing: Boolean = false) {
+private fun LiveChatOverlay(
+    chat: com.example.myapplication.data.YouTubeLiveChat,
+    composing: Boolean = false,
+    bottomClearance: Dp = PlayerPanelOverlap
+) {
     val state = remember(chat) {
         chat.messages
             .map<List<com.example.myapplication.data.LiveChatMessage>, LiveChatState> { LiveChatState.Messages(it) }
@@ -13340,20 +15199,23 @@ private fun LiveChatOverlay(chat: com.example.myapplication.data.YouTubeLiveChat
                         if (!listState.isScrollInProgress) listState.animateScrollToItem(0)
                     }
                 }
+                val effectiveBottom = if (lift > 0.dp) maxOf(bottomClearance, lift) else bottomClearance
+                val effectiveBottomPx = with(density) { effectiveBottom.toPx() }
                 LazyColumn(
                     state = listState,
                     modifier = Modifier
                         .fillMaxSize()
                         // Faded at both ends, as the lyrics are: the top over the status bar's
-                        // way, the bottom just short of the panel, the newest above it clear.
+                        // way, the bottom just short of the dock/composer, the newest above it clear.
                         .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
                         .drawWithContent {
                             drawContent()
                             val h = size.height
-                            val topClear = (anchor - 16.dp).toPx().coerceAtLeast(0f)
-                            val topSolid = topClear + LyricsFade.toPx()
-                            val bottomClear = h - PlayerPanelOverlap.toPx() - liftPx
-                            val bottomSolid = (bottomClear - ChatBottomFade.toPx()).coerceAtLeast(topSolid)
+                            if (h <= 1f) return@drawWithContent
+                            val topClear = (anchor - 16.dp).toPx().coerceIn(0f, h)
+                            val topSolid = (topClear + LyricsFade.toPx()).coerceIn(topClear, h)
+                            val bottomClear = (h - effectiveBottomPx).coerceIn(topSolid, h)
+                            val bottomSolid = (bottomClear - ChatBottomFade.toPx()).coerceIn(topSolid, bottomClear)
                             drawRect(
                                 brush = Brush.verticalGradient(
                                     0f to Color.Transparent,
@@ -13371,7 +15233,7 @@ private fun LiveChatOverlay(chat: com.example.myapplication.data.YouTubeLiveChat
                         start = 24.dp,
                         end = 24.dp,
                         top = anchor,
-                        bottom = PlayerPanelOverlap + ChatBottomFade + lift
+                        bottom = effectiveBottom + ChatBottomFade
                     ),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
@@ -13384,7 +15246,7 @@ private fun LiveChatOverlay(chat: com.example.myapplication.data.YouTubeLiveChat
                     exit = fadeOut() + slideOutVertically { it / 2 },
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
-                        .padding(bottom = PlayerPanelOverlap + 12.dp + lift)
+                        .padding(bottom = effectiveBottom + 12.dp)
                 ) {
                     Surface(
                         onClick = { scope.launch { listState.animateScrollToItem(0) } },
@@ -13470,7 +15332,8 @@ private val ChatBottomFade = 18.dp
 private fun ChatComposerButton(
     chat: com.example.myapplication.data.YouTubeLiveChat,
     onCompose: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    embedded: Boolean = false
 ) {
     val onPanel = PanelColors.content
     val canSend by chat.canSend.collectAsState()
@@ -13512,15 +15375,15 @@ private fun ChatComposerButton(
                 android.widget.Toast.makeText(context, full, android.widget.Toast.LENGTH_LONG).show()
             }
         },
-        modifier = modifier.height(64.dp),
-        shape = RoundedCornerShape(22.dp),
-        color = onPanel.copy(alpha = 0.12f),
+        modifier = modifier.height(if (embedded) 48.dp else 64.dp),
+        shape = if (embedded) CircleShape else RoundedCornerShape(22.dp),
+        color = if (embedded) Color.Transparent else onPanel.copy(alpha = 0.12f),
         contentColor = onPanel
     ) {
         Row(
-            modifier = Modifier.padding(start = 18.dp, end = 18.dp),
+            modifier = Modifier.padding(start = if (embedded) 12.dp else 18.dp, end = if (embedded) 8.dp else 18.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Text(
                 text = reason,
@@ -13683,7 +15546,8 @@ private val ComposerBarHeight = 60.dp
 private fun LyricsOverlay(
     lines: List<LyricLine>,
     positionMs: () -> Long,
-    onSeek: (Long) -> Unit
+    onSeek: (Long) -> Unit,
+    bottomClearance: Dp = PlayerPanelOverlap
 ) {
     val haptic = LocalHapticFeedback.current
     val listState = rememberLazyListState()
@@ -13736,10 +15600,11 @@ private fun LyricsOverlay(
                 .drawWithContent {
                     drawContent()
                     val h = size.height
-                    val topSolid = (anchor - 6.dp).toPx()
-                    val topClear = (topSolid - LyricsFade.toPx()).coerceAtLeast(0f)
-                    val bottomClear = h - PlayerPanelOverlap.toPx()
-                    val bottomSolid = (bottomClear - LyricsFade.toPx()).coerceAtLeast(topSolid)
+                    if (h <= 1f) return@drawWithContent
+                    val topSolid = (anchor - 6.dp).toPx().coerceIn(0f, h)
+                    val topClear = (topSolid - LyricsFade.toPx()).coerceIn(0f, topSolid)
+                    val bottomClear = (h - bottomClearance.toPx()).coerceIn(topSolid, h)
+                    val bottomSolid = (bottomClear - LyricsFade.toPx()).coerceIn(topSolid, bottomClear)
                     drawRect(
                         brush = Brush.verticalGradient(
                             0f to Color.Transparent,
@@ -13757,7 +15622,7 @@ private fun LyricsOverlay(
                 end = LyricsSidePadding,
                 top = anchor,
                 // Enough room below the last line for it, too, to be scrolled up to the anchor.
-                bottom = (maxHeight - anchor - 48.dp).coerceAtLeast(PlayerPanelOverlap + LyricsFade)
+                bottom = (maxHeight - anchor - 48.dp).coerceAtLeast(bottomClearance + LyricsFade)
             ),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {

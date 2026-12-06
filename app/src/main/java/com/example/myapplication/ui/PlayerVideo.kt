@@ -4,10 +4,15 @@ import android.os.SystemClock
 import android.util.Log
 import android.view.TextureView
 import androidx.annotation.OptIn
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.runtime.Composable
@@ -25,6 +30,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -450,9 +456,11 @@ fun VideoSurface(state: PlayerVideoState, modifier: Modifier = Modifier, fit: Bo
 }
 
 /**
- * A music video in the cover's place, from [top] down, cropped at the sides to fill that height,
- * with its own light around it, behind it and up under the status bar — YouTube's "ambient mode".
- * The light is drawn from the video's own layer, so it moves with every frame at no decoding cost.
+ * A music video in the cover's place, between [top] and [bottom], with its own light around it,
+ * behind it and up under the status bar — YouTube's "ambient mode". By default ([fit] = true,
+ * [zoomed] = false), widescreen 16:9 clips display whole and uncropped at full width with
+ * [VIDEO_EDGE_FADE] top/bottom dissolve into the live backdrop glow; double-tapping toggles
+ * [zoomed] to spring into a taller ~4:5 cinema fill frame.
  */
 @Composable
 fun AmbientVideo(
@@ -466,11 +474,42 @@ fun AmbientVideo(
     overBackdrop: Boolean = false,
     // How much the video's top and bottom dissolve, 1 fully: they fade into its glow, and while
     // the glow is out (the video swiped aside) they are drawn whole, not fading into black.
-    edgeFade: () -> Float = { 1f }
+    edgeFade: () -> Float = { 1f },
+    // True: preserve full uncropped 16:9 frame; false: fill the available vertical bounds.
+    fit: Boolean = true,
+    // True: spring-zoom a 16:9 clip into a taller ~4:5 cinema fill frame.
+    zoomed: Boolean = false
 ) {
-    val topPx = with(LocalDensity.current) { top.toPx() }
-    val bottomPx = with(LocalDensity.current) { bottom.toPx() }
-    Box(modifier = modifier.graphicsLayer { this.alpha = alpha }) {
+    val density = LocalDensity.current
+    val topPx = with(density) { top.toPx() }
+    val bottomPx = with(density) { bottom.toPx() }
+    val edgeFadePx = with(density) { VIDEO_EDGE_FADE.toPx() }
+    BoxWithConstraints(modifier = modifier.graphicsLayer { this.alpha = alpha }) {
+        val availableHeight = (maxHeight - top - bottom).coerceAtLeast(96.dp)
+        val naturalAspect = if (state.size.width > 0 && state.size.height > 0) {
+            (state.size.width.toFloat() / state.size.height.toFloat()).coerceIn(1.25f, 2.4f)
+        } else {
+            16f / 9f
+        }
+        val uncroppedHeight = (maxWidth / naturalAspect).coerceAtMost(availableHeight)
+        val fillHeight = minOf(availableHeight, maxWidth * 0.80f).coerceAtLeast(uncroppedHeight)
+        val targetHeight = when {
+            zoomed -> fillHeight
+            fit -> uncroppedHeight
+            else -> availableHeight
+        }
+        val frameHeight by animateDpAsState(
+            targetValue = targetHeight,
+            animationSpec = spring(
+                dampingRatio = Spring.DampingRatioLowBouncy,
+                stiffness = Spring.StiffnessMediumLow
+            ),
+            label = "ambientVideoHeight"
+        )
+        val topPad = top + ((availableHeight - frameHeight) / 2).coerceAtLeast(0.dp)
+        // Keep fit continuous throughout the zoom spring so no black letterbox bars flash while shrinking.
+        val surfaceFit = fit && !zoomed && frameHeight <= uncroppedHeight + 1.dp
+
         // Darkness to glow in: the cover goes out as the video comes in.
         if (!overBackdrop) Box(
             modifier = Modifier
@@ -480,26 +519,29 @@ fun AmbientVideo(
                     show(layer, Offset(0f, topPx), Rect(0f, topPx, size.width, size.height - bottomPx))
                 }
         )
-        val topFadePx = with(LocalDensity.current) { VIDEO_EDGE_FADE.toPx() }
-        val bottomFadePx = topFadePx
         VideoSurface(
             state = state,
+            fit = surfaceFit,
             modifier = Modifier
-                .matchParentSize()
-                .padding(top = top, bottom = bottom)
+                .align(Alignment.TopCenter)
+                .padding(top = topPad)
+                .fillMaxWidth()
+                .height(frameHeight)
                 // The video's edges dissolve into its glow instead of ending on a line. The
                 // layer the glow is drawn from is recorded inside, whole.
                 .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
                 .drawWithContent {
                     drawContent()
                     val fade = edgeFade().coerceIn(0f, 1f)
-                    if (fade > 0f) {
+                    if (fade > 0f && size.height > 1f) {
+                        val fadeSpan = min(edgeFadePx, size.height * 0.28f)
+                        val stop = (fadeSpan / size.height).coerceIn(0.01f, 0.45f)
                         val edge = Color.Black.copy(alpha = 1f - fade)
                         drawRect(
                             brush = Brush.verticalGradient(
                                 0f to edge,
-                                topFadePx / size.height to Color.Black,
-                                1f - bottomFadePx / size.height to Color.Black,
+                                stop to Color.Black,
+                                1f - stop to Color.Black,
                                 1f to edge
                             ),
                             blendMode = BlendMode.DstIn
@@ -853,5 +895,76 @@ fun BoxScope.FrostedVideoGlass(state: GlowSource, tint: Color) {
         modifier = Modifier
             .matchParentSize()
             .drawBehind { drawRect(tint) }
+    )
+}
+
+@Stable
+private class VideoBackdropOrigin {
+    var value by mutableStateOf(Offset.Zero)
+}
+
+/**
+ * Single-pass progressive frosted video backdrop for borderless portrait controls over a 9:16
+ * vertical videoshot: blurs [state]'s frame once at 1/shrink resolution and applies a smooth
+ * vertical top dissolve inside that tiny offscreen layer so floating transport caps and the
+ * capsule dock share one live blurred layer with zero hard edge and zero redundant blur passes.
+ */
+@Composable
+fun FrostedVideoBackdrop(
+    state: GlowSource,
+    modifier: Modifier = Modifier,
+    blur: Dp = 28.dp,
+    topFadeFraction: Float = 0.34f,
+    alpha: () -> Float = { 1f }
+) {
+    val origin = remember { VideoBackdropOrigin() }
+    val space = LocalGlowSpace.current
+    Box(
+        modifier = modifier
+            .clipToBounds()
+            .onGloballyPositioned { origin.value = it.positionIn(space) }
+            .drawWithCache {
+                val blurPx = blur.toPx()
+                val shrink = shrinkFor(blur)
+                val small = IntSize(
+                    kotlin.math.ceil(size.width / shrink).toInt().coerceAtLeast(1),
+                    kotlin.math.ceil(size.height / shrink).toInt().coerceAtLeast(1)
+                )
+                val blurred = obtainGraphicsLayer().apply {
+                    renderEffect = BlurEffect(blurPx / shrink, blurPx / shrink, TileMode.Clamp)
+                    clip = true
+                }
+                val masked = obtainGraphicsLayer().apply {
+                    compositingStrategy = androidx.compose.ui.graphics.layer.CompositingStrategy.Offscreen
+                }
+                val fadeStop = topFadeFraction.coerceIn(0.05f, 0.9f)
+                val maskBrush = Brush.verticalGradient(
+                    0f to Color.Transparent,
+                    fadeStop to Color.Black,
+                    1f to Color.Black
+                )
+                onDrawBehind {
+                    val a = alpha().coerceIn(0f, 1f)
+                    if (a <= 0f) return@onDrawBehind
+                    val srcLayer = state.frameLayer ?: return@onDrawBehind
+                    val srcAt = state.frameOrigin ?: return@onDrawBehind
+                    val at = origin.value
+                    blurred.record(small) {
+                        scale(1f / shrink, 1f / shrink, pivot = Offset.Zero) {
+                            translate(srcAt.x - at.x, srcAt.y - at.y) {
+                                drawLayer(srcLayer)
+                            }
+                        }
+                    }
+                    masked.record(small) {
+                        drawLayer(blurred)
+                        drawRect(brush = maskBrush, blendMode = BlendMode.DstIn)
+                    }
+                    masked.alpha = a
+                    scale(shrink.toFloat(), shrink.toFloat(), pivot = Offset.Zero) {
+                        drawLayer(masked)
+                    }
+                }
+            }
     )
 }

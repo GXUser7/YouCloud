@@ -234,6 +234,10 @@ internal class CastSupport(
                 index = if (localItems.isEmpty()) 0 else localIndex.coerceIn(0, localItems.lastIndex)
                 Log.i(TAG, "Local -> Cast: size=${items.size}, index=$index, posMs=$position, playing=$playing")
             }
+            // Pause local before stopping when moving to Cast so local.playWhenReady stays false
+            // throughout casting (stops crossfade helper bleed and keeps ACTION_AUDIO_BECOMING_NOISY
+            // a no-op on the idle local player while casting).
+            if (toCast) from.pause()
             from.stop()
             val transferTarget = if (toCast) (cast ?: target) else local
             if (items.isNotEmpty()) {

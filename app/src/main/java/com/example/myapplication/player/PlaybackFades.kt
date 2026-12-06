@@ -77,6 +77,13 @@ internal class PlaybackFades(
             helper?.setPreferredAudioDevice(value)
         }
 
+    /** Whether the helper pauses on ACTION_AUDIO_BECOMING_NOISY, matching the main player. */
+    var handleAudioBecomingNoisy: Boolean = true
+        set(value) {
+            field = value
+            helper?.setHandleAudioBecomingNoisy(value)
+        }
+
     private enum class Phase {
         Idle,
 
@@ -539,9 +546,9 @@ internal class PlaybackFades(
     }
 
     override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
-        // The two tracks of a crossfade pause and go on together; paused while the two are level,
-        // the main player has it.
-        if (phase == Phase.Fading) helper?.playWhenReady = playWhenReady
+        // The two tracks of a crossfade pause and go on together — including during hand-back,
+        // where the helper is the only audible player; paused while the two are level, main has it.
+        if (phase == Phase.Fading || phase == Phase.HandingBack) helper?.playWhenReady = playWhenReady
         if (phase == Phase.Swapping && !playWhenReady) finish()
         if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM && SleepTimer.state.value == SleepTimer.State.EndOfTrack) {
             Log.d(TAG, "Sleep timer: the track has ended")
@@ -573,6 +580,7 @@ internal class PlaybackFades(
             AudioAttributes.Builder().setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).setUsage(C.USAGE_MEDIA).build(),
             false
         )
+        .setHandleAudioBecomingNoisy(handleAudioBecomingNoisy)
         .build()
         .apply {
             trackSelectionParameters = trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true).build()
@@ -582,6 +590,17 @@ internal class PlaybackFades(
             addListener(object : Player.Listener {
                 override fun onAudioSessionIdChanged(audioSessionId: Int) {
                     if (audioSessionId != C.AUDIO_SESSION_ID_UNSET) onHelperSession(audioSessionId)
+                }
+
+                override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                    // If ACTION_AUDIO_BECOMING_NOISY reaches the helper before main, pause main
+                    // immediately so the fade tick cannot re-enable the helper on the phone speaker.
+                    if (!playWhenReady &&
+                        reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY &&
+                        main.playWhenReady
+                    ) {
+                        main.pause()
+                    }
                 }
             })
         }

@@ -59,6 +59,8 @@ class PlaybackService : MediaLibraryService() {
     // queue back to afterwards.
     private var cast: com.example.myapplication.player.cast.CastSupport? = null
     private var localPlayer: ExoPlayer? = null
+    private var audioManager: android.media.AudioManager? = null
+    private var audioDeviceCallback: android.media.AudioDeviceCallback? = null
 
     private val restoreVerdicts by lazy { com.example.myapplication.player.restore.RestoreVerdicts(this) }
     // The track playing, once its sound has settled as lossy this play (see onVerdict).
@@ -272,6 +274,9 @@ class PlaybackService : MediaLibraryService() {
                     .build(),
                 true
             )
+            // Pause immediately on ACTION_AUDIO_BECOMING_NOISY (wired, USB-C, or Bluetooth
+            // headphones disconnected) so music never keeps playing out loud on the phone speaker.
+            .setHandleAudioBecomingNoisy(true)
             // The phone kept awake, and its Wi-Fi, while it plays: with the screen off it slept
             // between the sound's buffers, and what ran meanwhile stalled — the next track being
             // found, telling friends what plays (they saw a friend come and go while the music went
@@ -331,6 +336,7 @@ class PlaybackService : MediaLibraryService() {
         // The home screen widget follows what plays.
         player.addListener(object : Player.Listener {
             override fun onEvents(player: Player, events: Player.Events) {
+                if (mediaSession != null && mediaSession?.player !== player) return
                 if (events.containsAny(
                         Player.EVENT_MEDIA_ITEM_TRANSITION,
                         Player.EVENT_MEDIA_METADATA_CHANGED,
@@ -392,10 +398,11 @@ class PlaybackService : MediaLibraryService() {
                     if (!SessionBridge.followingHost.value) {
                         handler.post {
                             if (player.playerError == null) return@post
+                            val shouldPlay = player.playWhenReady
                             if (player.hasNextMediaItem()) {
                                 player.seekToNextMediaItem()
                                 player.prepare()
-                                player.play()
+                                if (shouldPlay) player.play()
                             }
                         }
                     }
@@ -486,12 +493,55 @@ class PlaybackService : MediaLibraryService() {
                 dataSources = baseFactory
             )
         ).also { it.start() }
+        // Fallback alongside Media3's ACTION_AUDIO_BECOMING_NOISY receiver: some Bluetooth LE
+        // Audio headsets, USB-C DACs, and Android 14–16 stacks drop or delay the noisy broadcast,
+        // and an explicitly selected preferredDeviceId must be cleared once its device vanishes.
+        val audio = getSystemService(android.media.AudioManager::class.java)
+        if (audio != null) {
+            val callback = object : android.media.AudioDeviceCallback() {
+                override fun onAudioDevicesRemoved(removedDevices: Array<out android.media.AudioDeviceInfo>?) {
+                    val removed = removedDevices?.map {
+                        AudioOutputs.DeviceSnapshot(id = it.id, type = it.type, isSink = it.isSink)
+                    }.orEmpty()
+                    if (removed.isEmpty()) return
+                    val remaining = audio.getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS).map {
+                        AudioOutputs.DeviceSnapshot(id = it.id, type = it.type, isSink = it.isSink)
+                    }
+                    val activeLocal = localPlayer
+                    val isCasting = AudioOutputs.castingTo.value != null ||
+                        (mediaSession?.player != null && mediaSession?.player !== activeLocal)
+                    val decision = AudioOutputs.evaluateDeviceRemoval(
+                        removed = removed,
+                        remaining = remaining,
+                        preferredDeviceId = AudioOutputs.preferredDeviceId.value,
+                        isCasting = isCasting,
+                        wantsToPlay = activeLocal?.playWhenReady == true
+                    )
+                    // Pause first before resetting preferred routing so no audio leaks to the speaker.
+                    if (decision.shouldPause && activeLocal != null) {
+                        Log.i("PlaybackService", "External audio output removed; pausing local playback")
+                        activeLocal.pause()
+                    }
+                    if (decision.clearPreferredDevice) {
+                        AudioOutputs.preferredDeviceId.value = null
+                    }
+                }
+            }
+            audio.registerAudioDeviceCallback(callback, android.os.Handler(android.os.Looper.getMainLooper()))
+            audioManager = audio
+            audioDeviceCallback = callback
+        }
         // Where the music is heard, as picked in the track's menu: the phone, or a device by name.
         scope.launch {
             AudioOutputs.preferredDeviceId.collect { id ->
                 val device = AudioOutputs.deviceInfo(this@PlaybackService, id)
                 player.setPreferredAudioDevice(device)
                 fades?.preferredAudioDevice = device
+                // If the user explicitly pinned the phone's built-in speaker ("Только динамик телефона"),
+                // unplugging unused headphones does not change the active output; otherwise pause on noisy.
+                val handleNoisy = !AudioOutputs.isBuiltinSpeaker(device)
+                player.setHandleAudioBecomingNoisy(handleNoisy)
+                fades?.handleAudioBecomingNoisy = handleNoisy
             }
         }
         scope.launch {
@@ -1049,6 +1099,9 @@ class PlaybackService : MediaLibraryService() {
         // Nothing queued any more: the widget offers the wave and "Моя музыка" instead.
         com.example.myapplication.widget.NowPlayingState.publish(this, com.example.myapplication.widget.NowPlayingState.Snapshot())
         scope.cancel()
+        audioDeviceCallback?.let { audioManager?.unregisterAudioDeviceCallback(it) }
+        audioDeviceCallback = null
+        audioManager = null
         playLog?.release()
         playLog = null
         chatLive?.close()
