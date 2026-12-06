@@ -362,6 +362,20 @@ function searchPage(r: YaSearch, section: SearchSection, text: string, page: num
   }
 }
 
+/** Lightweight track-only search (`type=track`) preserving `version` & `available` for Spotify matching. */
+export async function searchTrackCandidates(text: string): Promise<{ track: Track; raw: YaTrack }[]> {
+  const r = await yaGet<YaSearch>('search', { text, type: 'track', page: 0, nocorrect: false })
+  const results = r.tracks?.results ?? []
+  const out: { track: Track; raw: YaTrack }[] = []
+  for (const raw of results.slice(0, 12)) {
+    if (raw.available === false) continue
+    const id = putYaTrack(raw)
+    const track = catalogTracks.get(id)
+    if (track && track.playable !== false) out.push({ track, raw })
+  }
+  return out
+}
+
 export async function search(text: string): Promise<SearchResult> {
   const r = await yaGet<YaSearch>('search', { text, type: 'all', page: 0, nocorrect: false, 'playlist-in-best': true })
   let best: SearchResult['best']

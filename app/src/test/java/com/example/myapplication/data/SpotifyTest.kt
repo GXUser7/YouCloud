@@ -349,13 +349,107 @@ class SpotifyTest {
     }
 
     @Test
-    fun prioritizesYouTubeOverYandexAndSoundCloudEvenForPartialMatches() {
+    fun ranksIsrcHighestAndRehabilitatesYandexStudioMastersToEqualYouTubeMusicSongs() {
         val target = SoundCloudTrack(1L, title = "Track Title", duration = 180_000L, user = SoundCloudUser(username = "Artist"))
         val imperfectYtVideo = spotifyMatchScore(target, target.copy(duration = 195_000L))!! + SpotifyAudio.BONUS_YT_VIDEO
-        val perfectYandex = spotifyMatchScore(target, target)!! + SpotifyAudio.BONUS_YANDEX
+        val perfectYtSong = spotifyMatchScore(target, target)!! + SpotifyAudio.BONUS_YT_SONG
+        val perfectYandex = spotifyMatchScore(target, target, isYandex = true)!! + SpotifyAudio.BONUS_YANDEX
         val perfectSoundCloud = spotifyMatchScore(target, target)!! + SpotifyAudio.BONUS_SOUNDCLOUD
-        assertTrue(imperfectYtVideo > perfectYandex)
+        val isrcMatch = spotifyMatchScore(target, target)!! + SpotifyAudio.BONUS_ISRC
+        assertEquals(SpotifyAudio.BONUS_YT_SONG, SpotifyAudio.BONUS_YANDEX)
+        assertTrue(isrcMatch > perfectYtSong)
+        assertEquals(perfectYtSong, perfectYandex)
+        assertTrue(perfectYandex > imperfectYtVideo)
         assertTrue(perfectYandex > perfectSoundCloud)
+    }
+
+    @Test
+    fun convertsSpotifyBase62IdsToHexGidAndValidatesIsrc() {
+        assertEquals("00000000000000000000000000000001", spotifyIdToHexGid("0000000000000000000001"))
+        assertEquals("0000000000000000000000000000003e", spotifyIdToHexGid("0000000000000000000010"))
+        assertEquals("00000000000000000000000000000f04", spotifyIdToHexGid("0000000000000000000100"))
+        val rickHex = spotifyIdToHexGid(id)
+        assertNotNull(rickHex)
+        assertEquals(32, rickHex!!.length)
+        assertTrue(rickHex.all { it in '0'..'9' || it in 'a'..'f' })
+        assertNull(spotifyIdToHexGid("short"))
+        assertNull(spotifyIdToHexGid("zzzzzzzzzzzzzzzzzzzzzz")) // overflows 128-bit unsigned GID
+        assertNull(spotifyIdToHexGid("4uLU6hMCjMI75M1A2tKUQ!"))
+
+        assertEquals("USRC17607839", normalizeIsrc("us-rc1-76-07839"))
+        assertEquals("GBAYE0601498", normalizeIsrc(" GBAYE0601498 "))
+        assertNull(normalizeIsrc("INVALID"))
+        assertNull(normalizeIsrc("123456789012"))
+    }
+
+    @Test
+    fun phase1MatchingFixesButBugYandexCoversZeroOverlapTransliterationAndCacheValidation() {
+        // 1. Removing bare \bbut\b: legitimate titles/artists with "But" match cleanly, parody "but it's / soundfont" stays rejected.
+        val sadButTrue = SoundCloudTrack(201L, title = "Sad But True", duration = 324_000L, user = SoundCloudUser(username = "Metallica"))
+        assertNotNull(spotifyMatchScore(sadButTrue, sadButTrue.copy(title = "Metallica - Sad But True (Remastered)")))
+        val nbt = SoundCloudTrack(202L, title = "Amsterdam", duration = 243_000L, user = SoundCloudUser(username = "Nothing But Thieves"))
+        assertNotNull(spotifyMatchScore(nbt, nbt.copy(title = "Nothing But Thieves - Amsterdam (Official Video)")))
+        assertNull(spotifyMatchScore(sadButTrue, sadButTrue.copy(title = "Sad But True but it's 1920s jazz")))
+
+        // 2. Yandex anti-cover guard: unavailable tracks, tribute/karaoke versions, artist-not-in-credits, and >6s drift are rejected.
+        val daft = SoundCloudTrack(203L, title = "Instant Crush", duration = 337_000L, user = SoundCloudUser(username = "Daft Punk"))
+        val yaUnavailable = YandexTrack(id = "1", title = "Instant Crush", artists = listOf(YandexArtist("1", "Daft Punk")), durationMs = 337_000L, coverUri = null, available = false)
+        assertTrue(spotifyYandexTrackRejected(daft, yaUnavailable))
+        val yaTribute = yaUnavailable.copy(available = true, artists = listOf(YandexArtist("2", "Hit Crew")), version = "Originally Performed by Daft Punk; Single Version")
+        assertTrue(spotifyYandexTrackRejected(daft, yaTribute))
+        val yaRuTribute = yaUnavailable.copy(available = true, version = "Трибьют")
+        assertTrue(spotifyYandexTrackRejected(daft, yaRuTribute))
+        val yaCleanRemaster = yaUnavailable.copy(available = true, version = "2023 Remaster")
+        assertFalse(spotifyYandexTrackRejected(daft, yaCleanRemaster))
+        // Yandex strict mode requires artist in artists[] (not title) and <= 6s tolerance.
+        val yaWrongArtistInCredits = SoundCloudTrack(204L, title = "Daft Punk - Instant Crush", duration = 337_000L, user = SoundCloudUser(username = "Random Cover Band"))
+        assertNull(spotifyMatchScore(daft, yaWrongArtistInCredits, isYandex = true))
+        assertNull(spotifyMatchScore(daft, daft.copy(duration = 346_000L), isYandex = true))
+        assertNotNull(spotifyMatchScore(daft, daft.copy(duration = 342_000L), isYandex = true))
+
+        // 3. Zero-overlap popularYouTubeFallbackScore kill for Spotify-exclusive tracks.
+        val exclusive = SoundCloudTrack(205L, title = "Midnight Signal", duration = 195_000L, user = SoundCloudUser(username = "Hidden Artist"))
+        val unrelatedHit = SoundCloudTrack(206L, title = "Drake - God's Plan (Official Video)", duration = 198_000L, user = SoundCloudUser(username = "Drake"), playbackCount = 1_500_000_000L)
+        assertNull(spotifyPopularYouTubeFallbackScore(exclusive, unrelatedHit))
+        val genericLove = SoundCloudTrack(207L, title = "Love", duration = 180_000L, user = SoundCloudUser(username = "Hidden Artist"))
+        assertNull(spotifyPopularYouTubeFallbackScore(genericLove, SoundCloudTrack(208L, title = "Love", duration = 180_000L, user = SoundCloudUser(username = "RandomChannel"), playbackCount = 10_000_000L)))
+        assertNull(spotifyPopularYouTubeFallbackScore(exclusive, exclusive.copy(title = "Hidden Artist - Midnight Signal (Slowed + Reverb)", playbackCount = 5_000_000L)))
+
+        // 4. Transliteration, fuzzy spelling, CJK brackets, spaced artist, symbol artist, cross-script artist, Russian/CJK editions.
+        val skrip = SoundCloudTrack(209L, title = "Цепи", duration = 200_000L, user = SoundCloudUser(username = "Скриптонит"))
+        assertNotNull(spotifyMatchScore(skrip, SoundCloudTrack(210L, title = "Tsepi", duration = 200_000L, user = SoundCloudUser(username = "Skriptonit"))))
+        val colour = SoundCloudTrack(211L, title = "True Color", duration = 190_000L, user = SoundCloudUser(username = "Artist"))
+        assertNotNull(spotifyMatchScore(colour, colour.copy(title = "True Colour")))
+        val cjkTrack = SoundCloudTrack(212L, title = "Idol", duration = 213_000L, user = SoundCloudUser(username = "YOASOBI"))
+        assertNull(spotifyMatchScore(cjkTrack, cjkTrack.copy(title = "Idol「Live」")))
+        assertNotNull(spotifyMatchScore(cjkTrack, cjkTrack.copy(title = "Idol【Official MV】")))
+        // Cross-script artist match (Latin target artist vs non-Latin candidate artist with exact title + <=2.5s diff).
+        assertNotNull(spotifyMatchScore(cjkTrack, SoundCloudTrack(213L, title = "Idol", duration = 214_000L, user = SoundCloudUser(username = "夜遊び"))))
+        // Spaced artist ("B O N E S" <-> "BONES") and symbol-only artist ("¥$").
+        val bones = SoundCloudTrack(214L, title = "HDMI", duration = 139_000L, user = SoundCloudUser(username = "B O N E S"))
+        assertNotNull(spotifyMatchScore(bones, SoundCloudTrack(215L, title = "HDMI", duration = 139_000L, user = SoundCloudUser(username = "BONES"))))
+        val yenDollar = SoundCloudTrack(216L, title = "CARNIVAL", duration = 264_000L, user = SoundCloudUser(username = "¥$"))
+        assertNotNull(spotifyMatchScore(yenDollar, SoundCloudTrack(217L, title = "CARNIVAL", duration = 264_000L, user = SoundCloudUser(username = "¥$"))))
+        // Russian & CJK edition tags + canonical synonyms.
+        val spedUpTarget = SoundCloudTrack(218L, title = "After Dark (Sped Up)", duration = 210_000L, user = SoundCloudUser(username = "Mr.Kitty"))
+        assertNotNull(spotifyMatchScore(spedUpTarget, spedUpTarget.copy(title = "After Dark (Спидап)")))
+        val normalTarget = SoundCloudTrack(219L, title = "After Dark", duration = 259_000L, user = SoundCloudUser(username = "Mr.Kitty"))
+        assertNull(spotifyMatchScore(normalTarget, normalTarget.copy(title = "After Dark (замедленная)")))
+        assertNull(spotifyMatchScore(normalTarget, normalTarget.copy(title = "After Dark (кавер)")))
+        assertNull(spotifyMatchScore(normalTarget, normalTarget.copy(title = "After Dark (カバー)")))
+
+        // 5. Album & explicit scoring bonuses.
+        val meta = SpotifyTrackMeta(isrc = "USRC17607839", album = "After Hours", explicit = true)
+        val explicitTarget = SoundCloudTrack(220L, title = "Heartless", duration = 198_000L, user = SoundCloudUser(username = "The Weeknd"))
+        val explicitAlbumCand = spotifyMatchScore(explicitTarget, explicitTarget, targetMeta = meta, candidateAlbum = "After Hours", candidateExplicit = true)!!
+        val cleanOtherAlbumCand = spotifyMatchScore(explicitTarget, explicitTarget, targetMeta = meta, candidateAlbum = "Greatest Hits", candidateExplicit = false)!!
+        assertTrue(explicitAlbumCand > cleanOtherAlbumCand)
+
+        // 6. Self-healing cache validation rejects legacy `popular` and mismatched durations, accepts `isrc` & manual overrides.
+        assertFalse(isPlausibleCachedVariant(normalTarget, SpotifyAudio.ResolvedVariant(source = "YouTube", title = "After Dark", artist = "Mr.Kitty", durationMs = 259_000L, matchMode = "popular", candidateKey = "yt:abc")))
+        assertTrue(isPlausibleCachedVariant(normalTarget, SpotifyAudio.ResolvedVariant(source = "YouTube", title = "Custom Upload", artist = "Someone", durationMs = 259_000L, matchMode = "popular", candidateKey = "yt:abc", isManualOverride = true)))
+        assertTrue(isPlausibleCachedVariant(normalTarget, SpotifyAudio.ResolvedVariant(source = "YouTube Music (ISRC)", title = "After Dark", artist = "Mr.Kitty", durationMs = 259_000L, matchMode = "isrc", candidateKey = "yt:abc")))
+        assertFalse(isPlausibleCachedVariant(normalTarget, SpotifyAudio.ResolvedVariant(source = "YouTube", title = "After Dark", artist = "Mr.Kitty", durationMs = 60_000L, matchMode = "strict", candidateKey = "yt:abc")))
     }
 
     @Test

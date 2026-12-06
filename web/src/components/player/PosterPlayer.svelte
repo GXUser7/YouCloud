@@ -69,7 +69,7 @@
   </svg>
 
   <div class="top">
-    <span class="ellipsis">{player.wave ? tr('Моя волна') : tr('Играет из')} — {player.wave ? tr('Яндекс Музыка') : player.context || serviceName(t.service)}</span>
+    <span class="ellipsis">{player.wave ? tr('Моя волна') : tr('Играет из')} — {player.wave ? (player.radio?.kind === 'multi' && (player.radio.sources?.length ?? 0) > 1 ? tr('Мультиволна') : serviceName(t.service)) : player.context || serviceName(t.service)}</span>
     <!-- svelte-ignore a11y_click_events_have_key_events -->
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <span

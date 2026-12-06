@@ -12,7 +12,7 @@
   import { connect, connectSoundCloud, connectSpotify, disconnect, refreshYouTube } from '../lib/login'
   import { diagnose } from '../lib/services/youtube'
   import { clearAudioCache as clearSpotifyAudioCache } from '../lib/services/spotify'
-  import { app, PLAYER_LOOKS, remember, WAVE_LOOKS, type PlayerLook, type SpotifyAudioPriority, type ThemeMode } from '../lib/state.svelte'
+  import { app, PLAYER_LOOKS, remember, setMultiServiceWave, WAVE_LOOKS, type PlayerLook, type SpotifyAudioPriority, type ThemeMode } from '../lib/state.svelte'
   import { reason, toast } from '../lib/toast.svelte'
   import AppIcon from '../components/AppIcon.svelte'
   import Avatar from '../components/Avatar.svelte'
@@ -575,15 +575,12 @@
         <div class="seg-item seg-row">
           <div>
             <span class="t-name">{tr('Мультиволна — из всех сервисов')}</span>
-            <span class="muted t-sub">{tr('Смешивать «Мою волну» из Яндекс Музыки, YouTube Music, SoundCloud и Spotify')}</span>
+            <span class="muted t-sub">{tr('Переключает «Мою волну» на выбор сервисов и смешивает их в общий поток')}</span>
           </div>
           <Switch
             checked={app.multiServiceWave}
             label={tr('Мультиволна — из всех сервисов')}
-            onchange={(v) => {
-              app.multiServiceWave = v
-              remember('multiServiceWave', v)
-            }}
+            onchange={(v) => setMultiServiceWave(v)}
           />
         </div>
 

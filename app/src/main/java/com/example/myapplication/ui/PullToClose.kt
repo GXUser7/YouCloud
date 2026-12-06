@@ -44,6 +44,19 @@ import kotlin.math.abs
 internal val LocalPagePulled = staticCompositionLocalOf<(Boolean) -> Unit> { {} }
 
 /**
+ * True while a page is composed purely as the passive underlay revealed beneath a page being
+ * pulled down, so it skips mount side effects such as auto-focusing the keyboard.
+ */
+internal val LocalPageUnder = staticCompositionLocalOf { false }
+
+/**
+ * True when a page is already visually in place — either revealed beneath a pulled page or
+ * snapping in to take over from that underlay on release — so floating toolbars start visible
+ * rather than re-sliding up from the bottom.
+ */
+internal val LocalPageSettled = staticCompositionLocalOf { false }
+
+/**
  * A page that closes the way the full player folds away: pulled down — past the top of its list, or
  * anywhere on it nothing scrolls — the whole page follows the finger, shrinking back with its
  * corners rounding, and let go far or fast enough it goes on down and [onClose] is called; short of

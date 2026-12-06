@@ -40,11 +40,20 @@ internal class StreamPrefetcher(
     // under way check.
     private var planned: List<String> = emptyList()
     @Volatile
+    private var currentBuffering = false
+    @Volatile
     private var generation = 0
     @Volatile
     private var cancelRunning: (() -> Unit)? = null
 
-    override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) = plan()
+    override fun onPlaybackStateChanged(playbackState: Int) {
+        currentBuffering = playbackState == Player.STATE_BUFFERING
+    }
+
+    override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+        currentBuffering = player.playbackState == Player.STATE_BUFFERING
+        plan()
+    }
 
     override fun onTimelineChanged(timeline: Timeline, reason: Int) = plan()
 
@@ -67,10 +76,34 @@ internal class StreamPrefetcher(
         cancelRunning?.invoke()
         if (upcoming.isEmpty()) return
         executor.execute {
+            // Settle delay (1000ms) + yield while the currently selected track is still buffering:
+            // prevents prefetch from stealing yt-dlp / network slots during fast skips or track startup.
+            if (!waitUntilSettled(plan)) return@execute
             for (item in upcoming) {
                 if (plan != generation) return@execute
                 fetch(item, plan)
             }
+        }
+    }
+
+    private fun waitUntilSettled(plan: Int): Boolean {
+        try {
+            var waited = 0L
+            while (waited < SETTLE_DELAY_MS) {
+                if (plan != generation) return false
+                Thread.sleep(POLL_SLICE_MS)
+                waited += POLL_SLICE_MS
+            }
+            var bufferWait = 0L
+            while (currentBuffering && bufferWait < MAX_BUFFER_YIELD_MS) {
+                if (plan != generation) return false
+                Thread.sleep(POLL_SLICE_MS)
+                bufferWait += POLL_SLICE_MS
+            }
+            return plan == generation
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return false
         }
     }
 
@@ -126,6 +159,9 @@ internal class StreamPrefetcher(
     private companion object {
         const val TAG = "StreamPrefetcher"
         const val AHEAD = 2
+        const val SETTLE_DELAY_MS = 1_000L
+        const val POLL_SLICE_MS = 150L
+        const val MAX_BUFFER_YIELD_MS = 4_000L
         // On the phone already, or a broadcast: nothing to fetch ahead.
         val LOCAL_SCHEMES = setOf("file", "content", "asset", "android.resource", "rawresource", "data", "ytlive")
     }

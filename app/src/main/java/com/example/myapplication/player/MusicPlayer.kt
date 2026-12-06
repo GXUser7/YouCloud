@@ -451,6 +451,18 @@ class MusicPlayer(context: Context) {
         return true
     }
 
+    /** Re-prepares the current item from [positionMs], e.g. after switching a Spotify track's audio source. */
+    fun reloadCurrentTrack(positionMs: Long = 0L) {
+        val player = controller ?: return
+        val idx = player.currentMediaItemIndex
+        if (idx !in 0 until player.mediaItemCount) return
+        val item = player.getMediaItemAt(idx)
+        player.replaceMediaItem(idx, item)
+        player.seekTo(idx, positionMs.coerceAtLeast(0L))
+        player.prepare()
+        player.play()
+    }
+
     fun currentMediaItemIndex(): Int {
         val player = controller ?: return -1
         val idx = player.currentMediaItemIndex

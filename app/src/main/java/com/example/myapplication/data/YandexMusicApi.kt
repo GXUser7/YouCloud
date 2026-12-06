@@ -52,6 +52,12 @@ interface YandexMusicService {
         @Path("trackId") trackId: String
     ): YandexDownloadInfoResponse
 
+    @GET("tracks/{trackId}/download-info")
+    suspend fun getDownloadInfoWithAuth(
+        @Path("trackId") trackId: String,
+        @retrofit2.http.Header("Authorization") authorization: String
+    ): YandexDownloadInfoResponse
+
     @GET("artists/{artistId}/brief-info")
     suspend fun getArtistBriefInfo(
         @Path("artistId") artistId: String
@@ -261,14 +267,42 @@ object YandexMusicApi {
             .build()
     }
 
+    /** Reused singleton Retrofit service for direct stream resolution — avoids allocating OkHttp pools per call. */
+    private val sharedStreamService by lazy {
+        val client = downloadInfoHttp.newBuilder()
+            .addInterceptor { chain ->
+                chain.proceed(
+                    chain.request().newBuilder()
+                        .header("User-Agent", "Yandex-Music-API")
+                        .header("Accept", "application/json")
+                        .build()
+                )
+            }
+            .build()
+        Retrofit.Builder()
+            .baseUrl(BASE_URL)
+            .client(client)
+            .addConverterFactory(
+                GsonConverterFactory.create(
+                    com.google.gson.GsonBuilder().registerTypeAdapterFactory(YandexAvailability).create()
+                )
+            )
+            .build()
+            .create(YandexMusicService::class.java)
+    }
+
     /**
      * @param lightest the smallest file rather than the best-sounding one: for when the sound is
      *   only analysed, not listened to.
      */
     suspend fun resolveTrackStream(trackId: String, token: String, lightest: Boolean = false): String? {
         return try {
-            val service = createService { token }
-            val response = service.getDownloadInfo(trackId)
+            val trimmed = token.trim()
+            val response = if (trimmed.isNotEmpty()) {
+                sharedStreamService.getDownloadInfoWithAuth(trackId, "OAuth $trimmed")
+            } else {
+                sharedStreamService.getDownloadInfo(trackId)
+            }
             val items = response.result.orEmpty()
             val bestItem = if (lightest) {
                 items.minByOrNull { it.bitrateInKbps }

@@ -40,9 +40,6 @@ class PlaybackService : MediaLibraryService() {
     private lateinit var preferences: SharedPreferences
     private val spotifySettings by lazy { com.example.myapplication.data.SettingsRepository(this, com.example.myapplication.BuildConfig.DEFAULT_SOUNDCLOUD_CLIENT_ID, com.example.myapplication.BuildConfig.DEFAULT_SOUNDCLOUD_OAUTH_TOKEN) }
 
-    // One at a time, so a prefetch never holds up the track that is actually starting.
-    private val youTubePrefetch = java.util.concurrent.Executors.newSingleThreadExecutor()
-
     // Fetches the next tracks in the queue into the stream cache while one plays.
     private var prefetcher: StreamPrefetcher? = null
 
@@ -296,7 +293,6 @@ class PlaybackService : MediaLibraryService() {
             }
 
             override fun onMediaItemTransition(mediaItem: androidx.media3.common.MediaItem?, reason: Int) {
-                prefetchNextYouTubeTrack(player)
                 applyTrackFx(player)
                 updateButtons()
                 // Heard before: restored from its first second, as it was then; and "+AI" decided
@@ -745,40 +741,6 @@ class PlaybackService : MediaLibraryService() {
         )
     }
 
-    /**
-     * Finding a YouTube or Spotify track's audio takes yt-dlp several seconds. For the next track in
-     * the queue that happens while this one plays, so skipping to it starts at once.
-     */
-    private fun prefetchNextYouTubeTrack(player: Player) {
-        val next = player.nextMediaItemIndex.takeIf { it != C.INDEX_UNSET } ?: return
-        val uri = player.getMediaItemAt(next).localConfiguration?.uri ?: return
-        if (uri.scheme == "ytmusic") {
-            val videoId = uri.lastPathSegment ?: return
-            if (downloadedYouTubeTrack(videoId) != null) return
-            val auth = youTubeAuth()
-            youTubePrefetch.execute {
-                // Fetched ahead: what plays now, and its video, go first.
-                com.example.myapplication.data.YouTubeStreams.resolve(this, videoId, auth, urgent = { false })
-            }
-        } else if (uri.scheme == "spotify") {
-            val spotifyId = uri.lastPathSegment ?: return
-            if (downloadedSpotifyTrack(spotifyId) != null) return
-            val track = com.example.myapplication.data.SpotifyAudio.fromUri(uri) ?: return
-            youTubePrefetch.execute {
-                runCatching {
-                    kotlinx.coroutines.runBlocking {
-                        com.example.myapplication.data.SpotifyAudio.resolve(
-                            this@PlaybackService,
-                            spotifySettings,
-                            track,
-                            urgent = false
-                        )
-                    }
-                }
-            }
-        }
-    }
-
     /** A YouTube track saved in "Скачанное" or with a liked playlist, as a `file://` URL. */
     private fun downloadedYouTubeTrack(videoId: String): String? =
         downloadedTrackById(com.example.myapplication.data.youTubeTrackId(videoId))
@@ -1097,7 +1059,6 @@ class PlaybackService : MediaLibraryService() {
         fades = null
         cast?.release()
         cast = null
-        youTubePrefetch.shutdownNow()
         prefetcher?.release()
         prefetcher = null
         preferences.unregisterOnSharedPreferenceChangeListener(prefListener)

@@ -450,6 +450,14 @@ export const EN: Record<string, string> = {
   'Загружаю подборку…': 'Loading collection…',
   'Готовлю данные…': 'Preparing…',
   'Мультиволна': 'Multi-Wave',
+  'Источники · %s из %s': 'Sources · %s of %s',
+  'Выбрать все': 'Select all',
+  'Все активны': 'All active',
+  'Сервисы волны': 'Wave services',
+  'Адаптивный микс из выбранных сервисов — подстраивается под лайки и пропуски':
+    'Adaptive mix from your selected services — tunes to likes and skips',
+  'Подключи хотя бы один сервис в Настройках, чтобы запустить волну':
+    'Connect at least one service in Settings to start the wave',
   'Аккаунт и друзья': 'Account & friends',
 
   // Connection check
@@ -664,6 +672,14 @@ export const EN: Record<string, string> = {
   'Будет играть следующим': 'Playing next',
   'Добавлено в очередь': 'Added to queue',
   'Убрано из очереди': 'Removed from queue',
+  'Переключает «Мою волну» на выбор сервисов и смешивает их в общий поток':
+    'Switches “My Wave” to a service picker that blends selected services into one stream',
+  'Войди в Яндекс Музыку в Настройках, чтобы запустить «Мою волну»':
+    'Sign in to Yandex Music in Settings to start “My Wave”',
+  'по ISRC': 'by ISRC',
+  'популярный вариант YouTube': 'popular YouTube match',
+  'Трек доступен только в Spotify — совпадений в других сервисах не найдено':
+    'Track is only available on Spotify — no match found on other services',
 }
 
 /** Counted words: the Russian "one" form → English singular and plural. */

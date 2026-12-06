@@ -328,6 +328,14 @@ class YouTubeMusicClient(private val authProvider: () -> YtAuth?) {
                 .distinctBy { it.id }
         }.orEmpty()
 
+    /** Searches for an official album on YouTube Music and returns its tracklist (great for short/symbolic titles). */
+    internal suspend fun searchAlbumTracks(albumQuery: String): List<SoundCloudTrack> {
+        val album = optional {
+            listRows(searchShelf(albumQuery, FILTER_ALBUMS)).mapNotNull(::parseListSet).firstOrNull()
+        } ?: return emptyList()
+        return optional { setTracks(album) }.orEmpty()
+    }
+
     /** Song results (plus video uploads for tracks missing from Songs) with duration for matching. */
     internal suspend fun searchAudioCandidates(query: String): AudioSearchResult = coroutineScope {
         val songs = async { searchAudioSongs(query) }

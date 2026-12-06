@@ -323,13 +323,38 @@ class SettingsRepository(
         preferences.edit().putBoolean(KEY_AUTO_CONTINUE, enabled).apply()
     }
 
-    // Turns "Моя форма" into a cross-service wave blending recommendations from every connected
-    // service (Yandex, SoundCloud, YouTube Music, Spotify) into a single endless stream.
+    // Turns "Моя форма" into a cross-service wave blending recommendations from the selected
+    // connected services (Yandex, SoundCloud, YouTube Music, Spotify) into a single endless stream.
+    // Independent from [waveSources]: turning Multi-Wave off returns "Моя форма" to pure Yandex Wave
+    // with mood & familiarity tuning, while remembering which services were checked for Multi-Wave.
     val multiServiceWave = MutableStateFlow(preferences.getBoolean(KEY_MULTI_SERVICE_WAVE, false))
+    val waveSources = MutableStateFlow(readWaveSources())
+
+    private fun readWaveSources(): Set<WaveSource> {
+        val raw = preferences.getString(KEY_WAVE_SOURCES, null)
+        if (raw != null) {
+            val parsed = raw.split(',')
+                .mapNotNull { name -> WaveSource.entries.firstOrNull { it.name == name.trim() } }
+                .toCollection(LinkedHashSet())
+            if (parsed.isNotEmpty()) return parsed
+        }
+        return WaveSource.entries.toSet()
+    }
+
+    fun setWaveSources(sources: Set<WaveSource>) {
+        if (sources.isEmpty()) return
+        val normalized = WaveSource.entries.filterTo(LinkedHashSet()) { it in sources }
+        waveSources.value = normalized
+        preferences.edit()
+            .putString(KEY_WAVE_SOURCES, normalized.joinToString(",") { it.name })
+            .apply()
+    }
 
     fun setMultiServiceWave(enabled: Boolean) {
         multiServiceWave.value = enabled
-        preferences.edit().putBoolean(KEY_MULTI_SERVICE_WAVE, enabled).apply()
+        preferences.edit()
+            .putBoolean(KEY_MULTI_SERVICE_WAVE, enabled)
+            .apply()
     }
 
     /**
@@ -592,6 +617,7 @@ class SettingsRepository(
         const val KEY_RESTORE_STRONG = com.example.myapplication.player.restore.RestoreModels.KEY_STRONG
         const val KEY_AUTO_CONTINUE = "auto_continue"
         const val KEY_MULTI_SERVICE_WAVE = "multi_service_wave"
+        const val KEY_WAVE_SOURCES = "wave_sources"
         const val KEY_OPEN_PLAYER_ON_TAP = "open_player_on_tap"
         const val KEY_SMOOTH_MOTION = "smooth_motion"
         const val KEY_ONBOARDING_DONE = "onboarding_done"

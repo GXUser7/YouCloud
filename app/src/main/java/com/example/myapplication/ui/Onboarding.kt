@@ -714,24 +714,22 @@ private fun WaveStep(onNext: () -> Unit) {
     val haptic = LocalHapticFeedback.current
     var pressed by remember { mutableStateOf(false) }
     var playing by remember { mutableStateOf(false) }
-    val picks = remember { mutableStateMapOf<String, String>() }
+    var picks by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var tuned by remember { mutableStateOf(false) }
     val mood = WaveTuning.moods.firstOrNull { it.seed == picks[WaveTuning.MOOD] }
     val tasks = listOf(
         tr("Нажми на форму — волна включится") to pressed,
-        tr("Выбери настроение — форма изменится") to (mood != null)
+        tr("Выбери настроение — форма изменится") to tuned
     )
     StepLayout(
         kicker = tr("Жест 5 из %s", GESTURE_STEPS),
         title = tr("«Моя форма» на главной"),
         text = tr("Большая карусель во вкладке Яндекс Музыки. Нажатие на форму включает волну, а " +
             "настроение и режим выбираются прямо под ней."),
-        button = if (pressed && mood != null) tr("Дальше") else tr("Пропустить шаг"),
+        button = if (pressed && tuned) tr("Дальше") else tr("Пропустить шаг"),
         onNext = onNext,
         tasks = tasks,
         demo = {
-            // The tab as it is now: the shape held in focus, and the mood and the mode always right
-            // under it — no pane of settings any more, nothing to hold. Wider than the other small
-            // screens, for the four moods to fit in a row as they do on home.
             ScreenFrame(place = tr("Главная · Яндекс Музыка"), aspect = 0.8f) {
                 Column(
                     modifier = Modifier
@@ -762,8 +760,8 @@ private fun WaveStep(onNext: () -> Unit) {
                             WaveShape(
                                 lobes = mood?.lobes ?: 8,
                                 depth = mood?.depth ?: 0.07f,
-                                light = lerp(mood?.color?.takeIf { it != Color.Unspecified } ?: colors.primary, Color.White, 0.3f),
-                                color = mood?.color?.takeIf { it != Color.Unspecified } ?: colors.primary,
+                                light = lerp(colors.primary, Color.White, 0.3f),
+                                color = colors.primary,
                                 playing = playing,
                                 modifier = Modifier
                                     .fillMaxSize()
@@ -780,9 +778,11 @@ private fun WaveStep(onNext: () -> Unit) {
                         picks = picks,
                         onPick = { key, seed ->
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            if (picks[key] == seed) picks.remove(key) else picks[key] = seed
+                            picks = picks.toMutableMap().apply {
+                                if (this[key] == seed) remove(key) else put(key, seed)
+                            }
+                            tuned = true
                         },
-                        onReset = { picks.clear() },
                         compact = true
                     )
                 }

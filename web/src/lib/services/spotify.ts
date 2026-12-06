@@ -27,13 +27,20 @@ import { at, getJson, getText, HttpError, postJson } from '../net'
 import { toast } from '../toast.svelte'
 import * as soundcloud from './soundcloud'
 import {
-  cleanAudioTitle,
+  BONUS_ISRC,
+  buildSpotifyAudioQuery,
+  buildSpotifyFallbackQuery,
+  isPlausibleCachedMatch,
+  isYandexTrackRejected,
   matchCandidateScore,
+  normalizeIsrc,
   popularYouTubeFallbackScore,
   resolveSpotifyPriorityBonuses,
+  spotifyIdToHexGid,
   TIER_LOOSE,
   TIER_STRICT,
   type SpotifyAudioPriority,
+  type SpotifyMatchMode,
 } from './spotifyMatch'
 import * as yandex from './yandex'
 import * as youtube from './youtube'
@@ -1042,43 +1049,160 @@ export async function resolve(link: string): Promise<{ kind: 'track' | 'set' | '
 // ---------------------------------------------------------------------------------- audio matching
 
 type Candidate =
-  | { key: string; kind: 'yt'; videoId: string; score: number; label: string }
-  | { key: string; kind: 'sc'; track: soundcloud.ScTrack; score: number; label: string }
-  | { key: string; kind: 'ya'; track: Track; score: number; label: string }
+  | { key: string; kind: 'yt'; videoId: string; score: number; label: string; title: string; durationSec?: number; matchMode: SpotifyMatchMode }
+  | { key: string; kind: 'sc'; track: soundcloud.ScTrack; score: number; label: string; title: string; durationSec?: number; matchMode: SpotifyMatchMode }
+  | { key: string; kind: 'ya'; trackId: string; track?: Track; score: number; label: string; title: string; durationSec?: number; matchMode: SpotifyMatchMode }
 
 interface MatchState {
   candidates: Candidate[]
   index: number
   failed: Set<string>
+  stage1Done?: boolean
+  stage2Done?: boolean
   partial?: boolean
 }
 
-interface StoredYtMatch {
-  videoId: string
+interface StoredMatch {
+  kind: 'yt' | 'ya'
+  targetId: string
   score: number
   label: string
+  title?: string
+  durationSec?: number
+  matchMode?: SpotifyMatchMode
+  isManualOverride?: boolean
 }
 
-const MATCH_CACHE_KEY = 'yc.sp.audioMatch.v1'
+interface StoredTrackMeta {
+  isrc?: string
+  album?: string
+  explicit?: boolean
+}
+
+const MATCH_CACHE_KEY = 'yc.sp.audioMatch.v2'
+const META_CACHE_KEY = 'yc.sp.meta.v1'
+const UNMATCHED_TTL_MS = 10 * 60_000
 const resolved = new Map<string, MatchState>()
 const resolving = new Map<string, Promise<MatchState>>()
-let storedMatches: Record<string, StoredYtMatch> | null = null
+const unmatchedUntil = new Map<string, number>()
+let storedMatches: Record<string, StoredMatch> | null = null
+let storedMeta: Record<string, StoredTrackMeta> | null = null
 
-function loadStoredMatches(): Record<string, StoredYtMatch> {
+function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  return new Promise<T>((resolve) => {
+    const timer = setTimeout(() => resolve(fallback), ms)
+    promise.then(
+      (v) => {
+        clearTimeout(timer)
+        resolve(v)
+      },
+      () => {
+        clearTimeout(timer)
+        resolve(fallback)
+      },
+    )
+  })
+}
+
+function loadStoredMatches(): Record<string, StoredMatch> {
   if (storedMatches) return storedMatches
   try {
     const raw = localStorage.getItem(MATCH_CACHE_KEY)
-    storedMatches = raw ? (JSON.parse(raw) as Record<string, StoredYtMatch>) : {}
+    storedMatches = raw ? (JSON.parse(raw) as Record<string, StoredMatch>) : {}
   } catch {
     storedMatches = {}
   }
   return storedMatches
 }
 
-function rememberStoredYtMatch(trackId: string, cand: Extract<Candidate, { kind: 'yt' }>) {
+function loadStoredMeta(): Record<string, StoredTrackMeta> {
+  if (storedMeta) return storedMeta
+  try {
+    const raw = localStorage.getItem(META_CACHE_KEY)
+    storedMeta = raw ? (JSON.parse(raw) as Record<string, StoredTrackMeta>) : {}
+  } catch {
+    storedMeta = {}
+  }
+  return storedMeta
+}
+
+function saveStoredMeta(spId: string, meta: StoredTrackMeta) {
+  const map = loadStoredMeta()
+  const prev = map[spId]
+  const merged: StoredTrackMeta = {
+    isrc: meta.isrc ?? prev?.isrc,
+    album: meta.album ?? prev?.album,
+    explicit: meta.explicit ?? prev?.explicit,
+  }
+  delete map[spId]
+  map[spId] = merged
+  const keys = Object.keys(map)
+  while (keys.length > 600) {
+    const oldest = keys.shift()
+    if (oldest) delete map[oldest]
+  }
+  try {
+    localStorage.setItem(META_CACHE_KEY, JSON.stringify(map))
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+/** Fetches authoritative ISRC + album + explicit from Spotify `spclient/metadata/4/track/<hex_gid>`. */
+async function fetchTrackMetadata(track: Track): Promise<StoredTrackMeta> {
+  const spId = track.sp?.id ?? (track.id.startsWith('sp:t:') ? track.id.slice(5) : '')
+  const base: StoredTrackMeta = {
+    album: track.album?.title,
+    explicit: track.explicit,
+  }
+  if (!spId) return base
+  const cached = loadStoredMeta()[spId]
+  if (cached?.isrc) {
+    return { isrc: cached.isrc, album: cached.album ?? base.album, explicit: cached.explicit ?? base.explicit }
+  }
+  const gid = spotifyIdToHexGid(spId)
+  if (!gid || !accounts.sp) return { ...cached, ...base }
+  try {
+    const res = await withTimeout(
+      spclientGet<{
+        external_id?: { type?: string; id?: string }[]
+        album?: { name?: string }
+        explicit?: boolean
+      }>(`metadata/4/track/${gid}?market=from_token`),
+      2_200,
+      null,
+    )
+    if (res) {
+      const isrc = normalizeIsrc(res.external_id?.find((e) => e.type?.toLowerCase() === 'isrc')?.id) ?? undefined
+      const merged: StoredTrackMeta = {
+        isrc,
+        album: res.album?.name ?? base.album,
+        explicit: typeof res.explicit === 'boolean' ? res.explicit : base.explicit,
+      }
+      if (merged.isrc || merged.album) saveStoredMeta(spId, merged)
+      return merged
+    }
+  } catch {
+    // non-fatal: fall through to text search
+  }
+  return { ...cached, ...base }
+}
+
+function rememberStoredMatch(trackId: string, cand: Candidate, manual = false) {
+  if (!manual && cand.matchMode !== 'strict' && cand.matchMode !== 'isrc') return
+  if (cand.kind !== 'yt' && cand.kind !== 'ya') return
   const map = loadStoredMatches()
   delete map[trackId]
-  map[trackId] = { videoId: cand.videoId, score: cand.score, label: cand.label }
+  map[trackId] = {
+    kind: cand.kind,
+    targetId: cand.kind === 'yt' ? cand.videoId : cand.trackId,
+    score: cand.score,
+    label: cand.label,
+    title: cand.title,
+    durationSec: cand.durationSec,
+    matchMode: cand.matchMode,
+    isManualOverride: manual || undefined,
+  }
   const keys = Object.keys(map)
   while (keys.length > 400) {
     const oldest = keys.shift()
@@ -1094,9 +1218,13 @@ function rememberStoredYtMatch(trackId: string, cand: Extract<Candidate, { kind:
 export function clearAudioCache() {
   resolved.clear()
   resolving.clear()
+  unmatchedUntil.clear()
   storedMatches = {}
+  storedMeta = {}
   try {
     localStorage.removeItem(MATCH_CACHE_KEY)
+    localStorage.removeItem('yc.sp.audioMatch.v1')
+    localStorage.removeItem(META_CACHE_KEY)
   } catch {
     // ignore
   }
@@ -1117,13 +1245,14 @@ export async function awaitYouTubeVideoId(trackId: string): Promise<string | nul
     const anyYt = state.candidates.find((c): c is Extract<Candidate, { kind: 'yt' }> => c.kind === 'yt')
     return anyYt?.videoId ?? null
   }
-  const cached = fromState(resolved.get(trackId)) ?? loadStoredMatches()[trackId]?.videoId ?? null
+  const stored = loadStoredMatches()[trackId]
+  const cached = fromState(resolved.get(trackId)) ?? (stored?.kind === 'yt' ? stored.targetId : null)
   if (cached) return cached
-  const inflight = resolving.get(`${trackId}:full`) ?? resolving.get(trackId)
+  const inflight = resolving.get(`${trackId}:stage2`) ?? resolving.get(trackId)
   if (inflight) {
     try {
       const state = await inflight
-      return fromState(state) ?? loadStoredMatches()[trackId]?.videoId ?? null
+      return fromState(state) ?? (loadStoredMatches()[trackId]?.kind === 'yt' ? loadStoredMatches()[trackId].targetId : null)
     } catch {
       return null
     }
@@ -1136,15 +1265,17 @@ export function showPlayingVariant(trackId: string) {
   toast(tr('Источник Spotify: %s', label))
 }
 
-function formatVariantLabel(source: string, title: string, artist: string, durSec?: number, mode?: 'strict' | 'loose' | 'popular'): string {
+function formatVariantLabel(source: string, title: string, artist: string, durSec?: number, mode?: SpotifyMatchMode): string {
   const s = Math.max(0, Math.round(durSec ?? 0))
   const dur = s > 0 ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}` : ''
   const modeNote =
-    mode === 'popular'
-      ? tr('самый популярный на YouTube')
-      : mode === 'loose'
-        ? tr('свободная длительность')
-        : ''
+    mode === 'isrc'
+      ? tr('по ISRC')
+      : mode === 'popular'
+        ? tr('популярный вариант YouTube')
+        : mode === 'loose'
+          ? tr('свободная длительность')
+          : ''
   const suffix = [dur, modeNote].filter(Boolean).join(' · ')
   const artPart = artist.trim() ? ` — ${artist.trim()}` : ''
   return `${source}: ${title}${artPart}${suffix ? ` (${suffix})` : ''}`
@@ -1164,54 +1295,149 @@ export function getSpotifyAudioPriority(): SpotifyAudioPriority {
   }
 }
 
-async function buildMatchState(track: Track, full = false): Promise<MatchState> {
-  const ytConnected = accounts.yt || (await youtube.signedIn().catch(() => false))
+function dedupeCandidates(list: Candidate[]): Candidate[] {
+  const seen = new Set<string>()
+  return list.filter((c) => {
+    if (seen.has(c.key)) return false
+    seen.add(c.key)
+    return true
+  })
+}
+
+/**
+ * Stage 1 (fast parallel race): spclient ISRC -> Quoted YTM Songs || YTM Text Songs || Yandex (`type=track`) || SoundCloud.
+ * Never drops Yandex on early exit and enforces 4s per-source timeouts.
+ */
+async function buildStage1MatchState(track: Track): Promise<MatchState> {
+  const ytConnected = true // Anonymous YTM WEB_REMIX search works even when signed out.
   const scConnected = !!accounts.sc
   const yaConnected = !!accounts.ya
-  if (!ytConnected && !scConnected && !yaConnected) {
-    throw new Error(tr('Подключи YouTube Music, SoundCloud или Яндекс Музыку в Настройках, чтобы слушать треки Spotify'))
-  }
 
   const priority = getSpotifyAudioPriority()
   const bonuses = resolveSpotifyPriorityBonuses(priority, scConnected)
 
   const artist = track.artists[0]?.name && track.artists[0].name !== 'Spotify' ? track.artists[0].name : ''
-  const cleanTitle = cleanAudioTitle(track.title)
-  const query = artist ? `${artist} ${cleanTitle}` : cleanTitle
+  const query = buildSpotifyAudioQuery(track.title, artist)
   const targetArtists = track.artists.map((a) => a.name).filter((n) => n && n !== 'Spotify')
 
   const strict: Candidate[] = []
   const loose: Candidate[] = []
   const popular: Candidate[] = []
 
-  const ytSongsPromise = ytConnected ? youtube.searchSongs(query).catch(() => [] as youtube.YtSong[]) : Promise.resolve([] as youtube.YtSong[])
-  const ytVideosPromise = ytConnected ? youtube.searchVideos(query).catch(() => [] as youtube.YtSong[]) : Promise.resolve([] as youtube.YtSong[])
-  const scPromise = scConnected ? soundcloud.searchTracks(query, 15).catch(() => [] as soundcloud.ScTrack[]) : Promise.resolve([] as soundcloud.ScTrack[])
-  const yaPromise = yaConnected ? yandex.search(query).catch(() => null) : Promise.resolve(null)
+  const metaPromise = fetchTrackMetadata(track)
+  const isrcSongsPromise: Promise<youtube.YtSong[]> = metaPromise.then((meta) => {
+    if (!meta.isrc) return []
+    // CRITICAL: always quote ISRC with FILTER_SONGS (unquoted returns unrelated junk).
+    return withTimeout(youtube.searchSongs(`"${meta.isrc}"`), 3_800, [] as youtube.YtSong[])
+  })
+  const ytSongsPromise = withTimeout(youtube.searchSongs(query), 4_000, [] as youtube.YtSong[])
+  const yaPromise = yaConnected ? withTimeout(yandex.searchTrackCandidates(query), 3_800, []) : Promise.resolve([])
+  const scPromise = scConnected ? withTimeout(soundcloud.searchTracks(query, 15), 3_800, [] as soundcloud.ScTrack[]) : Promise.resolve([] as soundcloud.ScTrack[])
 
-  const collectYtSongs = (ytSongs: youtube.YtSong[]): { matched: number; songIds: Set<string> } => {
-    let matched = 0
-    const songIds = new Set<string>()
-    for (const s of ytSongs) {
-      songIds.add(s.videoId)
-      const score = matchCandidateScore(track.title, targetArtists, track.duration, s.title, s.artists, s.duration, s.views, false)
+  const meta = await withTimeout(metaPromise, 1_500, { album: track.album?.title, explicit: track.explicit } as StoredTrackMeta)
+  const matchOpts = { targetAlbum: meta.album ?? track.album?.title, targetExplicit: meta.explicit ?? track.explicit }
+
+  const collectYandex = (items: { track: Track; raw: yandex.YaTrack }[]) => {
+    for (const { track: yt, raw } of items) {
+      if (isYandexTrackRejected(track.title, raw)) continue
+      const yTrackId = yt.ya?.trackId
+      if (!yTrackId) continue
+      const candArtist = yt.artists.map((a) => a.name).join(', ')
+      const fullCandTitle = raw.version && !yt.title.toLowerCase().includes(raw.version.toLowerCase()) ? `${yt.title} (${raw.version})` : yt.title
+      const candAlbum = raw.albums?.[0]?.title
+      const score = matchCandidateScore(track.title, targetArtists, track.duration, fullCandTitle, candArtist, yt.duration, undefined, false, false, {
+        ...matchOpts,
+        candAlbum,
+        isYandex: true,
+      })
       if (score !== null) {
-        matched++
+        strict.push({
+          key: `ya:${yTrackId}`,
+          kind: 'ya',
+          trackId: yTrackId,
+          track: yt,
+          score: TIER_STRICT + score + bonuses.ya,
+          title: yt.title,
+          durationSec: yt.duration,
+          matchMode: 'strict',
+          label: formatVariantLabel(tr('Яндекс Музыка'), yt.title, candArtist, yt.duration, 'strict'),
+        })
+      } else {
+        const l = matchCandidateScore(track.title, targetArtists, track.duration, fullCandTitle, candArtist, yt.duration, undefined, true, false, {
+          ...matchOpts,
+          candAlbum,
+          isYandex: true,
+        })
+        if (l !== null) {
+          loose.push({
+            key: `ya:${yTrackId}`,
+            kind: 'ya',
+            trackId: yTrackId,
+            track: yt,
+            score: TIER_LOOSE + l + bonuses.ya,
+            title: yt.title,
+            durationSec: yt.duration,
+            matchMode: 'loose',
+            label: formatVariantLabel(tr('Яндекс Музыка'), yt.title, candArtist, yt.duration, 'loose'),
+          })
+        }
+      }
+    }
+  }
+
+  const collectIsrcSongs = (isrcSongs: youtube.YtSong[]): Set<string> => {
+    const ids = new Set<string>()
+    for (const s of isrcSongs) {
+      ids.add(s.videoId)
+      if (s.duration && track.duration > 0 && Math.abs(s.duration - track.duration) <= 10) {
+        const durBonus = Math.max(0, 2_000 - Math.abs(s.duration - track.duration) * 200)
         strict.push({
           key: `yt:${s.videoId}`,
           kind: 'yt',
           videoId: s.videoId,
-          score: TIER_STRICT + score + bonuses.ytSong,
+          score: TIER_STRICT + BONUS_ISRC + 10_000 + durBonus,
+          title: s.title,
+          durationSec: s.duration,
+          matchMode: 'isrc',
+          label: formatVariantLabel('YouTube Music', s.title, s.artists, s.duration, 'isrc'),
+        })
+      }
+    }
+    return ids
+  }
+
+  const collectYtSongs = (ytSongs: youtube.YtSong[], isrcIds: Set<string>) => {
+    for (const s of ytSongs) {
+      const score = matchCandidateScore(track.title, targetArtists, track.duration, s.title, s.artists, s.duration, s.views, false, false, {
+        ...matchOpts,
+        candAlbum: s.album,
+      })
+      if (score !== null) {
+        const crossBonus = isrcIds.has(s.videoId) ? 4_000 : 0
+        strict.push({
+          key: `yt:${s.videoId}`,
+          kind: 'yt',
+          videoId: s.videoId,
+          score: TIER_STRICT + score + bonuses.ytSong + crossBonus,
+          title: s.title,
+          durationSec: s.duration,
+          matchMode: 'strict',
           label: formatVariantLabel('YouTube Music', s.title, s.artists, s.duration, 'strict'),
         })
       } else {
-        const l = matchCandidateScore(track.title, targetArtists, track.duration, s.title, s.artists, s.duration, s.views, true)
+        const l = matchCandidateScore(track.title, targetArtists, track.duration, s.title, s.artists, s.duration, s.views, true, false, {
+          ...matchOpts,
+          candAlbum: s.album,
+        })
         if (l !== null) {
           loose.push({
             key: `yt:${s.videoId}`,
             kind: 'yt',
             videoId: s.videoId,
             score: TIER_LOOSE + l + bonuses.ytSong,
+            title: s.title,
+            durationSec: s.duration,
+            matchMode: 'loose',
             label: formatVariantLabel('YouTube Music', s.title, s.artists, s.duration, 'loose'),
           })
         } else {
@@ -1222,13 +1448,15 @@ async function buildMatchState(track: Track, full = false): Promise<MatchState> 
               kind: 'yt',
               videoId: s.videoId,
               score: p + 1_000,
+              title: s.title,
+              durationSec: s.duration,
+              matchMode: 'popular',
               label: formatVariantLabel('YouTube Music', s.title, s.artists, s.duration, 'popular'),
             })
           }
         }
       }
     }
-    return { matched, songIds }
   }
 
   const collectSoundCloud = (scTracks: soundcloud.ScTrack[]) => {
@@ -1238,23 +1466,29 @@ async function buildMatchState(track: Track, full = false): Promise<MatchState> 
       if (streams.length && !streams.some((x) => !x.format.protocol.includes('encrypted') && !x.snipped)) continue
       const candArtist = s.publisher_metadata?.artist?.trim() || s.user?.username || ''
       const candDur = Math.round((s.full_duration ?? s.duration ?? 0) / 1000)
-      const score = matchCandidateScore(track.title, targetArtists, track.duration, s.title ?? '', candArtist, candDur, undefined, false, true)
+      const score = matchCandidateScore(track.title, targetArtists, track.duration, s.title ?? '', candArtist, candDur, undefined, false, true, matchOpts)
       if (score !== null) {
         strict.push({
           key: `sc:${s.id}`,
           kind: 'sc',
           track: s,
           score: TIER_STRICT + score + bonuses.sc,
+          title: s.title ?? '',
+          durationSec: candDur,
+          matchMode: 'strict',
           label: formatVariantLabel('SoundCloud', s.title ?? '', candArtist, candDur, 'strict'),
         })
       } else {
-        const l = matchCandidateScore(track.title, targetArtists, track.duration, s.title ?? '', candArtist, candDur, undefined, true, true)
+        const l = matchCandidateScore(track.title, targetArtists, track.duration, s.title ?? '', candArtist, candDur, undefined, true, true, matchOpts)
         if (l !== null) {
           loose.push({
             key: `sc:${s.id}`,
             kind: 'sc',
             track: s,
             score: TIER_LOOSE + l + bonuses.sc,
+            title: s.title ?? '',
+            durationSec: candDur,
+            matchMode: 'loose',
             label: formatVariantLabel('SoundCloud', s.title ?? '', candArtist, candDur, 'loose'),
           })
         }
@@ -1262,197 +1496,229 @@ async function buildMatchState(track: Track, full = false): Promise<MatchState> 
     }
   }
 
-  let scCollected = false
-  let ytSongsCollected = false
-  let ytSongsMatched = 0
-  let songIds = new Set<string>()
+  if (bonuses.preferSoundCloud) {
+    collectSoundCloud(await scPromise)
+    if (strict.length > 0) {
+      strict.sort((a, b) => b.score - a.score)
+      loose.sort((a, b) => b.score - a.score)
+      return { candidates: dedupeCandidates([...strict, ...loose]), index: 0, failed: new Set(), stage1Done: false, stage2Done: false, partial: true }
+    }
+  }
 
-  if (!full) {
-    if (bonuses.preferSoundCloud) {
-      collectSoundCloud(await scPromise)
-      scCollected = true
+  // Fast Yandex + Quoted-ISRC + YTM Songs race: Yandex typically finishes in ~300ms (0 yt-dlp needed!).
+  if (!bonuses.preferSoundCloud && yaConnected) {
+    const yaEarly = await withTimeout(yaPromise, 900, null)
+    if (yaEarly) {
+      collectYandex(yaEarly)
       if (strict.length > 0) {
         strict.sort((a, b) => b.score - a.score)
         loose.sort((a, b) => b.score - a.score)
-        return { candidates: [...strict, ...loose], index: 0, failed: new Set(), partial: true }
-      }
-    } else if (ytConnected) {
-      const res = collectYtSongs(await ytSongsPromise)
-      ytSongsMatched = res.matched
-      songIds = res.songIds
-      ytSongsCollected = true
-      if (strict.length > 0) {
-        strict.sort((a, b) => b.score - a.score)
-        loose.sort((a, b) => b.score - a.score)
-        popular.sort((a, b) => b.score - a.score)
-        return { candidates: [...strict, ...loose, ...popular], index: 0, failed: new Set(), partial: true }
+        return { candidates: dedupeCandidates([...strict, ...loose]), index: 0, failed: new Set(), stage1Done: false, stage2Done: false, partial: true }
       }
     }
   }
 
-  if (ytConnected && !ytSongsCollected) {
-    const res = collectYtSongs(await ytSongsPromise)
-    ytSongsMatched = res.matched
-    songIds = res.songIds
-  }
-
-  const [rawVideos, webVideos, scRes, yaRes] = await Promise.all([
-    ytVideosPromise,
-    ytConnected && (ytSongsMatched === 0 || full) ? youtube.searchWebVideos(query).catch(() => [] as youtube.YtSong[]) : Promise.resolve([] as youtube.YtSong[]),
-    scCollected ? Promise.resolve([] as soundcloud.ScTrack[]) : scPromise,
+  const [isrcSongs, ytSongs, yaItems, scTracks] = await Promise.all([
+    ytConnected ? isrcSongsPromise : Promise.resolve([] as youtube.YtSong[]),
+    ytConnected ? ytSongsPromise : Promise.resolve([] as youtube.YtSong[]),
     yaPromise,
+    scPromise,
   ])
 
-  if (ytConnected) {
-    const ytVideos = rawVideos.filter((v) => !songIds.has(v.videoId) && (v.duration ?? 0) > 0)
-    for (const v of ytVideos) {
-      const score = matchCandidateScore(track.title, targetArtists, track.duration, v.title, v.artists, v.duration, v.views, false)
-      if (score !== null) {
-        strict.push({
-          key: `yt:${v.videoId}`,
-          kind: 'yt',
-          videoId: v.videoId,
-          score: TIER_STRICT + score + bonuses.ytVideo,
-          label: formatVariantLabel('YouTube Music', v.title, v.artists, v.duration, 'strict'),
-        })
-      } else {
-        const l = matchCandidateScore(track.title, targetArtists, track.duration, v.title, v.artists, v.duration, v.views, true)
-        if (l !== null) {
-          loose.push({
-            key: `yt:${v.videoId}`,
-            kind: 'yt',
-            videoId: v.videoId,
-            score: TIER_LOOSE + l + bonuses.ytVideo,
-            label: formatVariantLabel('YouTube Music', v.title, v.artists, v.duration, 'loose'),
-          })
-        } else {
-          const p = popularYouTubeFallbackScore(track.title, targetArtists, track.duration, v.title, v.artists, v.duration, v.views)
-          if (p !== null) {
-            popular.push({
-              key: `yt:${v.videoId}`,
-              kind: 'yt',
-              videoId: v.videoId,
-              score: p,
-              label: formatVariantLabel('YouTube', v.title, v.artists, v.duration, 'popular'),
-            })
-          }
-        }
-      }
-    }
-
-    for (const w of webVideos) {
-      const score = matchCandidateScore(track.title, targetArtists, track.duration, w.title, w.artists, w.duration, w.views, false)
-      if (score !== null) {
-        const targetList = ytSongsMatched === 0 ? strict : loose
-        const tierBase = ytSongsMatched === 0 ? TIER_STRICT : TIER_LOOSE
-        targetList.push({
-          key: `yt:${w.videoId}`,
-          kind: 'yt',
-          videoId: w.videoId,
-          score: tierBase + score + bonuses.ytWeb,
-          label: formatVariantLabel('YouTube', w.title, w.artists, w.duration, 'strict'),
-        })
-      } else {
-        const l = matchCandidateScore(track.title, targetArtists, track.duration, w.title, w.artists, w.duration, w.views, true)
-        if (l !== null) {
-          loose.push({
-            key: `yt:${w.videoId}`,
-            kind: 'yt',
-            videoId: w.videoId,
-            score: TIER_LOOSE + l + bonuses.ytWeb,
-            label: formatVariantLabel('YouTube', w.title, w.artists, w.duration, 'loose'),
-          })
-        } else {
-          const p = popularYouTubeFallbackScore(track.title, targetArtists, track.duration, w.title, w.artists, w.duration, w.views)
-          if (p !== null) {
-            popular.push({
-              key: `yt:${w.videoId}`,
-              kind: 'yt',
-              videoId: w.videoId,
-              score: p,
-              label: formatVariantLabel('YouTube', w.title, w.artists, w.duration, 'popular'),
-            })
-          }
-        }
-      }
-    }
-  }
-
-  if (yaRes) {
-    for (const yid of yaRes.tracks.slice(0, 10)) {
-      const yt = catalogTracks.get(yid)
-      if (!yt || yt.playable === false) continue
-      const candArtist = yt.artists.map((a) => a.name).join(', ')
-      const score = matchCandidateScore(track.title, targetArtists, track.duration, yt.title, candArtist, yt.duration, undefined, false)
-      if (score !== null) {
-        strict.push({
-          key: yid,
-          kind: 'ya',
-          track: yt,
-          score: TIER_STRICT + score + bonuses.ya,
-          label: formatVariantLabel(tr('Яндекс Музыка'), yt.title, candArtist, yt.duration, 'strict'),
-        })
-      } else {
-        const l = matchCandidateScore(track.title, targetArtists, track.duration, yt.title, candArtist, yt.duration, undefined, true)
-        if (l !== null) {
-          loose.push({
-            key: yid,
-            kind: 'ya',
-            track: yt,
-            score: TIER_LOOSE + l + bonuses.ya,
-            label: formatVariantLabel(tr('Яндекс Музыка'), yt.title, candArtist, yt.duration, 'loose'),
-          })
-        }
-      }
-    }
-  }
-
-  if (scConnected && !scCollected) {
-    collectSoundCloud(scRes)
-  }
+  const isrcIds = collectIsrcSongs(isrcSongs)
+  collectYandex(yaItems)
+  collectYtSongs(ytSongs, isrcIds)
+  if (!bonuses.preferSoundCloud) collectSoundCloud(scTracks)
 
   strict.sort((a, b) => b.score - a.score)
   loose.sort((a, b) => b.score - a.score)
   popular.sort((a, b) => b.score - a.score)
-  const pool = [...strict, ...loose, ...popular]
-  const seen = new Set<string>()
-  const candidates = pool.filter((c) => {
-    if (seen.has(c.key)) return false
-    seen.add(c.key)
-    return true
-  })
-  if (!candidates.length) throw new Error(tr('Spotify не нашёл источник звука для «%s»', track.title))
-  return { candidates, index: 0, failed: new Set() }
+  const candidates = dedupeCandidates([...strict, ...loose, ...popular])
+  if (strict.length > 0) {
+    return { candidates, index: 0, failed: new Set(), stage1Done: true, stage2Done: false, partial: true }
+  }
+
+  // No strict hit in Stage 1: expand straight into Stage 2 without repeating Stage 1!
+  return expandStage2MatchState(track, { candidates, index: 0, failed: new Set(), stage1Done: true, stage2Done: false })
 }
 
-async function getMatchState(track: Track, forceFull = false): Promise<MatchState> {
+/**
+ * Stage 2 fallback: runs ONLY newly unqueried sources (YTM Album lookup, YTM Videos, YTWeb, fallback query)
+ * and appends them to existing Stage-1 candidates without ever re-running Stage 1.
+ */
+async function expandStage2MatchState(track: Track, base: MatchState): Promise<MatchState> {
+  if (base.stage2Done) return base
+  const scConnected = !!accounts.sc
+  const priority = getSpotifyAudioPriority()
+  const bonuses = resolveSpotifyPriorityBonuses(priority, scConnected)
+  const artist = track.artists[0]?.name && track.artists[0].name !== 'Spotify' ? track.artists[0].name : ''
+  const query = buildSpotifyAudioQuery(track.title, artist)
+  const fallbackQuery = buildSpotifyFallbackQuery(track.title, artist)
+  const targetArtists = track.artists.map((a) => a.name).filter((n) => n && n !== 'Spotify')
+  const meta = await withTimeout(fetchTrackMetadata(track), 1_000, { album: track.album?.title, explicit: track.explicit } as StoredTrackMeta)
+  const albumName = meta.album ?? track.album?.title
+  const matchOpts = { targetAlbum: albumName, targetExplicit: meta.explicit ?? track.explicit }
+
+  const existingKeys = new Set(base.candidates.map((c) => c.key))
+  const strict: Candidate[] = []
+  const loose: Candidate[] = []
+  const popular: Candidate[] = []
+
+  const [albumTracks, ytVideos, webVideos, fallbackSongs] = await Promise.all([
+    albumName ? withTimeout(youtube.searchAlbumTracks(`${albumName} ${artist}`.trim()), 3_800, [] as youtube.YtSong[]) : Promise.resolve([] as youtube.YtSong[]),
+    withTimeout(youtube.searchVideos(query), 4_000, [] as youtube.YtSong[]),
+    withTimeout(youtube.searchWebVideos(query), 4_000, [] as youtube.YtSong[]),
+    fallbackQuery ? withTimeout(youtube.searchSongs(fallbackQuery), 3_800, [] as youtube.YtSong[]) : Promise.resolve([] as youtube.YtSong[]),
+  ])
+
+  const addYtList = (items: youtube.YtSong[], sourceLabel: string, bonus: number, allowPopular: boolean) => {
+    for (const v of items) {
+      const k = `yt:${v.videoId}`
+      if (existingKeys.has(k)) continue
+      const score = matchCandidateScore(track.title, targetArtists, track.duration, v.title, v.artists, v.duration, v.views, false, false, {
+        ...matchOpts,
+        candAlbum: v.album,
+      })
+      if (score !== null) {
+        strict.push({
+          key: k,
+          kind: 'yt',
+          videoId: v.videoId,
+          score: TIER_STRICT + score + bonus,
+          title: v.title,
+          durationSec: v.duration,
+          matchMode: 'strict',
+          label: formatVariantLabel(sourceLabel, v.title, v.artists, v.duration, 'strict'),
+        })
+      } else {
+        const l = matchCandidateScore(track.title, targetArtists, track.duration, v.title, v.artists, v.duration, v.views, true, false, {
+          ...matchOpts,
+          candAlbum: v.album,
+        })
+        if (l !== null) {
+          loose.push({
+            key: k,
+            kind: 'yt',
+            videoId: v.videoId,
+            score: TIER_LOOSE + l + bonus,
+            title: v.title,
+            durationSec: v.duration,
+            matchMode: 'loose',
+            label: formatVariantLabel(sourceLabel, v.title, v.artists, v.duration, 'loose'),
+          })
+        } else if (allowPopular) {
+          const p = popularYouTubeFallbackScore(track.title, targetArtists, track.duration, v.title, v.artists, v.duration, v.views)
+          if (p !== null) {
+            popular.push({
+              key: k,
+              kind: 'yt',
+              videoId: v.videoId,
+              score: p,
+              title: v.title,
+              durationSec: v.duration,
+              matchMode: 'popular',
+              label: formatVariantLabel(sourceLabel, v.title, v.artists, v.duration, 'popular'),
+            })
+          }
+        }
+      }
+    }
+  }
+
+  addYtList(albumTracks, 'YouTube Music', bonuses.ytSong, false)
+  addYtList(fallbackSongs, 'YouTube Music', bonuses.ytSong - 1_000, false)
+  addYtList(ytVideos.filter((v) => (v.duration ?? 0) > 0), 'YouTube Music', bonuses.ytVideo, true)
+  addYtList(webVideos, 'YouTube', bonuses.ytWeb, true)
+
+  strict.sort((a, b) => b.score - a.score)
+  loose.sort((a, b) => b.score - a.score)
+  popular.sort((a, b) => b.score - a.score)
+  const merged = dedupeCandidates([...base.candidates, ...strict, ...loose, ...popular])
+  if (!merged.length) {
+    unmatchedUntil.set(track.id, Date.now() + UNMATCHED_TTL_MS)
+    throw new Error(tr('Трек доступен только в Spotify — совпадений в других сервисах не найдено'))
+  }
+  return {
+    candidates: merged,
+    index: base.index,
+    failed: new Set(base.failed),
+    stage1Done: true,
+    stage2Done: true,
+    partial: false,
+  }
+}
+
+async function getMatchState(track: Track, expand = false): Promise<MatchState> {
   const existing = resolved.get(track.id)
-  if (existing && (!forceFull || !existing.partial)) return existing
+  if (!expand) {
+    const negUntil = unmatchedUntil.get(track.id)
+    if (negUntil && negUntil > Date.now()) {
+      throw new Error(tr('Трек доступен только в Spotify — совпадений в других сервисах не найдено'))
+    }
+  }
+  if (existing && (!expand || existing.stage2Done)) return existing
   const priority = getSpotifyAudioPriority()
   const preferSoundCloud = priority === 'sc' && !!accounts.sc
-  if (!forceFull && !preferSoundCloud && (accounts.yt || (await youtube.signedIn().catch(() => false)))) {
+  if (!expand && !existing) {
     const stored = loadStoredMatches()[track.id]
-    if (stored?.videoId) {
-      const state: MatchState = {
-        candidates: [{ key: `yt:${stored.videoId}`, kind: 'yt', videoId: stored.videoId, score: stored.score, label: stored.label }],
-        index: 0,
-        failed: existing?.failed ?? new Set(),
-        partial: true,
+    if (stored && stored.targetId && isPlausibleCachedMatch(track.title, track.duration, stored)) {
+      const honor = !!stored.isManualOverride
+      let cand: Candidate | null = null
+      if (stored.kind === 'yt' && (honor || !preferSoundCloud)) {
+        cand = {
+          key: `yt:${stored.targetId}`,
+          kind: 'yt',
+          videoId: stored.targetId,
+          score: stored.score,
+          label: stored.label,
+          title: stored.title ?? track.title,
+          durationSec: stored.durationSec ?? track.duration,
+          matchMode: stored.matchMode ?? 'strict',
+        }
+      } else if (stored.kind === 'ya' && accounts.ya && (honor || !preferSoundCloud)) {
+        cand = {
+          key: `ya:${stored.targetId}`,
+          kind: 'ya',
+          trackId: stored.targetId,
+          score: stored.score,
+          label: stored.label,
+          title: stored.title ?? track.title,
+          durationSec: stored.durationSec ?? track.duration,
+          matchMode: stored.matchMode ?? 'strict',
+        }
       }
-      if (!state.failed.has(`yt:${stored.videoId}`)) {
+      if (cand) {
+        const state: MatchState = {
+          candidates: [cand],
+          index: 0,
+          failed: new Set(),
+          stage1Done: false,
+          stage2Done: false,
+          partial: true,
+        }
         resolved.set(track.id, state)
         return state
       }
     }
   }
-  const pendingKey = forceFull ? `${track.id}:full` : track.id
+
+  const pendingKey = expand ? `${track.id}:stage2` : track.id
   let pending = resolving.get(pendingKey)
   if (!pending) {
-    pending = buildMatchState(track, forceFull)
+    pending = (async () => {
+      if (expand && existing?.stage1Done) {
+        return expandStage2MatchState(track, existing)
+      }
+      const s1 = await buildStage1MatchState(track)
+      if (existing?.failed.size) {
+        for (const f of existing.failed) s1.failed.add(f)
+      }
+      if (expand && !s1.stage2Done) {
+        return expandStage2MatchState(track, s1)
+      }
+      return s1
+    })()
       .then((state) => {
-        if (existing?.failed.size) {
-          for (const f of existing.failed) state.failed.add(f)
-        }
         resolved.set(track.id, state)
         return state
       })
@@ -1471,13 +1737,13 @@ function syntheticTrack(base: Track, cand: Candidate): Track {
       sc: { transcodings: cand.track.media?.transcodings ?? [], auth: cand.track.track_authorization },
     }
   }
-  return cand.track
+  return cand.track ?? { ...base, id: `ya:t:${cand.trackId}`, ya: { trackId: cand.trackId } }
 }
 
 export async function stream(track: Track): Promise<Stream> {
-  let state = await getMatchState(track)
+  let state = await getMatchState(track, false)
   let lastError: unknown = null
-  for (let pass = 0; pass < 2; pass++) {
+  for (let pass = 0; pass < 3; pass++) {
     for (let i = state.index; i < state.candidates.length; i++) {
       const cand = state.candidates[i]
       if (state.failed.has(cand.key)) continue
@@ -1485,21 +1751,23 @@ export async function stream(track: Track): Promise<Stream> {
       try {
         if (cand.kind === 'yt') {
           const s = await youtube.stream(syntheticTrack(track, cand))
-          rememberStoredYtMatch(track.id, cand)
+          rememberStoredMatch(track.id, cand)
           return s
         }
         if (cand.kind === 'sc') return await soundcloud.stream(syntheticTrack(track, cand))
-        return { url: await yandex.stream(syntheticTrack(track, cand)), hls: false }
+        const url = await yandex.stream(syntheticTrack(track, cand))
+        rememberStoredMatch(track.id, cand)
+        return { url, hls: false }
       } catch (e) {
         lastError = e
         state.failed.add(cand.key)
       }
     }
-    if (!state.partial) break
-    state = await getMatchState(track, true).catch(() => ({ ...state, partial: false }))
+    if (!state.partial && state.stage2Done) break
+    state = await getMatchState(track, true).catch(() => ({ ...state, partial: false, stage2Done: true }))
     state.index = 0
   }
-  throw lastError instanceof Error ? lastError : new Error(tr('Не удалось включить трек Spotify'))
+  throw lastError instanceof Error ? lastError : new Error(tr('Трек доступен только в Spotify — совпадений в других сервисах не найдено'))
 }
 
 export function streamFailed(track: Track): boolean {
@@ -1509,5 +1777,5 @@ export function streamFailed(track: Track): boolean {
   if (!current) return false
   if (current.kind === 'yt' && youtube.streamFailed(current.videoId)) return true
   state.failed.add(current.key)
-  return state.candidates.some((c) => !state.failed.has(c.key)) || !!state.partial
+  return state.candidates.some((c) => !state.failed.has(c.key)) || !!state.partial || !state.stage2Done
 }

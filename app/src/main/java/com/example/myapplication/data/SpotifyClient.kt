@@ -190,6 +190,116 @@ internal class SpotifyClient private constructor(private val context: Context) {
         }
     }
 
+    @Volatile
+    private var spclientMetaBlockedUntil = 0L
+
+    /**
+     * Fetches authoritative track metadata (ISRC, album name, release year, explicit flag, duration)
+     * directly from Spotify's `spclient` metadata endpoint using an already-active in-memory session.
+     * NEVER triggers a WebView login refresh or holds `mutex`, and aborts its socket immediately on
+     * coroutine cancellation so playback resolution can never stall.
+     */
+    suspend fun fetchTrackMetadata(id: String): SpotifyTrackMeta? {
+        if (!id.isSpotifyId()) return null
+        val cached = SpotifyMetaStore.get(context, id)
+        if (cached?.isrc != null) return cached
+        if (System.currentTimeMillis() < spclientMetaBlockedUntil) return cached
+        val gid = spotifyIdToHexGid(id) ?: return cached
+        val activeSession = session?.takeIf { it.expiresAt > System.currentTimeMillis() + 30_000L } ?: return cached
+        val fetched = runCatching {
+            val url = spclient.newBuilder()
+                .addPathSegments("metadata/4/track")
+                .addPathSegment(gid)
+                .addQueryParameter("market", "from_token")
+                .build()
+            val req = authenticatedRequest(url, activeSession).get().build()
+            val body = executeCancellable(metaHttp, req) { code ->
+                if (code == 401 || code == 403) {
+                    spclientMetaBlockedUntil = System.currentTimeMillis() + 5 * 60_000L
+                }
+            } ?: return@runCatching null
+            val root = runCatching { JsonParser.parseString(body).spotifyObject() }.getOrNull() ?: return@runCatching null
+            val isrc = root.items("external_id")
+                .firstOrNull { it.string("type").equals("isrc", ignoreCase = true) }
+                ?.string("id")
+                ?.let(::normalizeIsrc)
+            val albumObj = root.obj("album")
+            val album = albumObj?.string("name")
+            val year = albumObj?.obj("date")?.number("year")?.toInt()
+            val explicit = root.get("explicit")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isBoolean }?.asBoolean
+            val duration = root.number("duration") ?: 0L
+            SpotifyTrackMeta(isrc = isrc, album = album, year = year, explicit = explicit, durationMs = duration)
+        }.onFailure {
+            if (it is kotlinx.coroutines.CancellationException) throw it
+            Log.d("SpotifyClient", "spclient metadata/$gid skipped: ${it.message}")
+        }.getOrNull()
+        if (fetched != null) {
+            SpotifyMetaStore.put(context, id, fetched)
+            return SpotifyMetaStore.get(context, id) ?: fetched
+        }
+        return cached
+    }
+
+    private suspend fun executeCancellable(
+        client: OkHttpClient,
+        request: Request,
+        onErrorStatus: (Int) -> Unit = {}
+    ): String? = kotlinx.coroutines.suspendCancellableCoroutine { cont ->
+        val call = client.newCall(request)
+        cont.invokeOnCancellation { call.cancel() }
+        call.enqueue(object : okhttp3.Callback {
+            override fun onFailure(call: okhttp3.Call, e: IOException) {
+                if (cont.isActive) cont.resumeWith(Result.success(null))
+            }
+            override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
+                response.use { res ->
+                    if (!res.isSuccessful) {
+                        onErrorStatus(res.code)
+                        if (cont.isActive) cont.resumeWith(Result.success(null))
+                        return
+                    }
+                    val text = runCatching { res.body?.string() }.getOrNull()
+                    if (cont.isActive) cont.resumeWith(Result.success(text))
+                }
+            }
+        })
+    }
+
+    /**
+     * Free public Deezer ISRC fallback (no keys required) used only when `spclient` returned no ISRC.
+     * Never used for full audio streaming — strictly metadata/ISRC enrichment.
+     */
+    suspend fun fetchDeezerIsrcFallback(artist: String, title: String, durationMs: Long): String? {
+        val cleanA = artist.trim()
+        val cleanT = cleanAudioTitle(title).trim()
+        if (cleanA.isBlank() || cleanT.isBlank()) return null
+        return runCatching {
+            val searchUrl = "https://api.deezer.com/2.0/search/track".toHttpUrl().newBuilder()
+                .addQueryParameter("q", "artist:\"$cleanA\" track:\"$cleanT\"")
+                .addQueryParameter("limit", "5")
+                .build()
+            val searchBody = executeCancellable(metaHttp, Request.Builder().url(searchUrl).get().build()) ?: return@runCatching null
+            val searchJson = JsonParser.parseString(searchBody).spotifyObject() ?: return@runCatching null
+            val targetSec = durationMs / 1000L
+            val hit = searchJson.items("data").firstOrNull { item ->
+                val dur = item.number("duration") ?: 0L
+                targetSec <= 0L || kotlin.math.abs(dur - targetSec) <= 8L
+            } ?: return@runCatching null
+            val trackId = hit.number("id") ?: return@runCatching null
+            val trackUrl = "https://api.deezer.com/2.0/track/$trackId".toHttpUrl()
+            val trackBody = executeCancellable(metaHttp, Request.Builder().url(trackUrl).get().build()) ?: return@runCatching null
+            JsonParser.parseString(trackBody).spotifyObject()?.string("isrc")?.let(::normalizeIsrc)
+        }.getOrNull()
+    }
+
+    private val metaHttp by lazy {
+        http.newBuilder()
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(3, TimeUnit.SECONDS)
+            .callTimeout(3, TimeUnit.SECONDS)
+            .build()
+    }
+
     suspend fun track(id: String): SoundCloudTrack = spotifyTrack(trackData(id))
         ?: throw SpotifyFailure(tr("Spotify не нашёл этот трек."))
 

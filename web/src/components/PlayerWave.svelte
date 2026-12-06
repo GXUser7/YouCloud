@@ -8,7 +8,8 @@
   // it is meant to be, and a small picture costs a laptop next to nothing. Thirty frames a second
   // while it plays, fifteen paused, none in a hidden tab; with reduced motion it stands still.
   import { onMount } from 'svelte'
-  import { app, player, WAVE } from '../lib/state.svelte'
+  import { waveShapeForServices } from '../lib/multiWave'
+  import { app, effectiveWaveSources, player, WAVE } from '../lib/state.svelte'
   import { BANDS, hear, stopHearing, type Levels } from '../lib/hearing'
 
   let { around, overlay = false }: { around?: HTMLElement; overlay?: boolean } = $props()
@@ -118,7 +119,10 @@
    *  leaves the cover on each kick (or now and then, when the wave only breathes). */
   function shape(g: CanvasRenderingContext2D, W: number, H: number, L: Levels, f: number, C: Colors, at: Spot, rings: Ring[], dt: number) {
     const mood = WAVE.moods.find((m) => m.seed === app.waveMood)
-    const n = mood?.lobes ?? 10
+    const form = app.multiServiceWave
+      ? waveShapeForServices(effectiveWaveSources())
+      : { lobes: mood?.lobes ?? 8, depth: mood?.depth ?? 0.07 }
+    const n = form.lobes
     const cx = W * at.x, cy = H * at.y
     const R = H * at.r * 1.35 * (1 + 0.08 * L.bass + 0.14 * L.punch)
     const far = g.createRadialGradient(W * 0.85, H * 0.25, 0, W * 0.85, H * 0.25, H * 0.9)
@@ -139,7 +143,7 @@
       g.lineWidth = H * 0.012
       g.stroke()
     }
-    const depth = (mood?.depth ?? 0.07) * 0.6 + 0.05 * L.energy + 0.06 * L.bass + 0.04 * L.punch
+    const depth = form.depth * 0.55 + 0.05 * L.energy + 0.06 * L.bass + 0.04 * L.punch
     // Outside in: darker and quieter outward, so the title and the controls beside the cover keep
     // to the dark.
     const layers: [number, RGB, number, number, number][] = [

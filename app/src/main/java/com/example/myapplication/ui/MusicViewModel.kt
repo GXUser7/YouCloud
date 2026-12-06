@@ -77,8 +77,14 @@ import com.example.myapplication.data.PlaylistsRepository
 import com.example.myapplication.data.sourceKey
 import com.example.myapplication.data.UpdateRepository
 import com.example.myapplication.data.UpdateService
+import com.example.myapplication.data.WavePlaySample
+import com.example.myapplication.data.WaveTasteProfile
+import com.example.myapplication.data.buildWaveTasteProfile
+import com.example.myapplication.data.interleaveByRank
+import com.example.myapplication.data.waveLeadArtistKey
 import com.example.myapplication.player.MusicPlayer
 import com.example.myapplication.player.MusicPlayer.QueueTrack
+import com.example.myapplication.player.PlayLog
 import java.io.IOException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
@@ -740,8 +746,28 @@ class MusicViewModel(
     private val _playingFrom = MutableStateFlow<String?>(null)
     val playingFrom = _playingFrom.asStateFlow()
 
+    private val navStack = ScreenBackStack()
     private val _screen = MutableStateFlow(AppScreen.HOME)
     val screen = _screen.asStateFlow()
+
+    private fun pushScreen(screen: AppScreen) {
+        if (screen != AppScreen.MIX_DETAIL) _selectedMix.value = null
+        _screen.value = navStack.push(screen)
+    }
+
+    private fun replaceRootScreen(screen: AppScreen) {
+        if (screen != AppScreen.MIX_DETAIL) _selectedMix.value = null
+        _screen.value = navStack.replaceRoot(screen)
+    }
+
+    private fun replaceScreenChain(vararg screens: AppScreen) {
+        _selectedMix.value = null
+        _screen.value = navStack.replaceChain(*screens)
+    }
+
+    private fun popScreen(screen: AppScreen) {
+        _screen.value = navStack.pop(screen)
+    }
 
     private val _selectedTrack = MutableStateFlow<SoundCloudTrack?>(null)
     val selectedTrack = _selectedTrack.asStateFlow()
@@ -1857,7 +1883,7 @@ class MusicViewModel(
         val playlistWithArt = applyCustomYandexPlaylistArtwork(playlist)
         val cacheKey = if (playlistWithArt.id == -100L) "yandex:liked" else "yandex:user-playlist:${playlistWithArt.id}"
         yandexPlaylistJob?.cancel()
-        _screen.value = AppScreen.YANDEX_PLAYLIST_DETAIL
+        pushScreen(AppScreen.YANDEX_PLAYLIST_DETAIL)
 
         val memHit = if (!forceRefresh) pageCache.getTracksMemory(cacheKey, PageCache.PLAYLIST_FRESH_MS) else null
         if (memHit != null) {
@@ -1939,7 +1965,7 @@ class MusicViewModel(
 
     fun deselectYandexPlaylist() {
         _selectedYandexPlaylist.value = null
-        _screen.value = AppScreen.HOME
+        popScreen(AppScreen.YANDEX_PLAYLIST_DETAIL)
     }
 
     fun getCustomYandexPlaylistArtwork(playlistId: Long): String? {
@@ -2057,6 +2083,15 @@ class MusicViewModel(
         loadMixes()
     }
 
+    /** Persists a user-chosen audio source for a Spotify track and reloads playback cleanly at the current position. */
+    internal fun selectSpotifyAudioVariant(spotifyId: String, variant: SpotifyAudio.ResolvedVariant) {
+        val currentPos = livePositionMs().coerceAtLeast(0L)
+        SpotifyAudio.selectManualVariant(context, spotifyId, variant)
+        if (_activeQueue.value.firstOrNull { it.id == musicPlayer.currentTrackId.value }?.spotifyId == spotifyId) {
+            musicPlayer.reloadCurrentTrack(currentPos)
+        }
+    }
+
     /**
      * Clears every temporary cache (streamed audio up to 400 MB, streamed clips/videoshots up to
      * 200 MB, resolved Spotify links, cover art cache, and mixes/stations) without touching
@@ -2065,7 +2100,7 @@ class MusicViewModel(
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     @OptIn(coil.annotation.ExperimentalCoilApi::class)
     fun clearAppCache() {
-        SpotifyAudio.clearCache()
+        SpotifyAudio.clearCache(context)
         com.example.myapplication.data.YouTubeStreams.clearCache()
         resolvedUrls.clear()
         videoLookups.clear()
@@ -2085,7 +2120,7 @@ class MusicViewModel(
     fun openMix(mix: SoundCloudMix, forceRefresh: Boolean = false) {
         val cacheKey = "mix:${mix.id}"
         _selectedMix.value = mix
-        _screen.value = AppScreen.MIX_DETAIL
+        _screen.value = navStack.openMix()
         openMixJob?.cancel()
 
         val memHit = if (!forceRefresh) pageCache.getTracksMemory(cacheKey, PageCache.MIX_FRESH_MS) else null
@@ -2139,7 +2174,7 @@ class MusicViewModel(
     fun closeMix() {
         _selectedMix.value = null
         _mixTracks.value = emptyList()
-        _screen.value = AppScreen.HOME
+        popScreen(AppScreen.MIX_DETAIL)
     }
 
     fun playMix(mix: SoundCloudMix) {
@@ -2228,7 +2263,7 @@ class MusicViewModel(
 
     fun onSearchQueryChange(query: String) {
         _searchQuery.value = query
-        _screen.value = AppScreen.SEARCH
+        if (_screen.value != AppScreen.SEARCH) pushScreen(AppScreen.SEARCH)
         searchJob?.cancel()
         searchMoreJob?.cancel()
         closeSearchPlaylist()
@@ -2828,15 +2863,12 @@ class MusicViewModel(
         }
     }
 
-    private var ytSetFrom: AppScreen = AppScreen.HOME
-
     /** Opens an album/playlist/mix set; serves cached tracks immediately without waiting on network. */
     fun openYtSet(set: SoundCloudPlaylist, forceRefresh: Boolean = false) {
         ytSetJob?.cancel()
         _ytSetLoading.value = false
         _ytSetError.value = null
-        if (_screen.value != AppScreen.YTM_SET_DETAIL) ytSetFrom = _screen.value
-        _screen.value = AppScreen.YTM_SET_DETAIL
+        pushScreen(AppScreen.YTM_SET_DETAIL)
         val isSoundCloudSet = set.permalinkUrl?.startsWith("yandex:") != true &&
             set.permalinkUrl?.startsWith(YT_SET_REF) != true &&
             set.permalinkUrl?.startsWith("spotify:") != true
@@ -3533,7 +3565,7 @@ class MusicViewModel(
         ytSetJob?.cancel()
         _ytOpenedSet.value = null
         _ytSetLoading.value = false
-        _screen.value = ytSetFrom
+        popScreen(AppScreen.YTM_SET_DETAIL)
     }
 
     fun playSpotifyRadio(track: SoundCloudTrack) {
@@ -3656,25 +3688,19 @@ class MusicViewModel(
     }
 
     fun openHome() {
-        _screen.value = AppScreen.HOME
+        _selectedMix.value = null
+        _screen.value = navStack.resetHome()
     }
 
     fun openSearch() {
-        searchFromProfile = false
-        _screen.value = AppScreen.SEARCH
+        _showcasePick.value = null
+        replaceRootScreen(AppScreen.SEARCH)
     }
-
-    // Search opened from the profile, to pick for its showcase: pulled down, it uncovers the profile.
-    private var searchFromProfile = false
 
     fun closeSearch() {
         // Left while picking for the profile's showcase: back to the profile, nothing picked.
-        if (_showcasePick.value != null) {
-            _showcasePick.value = null
-            _screen.value = AppScreen.PROFILE
-            return
-        }
-        _screen.value = AppScreen.HOME
+        _showcasePick.value = null
+        popScreen(AppScreen.SEARCH)
     }
 
     // The place of the profile's showcase being picked in search: a tap there on what it wants —
@@ -3684,8 +3710,7 @@ class MusicViewModel(
 
     fun pickShowcase(slot: ShowcaseSlot) {
         _showcasePick.value = slot
-        searchFromProfile = true
-        _screen.value = AppScreen.SEARCH
+        pushScreen(AppScreen.SEARCH)
     }
 
     fun chooseShowcaseTrack(track: SoundCloudTrack) = chooseShowcase(
@@ -3714,7 +3739,7 @@ class MusicViewModel(
     private fun chooseShowcase(item: ShowcaseItem) {
         val slot = _showcasePick.value ?: return
         _showcasePick.value = null
-        _screen.value = AppScreen.PROFILE
+        popScreen(AppScreen.SEARCH)
         viewModelScope.launch {
             try {
                 Social.get(context).setShowcase(slot, item)
@@ -3727,27 +3752,27 @@ class MusicViewModel(
     }
 
     fun openPlaylists() {
-        _screen.value = AppScreen.PLAYLISTS
+        replaceRootScreen(AppScreen.PLAYLISTS)
     }
 
     fun closePlaylists() {
-        _screen.value = AppScreen.HOME
+        popScreen(AppScreen.PLAYLISTS)
     }
 
     fun openDownloads() {
-        _screen.value = AppScreen.DOWNLOADS
+        replaceRootScreen(AppScreen.DOWNLOADS)
     }
 
     fun closeDownloads() {
-        _screen.value = AppScreen.HOME
+        popScreen(AppScreen.DOWNLOADS)
     }
 
     fun openHistory() {
-        _screen.value = AppScreen.HISTORY
+        replaceRootScreen(AppScreen.HISTORY)
     }
 
     fun closeHistory() {
-        _screen.value = AppScreen.HOME
+        popScreen(AppScreen.HISTORY)
     }
 
     /** From the history: on from [track] through what was heard before it. */
@@ -3763,118 +3788,80 @@ class MusicViewModel(
         listeningHistory.clear()
     }
 
-    // Settings are opened from the profile now, and close back to it; from a warning on home
-    // they close to home.
-    private var settingsFromProfile = false
-
     fun openSettings() {
-        settingsFromProfile = _screen.value == AppScreen.PROFILE
-        _screen.value = AppScreen.SETTINGS
+        pushScreen(AppScreen.SETTINGS)
     }
 
-    // Kept as it was once closed, as are where the other pages came from: the screens' change of
-    // page reads it a frame after, to know the page was pulled off onto the one under it.
     fun closeSettings() {
-        _screen.value = if (settingsFromProfile) AppScreen.PROFILE else AppScreen.HOME
+        popScreen(AppScreen.SETTINGS)
     }
 
     fun openProfile() {
-        _screen.value = AppScreen.PROFILE
+        pushScreen(AppScreen.PROFILE)
     }
 
     fun closeProfile() {
-        _screen.value = AppScreen.HOME
+        popScreen(AppScreen.PROFILE)
     }
 
-    // Where the friends were opened from: the profile, or home's avatar menu.
-    private var friendsFrom = AppScreen.PROFILE
-
     fun openFriends() {
-        if (_screen.value != AppScreen.FRIENDS) {
-            friendsFrom = if (_screen.value == AppScreen.PROFILE) AppScreen.PROFILE else AppScreen.HOME
-        }
-        _screen.value = AppScreen.FRIENDS
+        pushScreen(AppScreen.FRIENDS)
     }
 
     fun closeFriends() {
-        _screen.value = friendsFrom
+        popScreen(AppScreen.FRIENDS)
     }
 
     private val _personId = MutableStateFlow<String?>(null)
     /** Whose profile [AppScreen.PERSON] shows. */
     val personId = _personId.asStateFlow()
-    private var personFrom = AppScreen.FRIENDS
 
     fun openPerson(id: String) {
-        if (_screen.value != AppScreen.PERSON) personFrom = _screen.value
         _personId.value = id
-        _screen.value = AppScreen.PERSON
+        pushScreen(AppScreen.PERSON)
     }
 
     fun closePerson() {
-        _screen.value = personFrom
+        popScreen(AppScreen.PERSON)
     }
 
     private val _chatPeerId = MutableStateFlow<String?>(null)
     /** Friend whose thread [AppScreen.CHAT] shows. */
     val chatPeerId = _chatPeerId.asStateFlow()
-    private var chatsFrom = AppScreen.HOME
 
     fun openChats() {
-        if (_screen.value != AppScreen.CHATS && _screen.value != AppScreen.CHAT) {
-            chatsFrom = if (_screen.value == AppScreen.PROFILE) AppScreen.PROFILE else AppScreen.HOME
-        }
-        _screen.value = AppScreen.CHATS
+        pushScreen(AppScreen.CHATS)
     }
 
     fun closeChats() {
-        _screen.value = chatsFrom
+        popScreen(AppScreen.CHATS)
     }
 
     fun openChat(peerId: String) {
         _chatPeerId.value = peerId
-        _screen.value = AppScreen.CHAT
+        pushScreen(AppScreen.CHAT)
     }
 
     fun openChatFromNotification(peerId: String?) {
         _selectedTrack.value = null
         _selectedMix.value = null
         if (!peerId.isNullOrBlank()) {
-            chatsFrom = AppScreen.HOME
             _chatPeerId.value = peerId
-            _screen.value = AppScreen.CHAT
+            replaceScreenChain(AppScreen.CHATS, AppScreen.CHAT)
         } else {
-            openChats()
+            replaceRootScreen(AppScreen.CHATS)
         }
     }
 
     fun closeChat() {
-        _screen.value = AppScreen.CHATS
+        popScreen(AppScreen.CHAT)
     }
 
     /**
      * The page [screen] goes back to, when that is a page rather than home: what pulling it down
-     * uncovers (the friends were opened from the profile, someone's page from the friends).
+     * uncovers. Kept accurate across the handoff frame after a page closes (see [ScreenBackStack]).
      */
-    fun pageUnder(screen: AppScreen?): AppScreen? = when (screen) {
-        AppScreen.FRIENDS -> friendsFrom.takeIf { it == AppScreen.PROFILE }
-        AppScreen.PERSON -> personFrom.takeIf { it == AppScreen.FRIENDS || it == AppScreen.PROFILE || it == AppScreen.CHAT }
-        AppScreen.CHATS -> chatsFrom.takeIf { it == AppScreen.PROFILE }
-        AppScreen.CHAT -> AppScreen.CHATS
-        AppScreen.YTM_SET_DETAIL -> ytSetFrom.takeIf {
-            it == AppScreen.CHATS || it == AppScreen.CHAT || it == AppScreen.PROFILE || it == AppScreen.PERSON || it == AppScreen.SEARCH
-        }
-        // An artist opened from search's results is pulled off onto them, not onto home: home
-        // showed under the pull, and search came in over it afresh once the artist had gone.
-        AppScreen.ARTIST_DETAIL -> AppScreen.SEARCH.takeIf { returnToSearchFromArtist }
-        // Settings opened from the profile; search, picking for the profile's showcase.
-        AppScreen.SETTINGS -> AppScreen.PROFILE.takeIf { settingsFromProfile }
-        AppScreen.SEARCH -> AppScreen.PROFILE.takeIf { searchFromProfile }
-        else -> null
-    }
-
-    // An artist opened from search results goes back to them, not home.
-    private var returnToSearchFromArtist = false
+    fun pageUnder(screen: AppScreen?): AppScreen? = navStack.pageUnder(screen)
 
     /**
      * From search: the artist is the one tapped, not the playing track's. [openArtistDetails]
@@ -3889,7 +3876,6 @@ class MusicViewModel(
             trackUrn = artist.permalinkUrl.orEmpty(),
             avatarUrl = artist.avatarUrl
         )
-        returnToSearchFromArtist = true
     }
 
     private fun applyCachedArtistPage(
@@ -3921,7 +3907,6 @@ class MusicViewModel(
         avatarUrl: String? = null,
         forceRefresh: Boolean = false
     ) {
-        returnToSearchFromArtist = false
         lastArtistOpen = { force -> openArtistDetails(userId, permalinkUrl, username, trackUrn, avatarUrl, forceRefresh = force) }
         spotifyArtistJob?.cancel()
         spotifyAlbumJob?.cancel()
@@ -3974,7 +3959,7 @@ class MusicViewModel(
         _selectedArtistPlaylist.value = null
         _artistError.value = null
         resetArtistExtras()
-        _screen.value = AppScreen.ARTIST_DETAIL
+        pushScreen(AppScreen.ARTIST_DETAIL)
 
         val memHit = if (!forceRefresh && initialCacheKey != null) pageCache.getArtistMemory(initialCacheKey) else null
         if (memHit != null) {
@@ -4192,7 +4177,7 @@ class MusicViewModel(
         _artistError.value = null
         _artistAlbumLoading.value = false
         resetArtistExtras()
-        _screen.value = AppScreen.ARTIST_DETAIL
+        pushScreen(AppScreen.ARTIST_DETAIL)
 
         val memHit = if (!forceRefresh) pageCache.getArtistMemory(cacheKey) else null
         if (memHit != null) {
@@ -4245,8 +4230,6 @@ class MusicViewModel(
     }
 
     private fun openYouTubeArtist(channelId: String, name: String?, avatarUrl: String?, forceRefresh: Boolean = false) {
-        // Not from search unless search says so after (see openArtistFromSearch).
-        returnToSearchFromArtist = false
         lastArtistOpen = { force -> openYouTubeArtist(channelId, name, avatarUrl, forceRefresh = force) }
         val ref = YT_ARTIST_REF + channelId
         val cacheKey = "artist:yt:$channelId"
@@ -4257,7 +4240,7 @@ class MusicViewModel(
         resetArtistExtras()
         ytArtistSongs = null
         ytArtistJob?.cancel()
-        _screen.value = AppScreen.ARTIST_DETAIL
+        pushScreen(AppScreen.ARTIST_DETAIL)
 
         val memHit = if (!forceRefresh) pageCache.getArtistMemory(cacheKey) else null
         if (memHit != null) {
@@ -4385,8 +4368,7 @@ class MusicViewModel(
         _currentArtistPlaylists.value = emptyList()
         _selectedArtistPlaylist.value = null
         resetArtistExtras()
-        // Kept as it was: the screens read it a frame after (see closeSettings).
-        _screen.value = if (returnToSearchFromArtist) AppScreen.SEARCH else AppScreen.HOME
+        popScreen(AppScreen.ARTIST_DETAIL)
     }
 
     // What a YouTube artist page's subscribe and unsubscribe buttons send.
@@ -4396,9 +4378,7 @@ class MusicViewModel(
     private var lastArtistOpen: ((forceRefresh: Boolean) -> Unit)? = null
 
     fun retryArtist() {
-        val backToSearch = returnToSearchFromArtist
         lastArtistOpen?.invoke(true)
-        returnToSearchFromArtist = backToSearch
     }
 
     private fun resetArtistExtras() {
@@ -4767,8 +4747,10 @@ class MusicViewModel(
             val wasFavorite = favoritesRepository.isFavorite(track.id)
             tellYandexRadio(track, if (wasFavorite) "unlike" else "like")
             if (!wasFavorite) {
-                multiWave?.mixer?.recordPositive(track)
-                trackRadio?.takeIf { it.source == waveSourceOf(track) }?.mixer?.recordPositive(track)
+                multiWave?.let { mw -> mw.mixer.recordPositive(track, weight = 1.8, activeSources = mw.sources) }
+                trackRadio?.takeIf { it.source == waveSourceOf(track) }?.let { trs ->
+                    trs.mixer.recordPositive(track, weight = 1.8, activeSources = listOf(trs.source))
+                }
             }
             val likedCacheKey = when {
                 track.spotifyId != null -> SPOTIFY_LIKED
@@ -5622,12 +5604,12 @@ class MusicViewModel(
 
     fun openPlaylist(playlist: Playlist) {
         _selectedPlaylistId.value = playlist.id
-        _screen.value = AppScreen.PLAYLIST_DETAIL
+        pushScreen(AppScreen.PLAYLIST_DETAIL)
     }
 
     fun closePlaylist() {
         _selectedPlaylistId.value = null
-        _screen.value = AppScreen.HOME
+        popScreen(AppScreen.PLAYLIST_DETAIL)
     }
 
     fun updatePlaylistArtwork(playlistId: String, uriString: String?) {
@@ -7445,6 +7427,7 @@ class MusicViewModel(
         var yandex: YandexRadio? = null
         val discoveredSeeds = java.util.EnumMap<WaveSource, ArrayDeque<SoundCloudTrack>>(WaveSource::class.java)
         val bridgedTasteIds = HashSet<Long>()
+        val bridgedAnchors = HashMap<Pair<WaveSource, Long>, SoundCloudTrack>()
         @Volatile
         var scLikedCache: List<SoundCloudTrack>? = null
         @Volatile
@@ -7572,9 +7555,10 @@ class MusicViewModel(
                 yandexRadio = radio
             }
             ActiveRadioKind.MULTI_WAVE -> {
-                val sources = snapshot.waveSources.ifEmpty { connectedWaveSources() }
+                val sources = snapshot.waveSources.ifEmpty { effectiveWaveSources() }
                 if (sources.isEmpty()) return
-                val mixer = createMultiWaveMixer(snapshot.wavePicks[WaveTuning.MODE]).apply { markQueued(restored) }
+                val tasteProfile = loadWaveTasteProfile()
+                val mixer = createMultiWaveMixer(snapshot.wavePicks[WaveTuning.MODE], tasteProfile).apply { markQueued(restored) }
                 val session = MultiWaveSession(
                     picks = snapshot.wavePicks,
                     sources = sources,
@@ -7704,10 +7688,41 @@ class MusicViewModel(
     private var radioPlayedMs = 0L
 
     private fun connectedWaveSources(): List<WaveSource> = buildList {
-        if (soundCloudConnected.value) add(WaveSource.SOUNDCLOUD)
         if (settingsRepository.yandexTokenValue().isNotBlank()) add(WaveSource.YANDEX)
+        if (soundCloudConnected.value) add(WaveSource.SOUNDCLOUD)
         if (settingsRepository.ytMusicAuth() != null) add(WaveSource.YOUTUBE)
         if (spotifyAccount.value != null) add(WaveSource.SPOTIFY)
+    }
+
+    /** Currently active sources for «Моя форма», intersected with connected services. */
+    fun effectiveWaveSources(): List<WaveSource> {
+        val connected = connectedWaveSources()
+        if (connected.isEmpty()) return emptyList()
+        val selected = settingsRepository.waveSources.value
+        val active = connected.filter { it in selected }
+        return active.ifEmpty { connected.take(1) }
+    }
+
+    /** Toggles [source] in «Моя форма», always keeping at least one connected service selected. */
+    fun toggleWaveSource(source: WaveSource) {
+        val connected = connectedWaveSources()
+        if (source !in connected) return
+        val current = effectiveWaveSources().toCollection(LinkedHashSet())
+        if (source in current) {
+            if (current.size <= 1) return
+            current.remove(source)
+        } else {
+            current.add(source)
+        }
+        settingsRepository.setWaveSources(current)
+    }
+
+    /** Enables every connected service in «Моя форма» at once. */
+    fun selectAllWaveSources() {
+        val connected = connectedWaveSources()
+        if (connected.isNotEmpty()) {
+            settingsRepository.setWaveSources(connected.toSet())
+        }
     }
 
     private suspend fun fetchSoundCloudRelated(seed: SoundCloudTrack, clientId: String): List<SoundCloudTrack> {
@@ -7784,7 +7799,7 @@ class MusicViewModel(
         _yandexWavePicks.value = picks
         settingsRepository.setYandexWavePicks(picks)
         settingsRepository.setYandexWaveSession(null)
-        if (_yandexWaveOn.value) playYandexWave()
+        if (_yandexWaveOn.value && !settingsRepository.multiServiceWave.value) playYandexWave()
     }
 
     /**
@@ -7855,7 +7870,7 @@ class MusicViewModel(
         android.widget.Toast.makeText(context, toastMessage, android.widget.Toast.LENGTH_SHORT).show()
 
         if (sessionMixer != null) {
-            sessionMixer.recordDislike(track)
+            val pivot = sessionMixer.recordDislike(track)
             val mw = multiWave
             val trSession = trackRadio
             viewModelScope.launch {
@@ -7866,7 +7881,11 @@ class MusicViewModel(
                     if (idx >= 0) {
                         val beforeAndCurrent = current.subList(0, idx + 1)
                         val after = current.subList(idx + 1, current.size)
-                        val cleanedAfter = after.filterNot { it.id !in pinnedQueueIds && sessionMixer.isDisliked(it) }
+                        val cleanedAfter = if (pivot && mw != null && multiWave === mw) {
+                            after.filter { it.id in pinnedQueueIds }
+                        } else {
+                            after.filterNot { it.id !in pinnedQueueIds && sessionMixer.isSuppressed(it) }
+                        }
                         if (cleanedAfter.size != after.size) {
                             val updated = beforeAndCurrent + cleanedAfter
                             val stubs = updated.map { t ->
@@ -7884,7 +7903,14 @@ class MusicViewModel(
                         refillIndex = idx
                     }
                 }
-                if (refillIndex >= 0) refillActiveRadio(refillIndex)
+                if (pivot && mw != null && multiWave === mw) {
+                    mw.yandex = null
+                    settingsRepository.setYandexWaveSession(null)
+                    mw.mixer.pickTasteAnchor(userTastePool(mw))?.let { freshAnchor ->
+                        mw.mixer.setSessionAnchor(freshAnchor, mw.sources)
+                    }
+                }
+                if (refillIndex >= 0) refillActiveRadio(refillIndex, force = pivot)
                 musicPlayer.skipNext()
             }
         } else {
@@ -7901,13 +7927,14 @@ class MusicViewModel(
      */
     fun startWaveFromOutside() {
         val multi = settingsRepository.multiServiceWave.value
-        val hasAny = if (multi) connectedWaveSources().isNotEmpty() else settingsRepository.yandexTokenValue().isNotBlank()
-        if (!hasAny) {
-            val msg = if (multi) {
-                tr("Подключите хотя бы один сервис в настройках, чтобы запустить волну")
-            } else {
-                tr("Чтобы слушать волну, войдите в Яндекс Музыку в настройках")
+        if (multi) {
+            if (effectiveWaveSources().isEmpty()) {
+                val msg = tr("Подключите хотя бы один сервис в настройках, чтобы запустить волну")
+                android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show()
+                return
             }
+        } else if (settingsRepository.yandexTokenValue().isBlank()) {
+            val msg = tr("Войдите в Яндекс Музыку в настройках, чтобы запустить «Мою волну»")
             android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show()
             return
         }
@@ -7928,30 +7955,42 @@ class MusicViewModel(
     }
 
     /**
-     * Plays "Моя волна": when Multi-Service Wave is enabled in settings, blends recommendations
-     * from every connected service into one endless stream; otherwise runs Yandex Rotor's wave.
+     * Plays "Моя форма":
+     * - When Multi-Wave is OFF in settings: pure Yandex Music Rotor wave tuned by Mood & Familiarity.
+     * - When Multi-Wave is ON in settings: Multi-Wave v2 across the user's selected services
+     *   (falling back to direct Yandex Rotor if only Yandex is selected).
      */
     fun playYandexWave() {
-        if (settingsRepository.multiServiceWave.value) {
-            val sources = connectedWaveSources()
-            if (sources.isEmpty()) {
+        if (!settingsRepository.multiServiceWave.value) {
+            if (settingsRepository.yandexTokenValue().isBlank()) {
                 Toast.makeText(
                     context,
-                    tr("Подключите хотя бы один сервис в настройках, чтобы запустить волну"),
+                    tr("Войдите в Яндекс Музыку в настройках, чтобы запустить «Мою волну»"),
                     Toast.LENGTH_LONG
                 ).show()
                 return
             }
-            if (sources.size > 1 || WaveSource.YANDEX !in sources) {
-                playMultiServiceWave(sources)
-                return
-            }
+            playYandexWaveDirect(usePicks = true)
+            return
         }
-        playYandexWaveDirect()
+        val sources = effectiveWaveSources()
+        if (sources.isEmpty()) {
+            Toast.makeText(
+                context,
+                tr("Подключите хотя бы один сервис в настройках, чтобы запустить волну"),
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        if (sources.size == 1 && sources.first() == WaveSource.YANDEX) {
+            playYandexWaveDirect(usePicks = false)
+            return
+        }
+        playMultiServiceWave(sources)
     }
 
-    private fun playYandexWaveDirect() {
-        val seeds = listOf(YANDEX_WAVE_SEED) + _yandexWavePicks.value.values
+    private fun playYandexWaveDirect(usePicks: Boolean = true) {
+        val seeds = if (usePicks) listOf(YANDEX_WAVE_SEED) + _yandexWavePicks.value.values else listOf(YANDEX_WAVE_SEED)
         yandexWaveJob?.cancel()
         _yandexWaveStarting.value = true
         val token = ++yandexWaveToken
@@ -8012,14 +8051,29 @@ class MusicViewModel(
         }
     }
 
-    private fun createMultiWaveMixer(mode: String?): MultiServiceWaveMixer {
+    private suspend fun loadWaveTasteProfile(): WaveTasteProfile {
+        val plays = withContext(Dispatchers.IO) {
+            runCatching { PlayLog.read(context) }.getOrDefault(emptyList())
+        }.takeLast(1200).map { p ->
+            WavePlaySample(id = p.id, artist = p.artist, atMs = p.at, playedMs = p.ms)
+        }
+        val favs = favoritesRepository.favorites.value.map { it.toSoundCloudTrack() }
+        val hist = history.value.take(100)
+        return buildWaveTasteProfile(plays = plays, favorites = favs, recentHistory = hist)
+    }
+
+    private fun createMultiWaveMixer(
+        mode: String?,
+        tasteProfile: WaveTasteProfile = WaveTasteProfile.EMPTY
+    ): MultiServiceWaveMixer {
         val mixer = MultiServiceWaveMixer(
             initialSeenIds = settingsRepository.multiWaveHeardIds(),
-            initialSeenFingerprints = settingsRepository.multiWaveHeardFingerprints()
+            initialSeenFingerprints = settingsRepository.multiWaveHeardFingerprints(),
+            initialTasteProfile = tasteProfile
         )
         if (mode != "settingDiversity:favorite") {
             // Avoid immediately re-playing tracks the user just listened to before starting the wave.
-            mixer.markQueued(history.value.take(60))
+            mixer.markQueued(history.value.take(40))
         }
         return mixer
     }
@@ -8045,29 +8099,35 @@ class MusicViewModel(
             .filter { track ->
                 track.urn?.startsWith("local:") != true &&
                     !track.title.isNullOrBlank() &&
-                    !session.mixer.isDisliked(track)
+                    !session.mixer.isSuppressed(track)
             }
             .distinctBy { it.id }
+    }
+
+    private fun trackBridgeQuery(track: SoundCloudTrack): String? {
+        val artist = track.artists?.firstOrNull()?.username?.takeIf { it.isNotBlank() && it != "Spotify" }
+            ?: track.user?.username?.takeIf { it.isNotBlank() && it != "Spotify" }
+            ?: ""
+        val title = com.example.myapplication.data.cleanAudioTitle(track.title.orEmpty()).trim()
+        return if (artist.isNotEmpty() && !title.lowercase().contains(artist.lowercase())) {
+            "$artist $title".trim()
+        } else {
+            title.ifEmpty { track.title.orEmpty().trim() }
+        }.takeIf { it.length >= 2 }
     }
 
     private fun pickCrossServiceTasteQuery(session: MultiWaveSession): String? {
         val pool = userTastePool(session)
         if (pool.isEmpty()) return null
         val fresh = pool.filter { it.id !in session.bridgedTasteIds }
-        val picked = (fresh.ifEmpty {
-            session.bridgedTasteIds.clear()
-            pool
-        }).randomOrNull() ?: return null
-        session.bridgedTasteIds.add(picked.id)
-        val artist = picked.artists?.firstOrNull()?.username?.takeIf { it.isNotBlank() && it != "Spotify" }
-            ?: picked.user?.username?.takeIf { it.isNotBlank() && it != "Spotify" }
-            ?: ""
-        val title = com.example.myapplication.data.cleanAudioTitle(picked.title.orEmpty()).trim()
-        return if (artist.isNotEmpty() && !title.lowercase().contains(artist.lowercase())) {
-            "$artist $title".trim()
-        } else {
-            title.ifEmpty { picked.title.orEmpty().trim() }
-        }.takeIf { it.length >= 2 }
+        val chosen = session.mixer.pickTasteAnchor(
+            fresh.ifEmpty {
+                session.bridgedTasteIds.clear()
+                pool
+            }
+        ) ?: return null
+        session.bridgedTasteIds.add(chosen.id)
+        return trackBridgeQuery(chosen)
     }
 
     private fun playMultiServiceWave(sources: List<WaveSource>) {
@@ -8075,15 +8135,20 @@ class MusicViewModel(
         spotifyRadioJob?.cancel()
         trackRadioJob?.cancel()
         _yandexWaveStarting.value = true
-        val picks = _yandexWavePicks.value
+        val picks = emptyMap<String, String>()
         val token = ++yandexWaveToken
         yandexWaveJob = viewModelScope.launch {
             try {
+                val tasteProfile = loadWaveTasteProfile()
                 val session = MultiWaveSession(
                     picks = picks,
                     sources = sources,
-                    mixer = createMultiWaveMixer(picks[WaveTuning.MODE])
+                    mixer = createMultiWaveMixer(picks[WaveTuning.MODE], tasteProfile)
                 )
+                // Pick one coherent PlayLog-weighted vibe anchor so every selected service converges.
+                session.mixer.pickTasteAnchor(userTastePool(session))?.let { anchor ->
+                    session.mixer.setSessionAnchor(anchor, sources)
+                }
                 val target = maxOf(WAVE_MIN_START_TRACKS + 4, sources.size * 3)
                 val (batch, firstYandexBatchId) = fetchMultiServiceWaveBatch(session, targetCount = target)
                 if (batch.isEmpty()) {
@@ -8091,7 +8156,7 @@ class MusicViewModel(
                 }
                 Log.d(
                     "MusicViewModel",
-                    "Multi-service wave (${sources.joinToString()}): ${batch.size} tracks"
+                    "Multi-service wave v2 (${sources.joinToString()}): ${batch.size} tracks"
                 )
                 playQueuedTrackInternal(batch.first(), batch, multiWaveSession = session)
                 val yr = session.yandex
@@ -8118,7 +8183,7 @@ class MusicViewModel(
         targetCount: Int
     ): Pair<List<SoundCloudTrack>, String?> = coroutineScope {
         val mode = session.picks[WaveTuning.MODE]
-        val perServiceTarget = maxOf(4, targetCount / session.sources.size.coerceAtLeast(1) + 2)
+        val perServiceTarget = maxOf(5, targetCount / session.sources.size.coerceAtLeast(1) + 3)
         var firstYandexBatchId: String? = null
 
         val jobs = session.sources.associateWith { source ->
@@ -8148,30 +8213,24 @@ class MusicViewModel(
             val list = deferred.await()
             if (list.isNotEmpty()) byService[source] = list
         }
-        val excludeIds = when (mode) {
-            "settingDiversity:discover" -> {
-                val out = HashSet<Long>()
-                favoritesRepository.favorites.value.mapTo(out) { it.id }
-                playlistsRepository.playlists.value.forEach { pl -> pl.tracks.mapTo(out) { it.id } }
-                history.value.mapTo(out) { it.id }
-                session.scLikedCache?.mapTo(out) { it.id }
-                session.spLikedCache?.mapTo(out) { it.id }
-                out
-            }
-            "settingDiversity:favorite" -> emptySet()
-            else -> {
-                // In default wave mode, keep the user's already-downloaded daily tracks from dominating
-                // unless Rotor/radio specifically surfaces them and nothing fresher is available.
-                favoritesRepository.favorites.value.mapTo(HashSet()) { it.id }
-            }
+        val comfortFavorites = HashSet<Long>(favoritesRepository.favorites.value.size + 64).apply {
+            favoritesRepository.favorites.value.mapTo(this) { it.id }
+            session.scLikedCache?.mapTo(this) { it.id }
+            session.spLikedCache?.mapTo(this) { it.id }
         }
-        val mixed = session.mixer.mix(byService, targetCount, excludeIds)
+        val mixed = session.mixer.mix(
+            byService = byService,
+            targetCount = targetCount,
+            excludeIds = emptySet(),
+            comfortFavoriteIds = comfortFavorites
+        )
         session.rememberSeeds(mixed)
         persistMultiWaveHistory(session.mixer)
         Log.i(
             "MusicViewModel",
-            "Multi-wave batch raw={${byService.entries.joinToString { "${it.key}=${it.value.size}" }}} " +
-                "mixed=${mixed.size} dist=${mixed.groupingBy(::waveSourceOf).eachCount()}"
+            "Multi-wave v2 batch raw={${byService.entries.joinToString { "${it.key}=${it.value.size}" }}} " +
+                "mixed=${mixed.size} dist=${mixed.groupingBy(::waveSourceOf).eachCount()} " +
+                "bandit=${session.mixer.serviceBanditMeans(session.sources).entries.joinToString { "${it.key}=${"%.2f".format(it.value)}" }}"
         )
         mixed to firstYandexBatchId
     }
@@ -8228,12 +8287,12 @@ class MusicViewModel(
         if (clientId.isBlank()) return@coroutineScope emptyList()
         val favs = favoritesRepository.favorites.value
             .map { it.toSoundCloudTrack() }
-            .filter { isSoundCloudTrack(it) && !session.mixer.isDisliked(it) }
+            .filter { isSoundCloudTrack(it) && !session.mixer.isSuppressed(it) }
         val userPlaylistTracks = playlistsRepository.playlists.value
             .flatMap { it.tracks }
             .map { it.toSoundCloudTrack() }
-            .filter { isSoundCloudTrack(it) && !session.mixer.isDisliked(it) }
-        val hist = history.value.filter { isSoundCloudTrack(it) && !session.mixer.isDisliked(it) }
+            .filter { isSoundCloudTrack(it) && !session.mixer.isSuppressed(it) }
+        val hist = history.value.filter { isSoundCloudTrack(it) && !session.mixer.isSuppressed(it) }
         val likedRemote = session.scLikedCache ?: run {
             val uid = settingsRepository.userIdValue()
             if (uid.isNotBlank()) {
@@ -8245,18 +8304,37 @@ class MusicViewModel(
                     }.onFailure { if (it is CancellationException) throw it }.getOrNull()
                 }.orEmpty().also { if (it.isNotEmpty()) session.scLikedCache = it }
             } else emptyList()
-        }.filterNot { session.mixer.isDisliked(it) }
+        }.filterNot { session.mixer.isSuppressed(it) }
 
         val seedPool = (session.seedsFor(WaveSource.SOUNDCLOUD) + favs + likedRemote + userPlaylistTracks + hist)
             .distinctBy { it.id }
-        val seeds = session.mixer.pickSeeds(WaveSource.SOUNDCLOUD, seedPool, count = 2).toMutableList()
+        val seeds = ArrayList<SoundCloudTrack>(2)
+
+        // Cross-service vibe steering: bridge the active vibe anchor enjoyed on another service first.
+        session.mixer.consumeCrossBridgeAnchor(WaveSource.SOUNDCLOUD)?.let { anchor ->
+            val cached = session.bridgedAnchors[WaveSource.SOUNDCLOUD to anchor.id]
+            val bridged = cached ?: trackBridgeQuery(anchor)?.let { q ->
+                withTimeoutOrNull(4_000L) {
+                    runCatching {
+                        service.searchTracks(q, clientId, limit = 6).collection
+                            .firstOrNull { isPlayableTrack(it) && !session.mixer.isSuppressed(it) }
+                    }.onFailure { if (it is CancellationException) throw it }.getOrNull()
+                }?.also { session.bridgedAnchors[WaveSource.SOUNDCLOUD to anchor.id] = it }
+            }
+            if (bridged != null) seeds.add(bridged)
+        }
+
+        if (seeds.size < 2) {
+            val picked = session.mixer.pickSeeds(WaveSource.SOUNDCLOUD, seedPool, count = 2 - seeds.size)
+            picked.forEach { s -> if (seeds.none { it.id == s.id }) seeds.add(s) }
+        }
         if (seeds.size < 2) {
             val query = pickCrossServiceTasteQuery(session)
             if (query != null) {
                 val bridged = withTimeoutOrNull(4_000L) {
                     runCatching {
                         service.searchTracks(query, clientId, limit = 8).collection
-                            .firstOrNull { isPlayableTrack(it) && !session.mixer.isDisliked(it) }
+                            .firstOrNull { isPlayableTrack(it) && !session.mixer.isSuppressed(it) }
                     }.onFailure { if (it is CancellationException) throw it }.getOrNull()
                 }
                 if (bridged != null && seeds.none { it.id == bridged.id }) seeds.add(bridged)
@@ -8270,9 +8348,10 @@ class MusicViewModel(
                 }.orEmpty()
             }
         }
-        val related = relatedJobs.flatMap { it.await() }.distinctBy { it.id }.shuffled()
+        // Preserve SoundCloud's native relevance rank across seeds (no .shuffled()).
+        val related = interleaveByRank(relatedJobs.map { it.await() })
         when (mode) {
-            "settingDiversity:favorite" -> ((favs + likedRemote + userPlaylistTracks).distinctBy { it.id }.shuffled() + related).distinctBy { it.id }
+            "settingDiversity:favorite" -> interleaveByRank(listOf((favs + likedRemote + userPlaylistTracks).distinctBy { it.id }, related))
             else -> related
         }
     }
@@ -8284,23 +8363,42 @@ class MusicViewModel(
         if (settingsRepository.ytMusicAuth() == null) return@coroutineScope emptyList()
         val favs = favoritesRepository.favorites.value
             .map { it.toSoundCloudTrack() }
-            .filter { it.youTubeVideoId != null && !session.mixer.isDisliked(it) }
+            .filter { it.youTubeVideoId != null && !session.mixer.isSuppressed(it) }
         val userPlaylistTracks = playlistsRepository.playlists.value
             .flatMap { it.tracks }
             .map { it.toSoundCloudTrack() }
-            .filter { it.youTubeVideoId != null && !session.mixer.isDisliked(it) }
-        val hist = history.value.filter { it.youTubeVideoId != null && !session.mixer.isDisliked(it) }
+            .filter { it.youTubeVideoId != null && !session.mixer.isSuppressed(it) }
+        val hist = history.value.filter { it.youTubeVideoId != null && !session.mixer.isSuppressed(it) }
 
         val seedPool = (session.seedsFor(WaveSource.YOUTUBE) + favs + userPlaylistTracks + hist)
             .distinctBy { it.id }
-        val seeds = session.mixer.pickSeeds(WaveSource.YOUTUBE, seedPool, count = if (seedPool.size >= 8) 2 else 1).toMutableList()
+        val seeds = ArrayList<SoundCloudTrack>(2)
+
+        session.mixer.consumeCrossBridgeAnchor(WaveSource.YOUTUBE)?.let { anchor ->
+            val cached = session.bridgedAnchors[WaveSource.YOUTUBE to anchor.id]
+            val bridged = cached ?: trackBridgeQuery(anchor)?.let { q ->
+                withTimeoutOrNull(4_500L) {
+                    runCatching {
+                        ytMusic.searchAudioCandidates(q).songs
+                            .firstOrNull { it.youTubeVideoId != null && !session.mixer.isSuppressed(it) }
+                    }.onFailure { if (it is CancellationException) throw it }.getOrNull()
+                }?.also { session.bridgedAnchors[WaveSource.YOUTUBE to anchor.id] = it }
+            }
+            if (bridged != null) seeds.add(bridged)
+        }
+
+        val wanted = if (seedPool.size >= 6 || seeds.isNotEmpty()) 2 else 1
+        if (seeds.size < wanted) {
+            val picked = session.mixer.pickSeeds(WaveSource.YOUTUBE, seedPool, count = wanted - seeds.size)
+            picked.forEach { s -> if (seeds.none { it.id == s.id }) seeds.add(s) }
+        }
         if (seeds.size < 2) {
             val query = pickCrossServiceTasteQuery(session)
             if (query != null) {
                 val bridged = withTimeoutOrNull(4_500L) {
                     runCatching {
                         ytMusic.searchAudioCandidates(query).songs
-                            .firstOrNull { it.youTubeVideoId != null && !session.mixer.isDisliked(it) }
+                            .firstOrNull { it.youTubeVideoId != null && !session.mixer.isSuppressed(it) }
                     }.onFailure { if (it is CancellationException) throw it }.getOrNull()
                 }
                 if (bridged != null && seeds.none { it.id == bridged.id }) seeds.add(bridged)
@@ -8324,9 +8422,10 @@ class MusicViewModel(
                 }.orEmpty()
             }
         }
-        val radio = radioJobs.flatMap { it.await() }.distinctBy { it.id }.shuffled()
+        // Preserve YouTube RDAMVM native relevance ordering (no .shuffled()).
+        val radio = interleaveByRank(radioJobs.map { it.await() })
         when (mode) {
-            "settingDiversity:favorite" -> ((favs + userPlaylistTracks).distinctBy { it.id }.shuffled() + radio).distinctBy { it.id }
+            "settingDiversity:favorite" -> interleaveByRank(listOf((favs + userPlaylistTracks).distinctBy { it.id }, radio))
             else -> radio
         }
     }
@@ -8338,14 +8437,19 @@ class MusicViewModel(
         if (spotifyAccount.value == null) return@coroutineScope emptyList()
         val favs = favoritesRepository.favorites.value
             .map { it.toSoundCloudTrack() }
-            .filter { it.spotifyId != null && !session.mixer.isDisliked(it) }
+            .filter { it.spotifyId != null && !session.mixer.isSuppressed(it) }
         val userPlaylistTracks = playlistsRepository.playlists.value
             .flatMap { it.tracks }
             .map { it.toSoundCloudTrack() }
-            .filter { it.spotifyId != null && !session.mixer.isDisliked(it) }
-        val hist = history.value.filter { it.spotifyId != null && !session.mixer.isDisliked(it) }
+            .filter { it.spotifyId != null && !session.mixer.isSuppressed(it) }
+        val hist = history.value.filter { it.spotifyId != null && !session.mixer.isSuppressed(it) }
         val localPool = (session.seedsFor(WaveSource.SPOTIFY) + favs + userPlaylistTracks + hist).distinctBy { it.id }
-        val bridgeQuery = if (localPool.size < 2) pickCrossServiceTasteQuery(session) else null
+
+        val liveAnchor = session.mixer.consumeCrossBridgeAnchor(WaveSource.SPOTIFY)
+        val anchorQuery = liveAnchor?.takeIf { (WaveSource.SPOTIFY to it.id) !in session.bridgedAnchors }
+            ?.let(::trackBridgeQuery)
+        val bridgeQuery = anchorQuery ?: if (localPool.size < 2) pickCrossServiceTasteQuery(session) else null
+
         val likedDeferred = async {
             session.spLikedCache ?: run {
                 withTimeoutOrNull(4_500L) {
@@ -8360,27 +8464,39 @@ class MusicViewModel(
             else withTimeoutOrNull(4_500L) {
                 runCatching {
                     spotify.search(bridgeQuery).tracks
-                        .firstOrNull { it.spotifyId != null && !session.mixer.isDisliked(it) }
+                        .firstOrNull { it.spotifyId != null && !session.mixer.isSuppressed(it) }
                 }.onFailure { if (it is CancellationException) throw it }.getOrNull()
             }
         }
-        val likedRemote = likedDeferred.await().filterNot { session.mixer.isDisliked(it) }
+        val likedRemote = likedDeferred.await().filterNot { session.mixer.isSuppressed(it) }
         val seedPool = (localPool + likedRemote).distinctBy { it.id }
-        val seeds = session.mixer.pickSeeds(WaveSource.SPOTIFY, seedPool, count = if (seedPool.size >= 8) 2 else 1).toMutableList()
+        val seeds = ArrayList<SoundCloudTrack>(2)
+
+        if (liveAnchor != null) {
+            val bridged = session.bridgedAnchors[WaveSource.SPOTIFY to liveAnchor.id]
+                ?: bridgedDeferred.await()?.also { session.bridgedAnchors[WaveSource.SPOTIFY to liveAnchor.id] = it }
+            if (bridged != null) seeds.add(bridged)
+        }
+
+        val wanted = if (seedPool.size >= 6 || seeds.isNotEmpty()) 2 else 1
+        if (seeds.size < wanted) {
+            val picked = session.mixer.pickSeeds(WaveSource.SPOTIFY, seedPool, count = wanted - seeds.size)
+            picked.forEach { s -> if (seeds.none { it.id == s.id }) seeds.add(s) }
+        }
         if (seeds.size < 2) {
-            val bridged = bridgedDeferred.await() ?: run {
+            val bridged = (if (liveAnchor == null) bridgedDeferred.await() else null) ?: run {
                 val fallbackQuery = if (bridgeQuery == null) pickCrossServiceTasteQuery(session) else null
                 if (fallbackQuery != null) {
                     withTimeoutOrNull(4_500L) {
                         runCatching {
                             spotify.search(fallbackQuery).tracks
-                                .firstOrNull { it.spotifyId != null && !session.mixer.isDisliked(it) }
+                                .firstOrNull { it.spotifyId != null && !session.mixer.isSuppressed(it) }
                         }.onFailure { if (it is CancellationException) throw it }.getOrNull()
                     }
                 } else null
             }
             if (bridged != null && seeds.none { it.id == bridged.id }) seeds.add(bridged)
-        } else {
+        } else if (liveAnchor == null) {
             bridgedDeferred.cancel()
         }
         val seedIds = seeds.mapTo(HashSet()) { it.id }
@@ -8399,9 +8515,10 @@ class MusicViewModel(
                 }.orEmpty()
             }
         }
-        val related = relatedJobs.flatMap { it.await() }.distinctBy { it.id }.shuffled()
+        // Preserve Spotify inspiredby-mix native relevance ordering (no .shuffled()).
+        val related = interleaveByRank(relatedJobs.map { it.await() })
         when (mode) {
-            "settingDiversity:favorite" -> ((favs + likedRemote + userPlaylistTracks).distinctBy { it.id }.shuffled() + related).distinctBy { it.id }
+            "settingDiversity:favorite" -> interleaveByRank(listOf((favs + likedRemote + userPlaylistTracks).distinctBy { it.id }, related))
             else -> related
         }
     }
@@ -8708,6 +8825,57 @@ class MusicViewModel(
         }
     }
 
+    private fun handleMultiWaveSkipTail(
+        session: MultiWaveSession,
+        currentTrackId: Long,
+        vibePivot: Boolean,
+        purgeArtist: String?
+    ) {
+        viewModelScope.launch {
+            var refillIdx = -1
+            queueMutex.withLock {
+                if (multiWave !== session) return@withLock
+                val current = _activeQueue.value
+                val idx = current.indexOfFirst { it.id == currentTrackId }
+                if (idx < 0) return@withLock
+                val beforeAndCurrent = current.subList(0, idx + 1)
+                val after = current.subList(idx + 1, current.size)
+                val cleanedAfter = if (vibePivot) {
+                    after.filter { it.id in pinnedQueueIds }
+                } else if (purgeArtist != null) {
+                    after.filterNot { it.id !in pinnedQueueIds && waveLeadArtistKey(it) == purgeArtist }
+                } else {
+                    after
+                }
+                if (cleanedAfter.size != after.size) {
+                    val updated = beforeAndCurrent + cleanedAfter
+                    val stubs = updated.map { t ->
+                        t.toQueueTrack(localStreamUrl(t.id) ?: resolvedUrls[t.id] ?: placeholderStreamUrl(t))
+                    }
+                    if (musicPlayer.reorderQueueKeepingCurrent(stubs, idx)) {
+                        _activeQueue.value = updated
+                        originalQueue = updated
+                        session.tailId = updated.lastOrNull()?.id
+                        persistRadioState()
+                    }
+                }
+                refillIdx = idx
+            }
+            if (multiWave !== session) return@launch
+            if (vibePivot) {
+                Log.i("MusicViewModel", "Multi-wave v2 Vibe Pivot triggered after consecutive early skips")
+                session.yandex = null
+                settingsRepository.setYandexWaveSession(null)
+                session.mixer.pickTasteAnchor(userTastePool(session))?.let { freshAnchor ->
+                    session.mixer.setSessionAnchor(freshAnchor, session.sources)
+                }
+                if (refillIdx >= 0) refillMultiServiceWave(refillIdx, force = true)
+            } else if (refillIdx >= 0) {
+                refillMultiServiceWave(refillIdx, force = false)
+            }
+        }
+    }
+
     /**
      * Follows playback for any active radio or wave: how far the playing track gets, and each
      * change of track — the one left is reported finished or skipped, the new one started, and
@@ -8733,9 +8901,30 @@ class MusicViewModel(
                         val leftTrack = _activeQueue.value.firstOrNull { it.id == left }
                         val duration = leftTrack?.duration ?: 0L
                         val finished = duration > 0 && radioPlayedMs >= duration - RADIO_FINISHED_SLACK_MS
-                        if (finished && leftTrack != null) {
-                            multiWave?.mixer?.recordPositive(leftTrack)
-                            trackRadio?.takeIf { it.source == waveSourceOf(leftTrack) }?.mixer?.recordPositive(leftTrack)
+                        if (leftTrack != null) {
+                            val mw = multiWave
+                            if (mw != null) {
+                                if (finished) {
+                                    mw.mixer.recordPositive(leftTrack, weight = 1.0, activeSources = mw.sources)
+                                } else {
+                                    val outcome = mw.mixer.recordSkip(
+                                        track = leftTrack,
+                                        playedMs = radioPlayedMs,
+                                        durationMs = duration,
+                                        activeSources = mw.sources
+                                    )
+                                    if (trackId != null && (outcome.vibePivot || outcome.purgeArtist != null)) {
+                                        handleMultiWaveSkipTail(mw, trackId, outcome.vibePivot, outcome.purgeArtist)
+                                    }
+                                }
+                            }
+                            trackRadio?.takeIf { it.source == waveSourceOf(leftTrack) }?.let { trs ->
+                                if (finished) {
+                                    trs.mixer.recordPositive(leftTrack, weight = 1.0, activeSources = listOf(trs.source))
+                                } else {
+                                    trs.mixer.recordSkip(leftTrack, radioPlayedMs, duration, activeSources = listOf(trs.source))
+                                }
+                            }
                         }
                         if (rotor != null && leftTrack != null) {
                             val batch = rotor.batchOf[left]
@@ -8967,6 +9156,11 @@ class MusicViewModel(
         viewModelScope.launch {
             settingsRepository.multiServiceWave.drop(1).distinctUntilChanged().collect {
                 if (_yandexWaveOn.value) playYandexWave()
+            }
+        }
+        viewModelScope.launch {
+            settingsRepository.waveSources.drop(1).distinctUntilChanged().collect {
+                if (_yandexWaveOn.value && settingsRepository.multiServiceWave.value) playYandexWave()
             }
         }
     }

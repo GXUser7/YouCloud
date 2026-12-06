@@ -120,7 +120,7 @@
     <button class="icon-btn l glassy" onclick={close} aria-label={tr('Свернуть')}><Icon name="keyboard_arrow_down" size={30} /></button>
     <div class="from">
       <span class="overline">{player.wave ? tr('Моя волна') : tr('Играет из')}</span>
-      <span class="ctx ellipsis">{player.wave ? tr('Яндекс Музыка') : player.context || serviceName(t.service)}</span>
+      <span class="ctx ellipsis">{player.wave ? (player.radio?.kind === 'multi' && (player.radio.sources?.length ?? 0) > 1 ? tr('Мультиволна') : serviceName(t.service)) : player.context || serviceName(t.service)}</span>
     </div>
     <TrackMenu id={t.id} large inPlayer onleave={close} />
   </header>

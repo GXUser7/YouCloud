@@ -522,15 +522,13 @@ fun MusicScreen(viewModel: MusicViewModel) {
         label = "pages"
     )
     var pagePulled by remember { mutableStateOf(false) }
-    // A page opened from another page (the friends from the profile): pulled down, it uncovers
-    // that page rather than home.
-    val pageUnder by remember { derivedStateOf { viewModel.pageUnder(pages.targetState) } }
-    // The page being pulled off, as the pull began, and whether what it uncovers is home. Read
-    // from the page pulled, not from where the screens are going: the friends closed onto the
-    // profile under them, the pull is still on for a frame or two after, and read from the profile
-    // — with no page under it — home showed over it a moment, whole, then faded away under it.
+    // The page being pulled off, as the pull began, and what lies under it (or home when null).
+    // Read from the page pulled, not from where the screens are going: once closed onto the page
+    // under it, the pull stays on for a frame or two while the outgoing page disposes, and reading
+    // from the new targetState would flash home or mount the next page under it for a frame.
     var pulledPage by remember { mutableStateOf<AppScreen?>(null) }
-    val homeUnderPull by remember { derivedStateOf { pagePulled && viewModel.pageUnder(pulledPage) == null } }
+    val pageUnder by remember { derivedStateOf { if (pagePulled) viewModel.pageUnder(pulledPage) else null } }
+    val homeUnderPull by remember { derivedStateOf { pagePulled && pageUnder == null } }
     val mixShown = remember { MutableTransitionState(false) }
     // It stays under the player opened from it, as any screen does: hidden while the player was
     // up, it went away with its list and came back in from the top of it, and pulling the player
@@ -601,10 +599,11 @@ fun MusicScreen(viewModel: MusicViewModel) {
     // What each service's home opens on, in its big carousel (see HomeSetupOverlay).
     val homeHeroes by viewModel.settingsRepo.homeHeroes.collectAsState()
     val multiServiceWave by viewModel.settingsRepo.multiServiceWave.collectAsState()
+    val waveSources by viewModel.settingsRepo.waveSources.collectAsState()
+    val yandexWavePicks by viewModel.yandexWavePicks.collectAsState()
     val activeRadioKind by viewModel.activeRadioKind.collectAsState()
     val yandexWaveOn by viewModel.yandexWaveOn.collectAsState()
     val yandexRadioOn by viewModel.yandexRadioOn.collectAsState()
-    val yandexWavePicks by viewModel.yandexWavePicks.collectAsState()
     val trackFx by viewModel.trackFx.collectAsState()
     val playerFxButton by viewModel.settingsRepo.playerFxButton.collectAsState()
     val yandexWaveStarting by viewModel.yandexWaveStarting.collectAsState()
@@ -793,6 +792,7 @@ fun MusicScreen(viewModel: MusicViewModel) {
                 LocalPagePulled provides { pulled ->
                     if (pulled && !pagePulled) pulledPage = pages.targetState
                     pagePulled = pulled
+                    if (!pulled) pulledPage = null
                 }
             ) {
             // Home at the bottom, always there: a page over it pulled down shows it under the page
@@ -858,24 +858,33 @@ fun MusicScreen(viewModel: MusicViewModel) {
                             yandexPlaylists = yandexPlaylists,
                             yandexShelves = yandexShelves,
                             onPlayYandexTrack = { track, queue -> viewModel.playYandexTrack(track, queue) },
-                            wave = HomeWave(
-                                on = yandexWaveOn,
-                                starting = yandexWaveStarting,
-                                picks = yandexWavePicks,
-                                multiMode = multiServiceWave,
-                                multiSources = if (multiServiceWave) buildList {
-                                    if (soundCloudConnected) add(WaveSource.SOUNDCLOUD)
+                            wave = run {
+                                val availableWaveSources = buildList {
                                     if (hasYandexToken) add(WaveSource.YANDEX)
+                                    if (soundCloudConnected) add(WaveSource.SOUNDCLOUD)
                                     if (ytMusicAccount != null) add(WaveSource.YOUTUBE)
                                     if (spotifyAccount != null) add(WaveSource.SPOTIFY)
-                                } else emptyList(),
-                                onToggle = {
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    viewModel.toggleYandexWave()
-                                },
-                                onPick = viewModel::pickYandexWave,
-                                onReset = viewModel::resetYandexWave
-                            ),
+                                }
+                                val selectedWaveSources = availableWaveSources
+                                    .filter { it in waveSources }
+                                    .ifEmpty { availableWaveSources.take(1) }
+                                HomeWave(
+                                    on = yandexWaveOn,
+                                    starting = yandexWaveStarting,
+                                    multiMode = multiServiceWave,
+                                    picks = yandexWavePicks,
+                                    availableSources = availableWaveSources,
+                                    selectedSources = selectedWaveSources,
+                                    onToggle = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        viewModel.toggleYandexWave()
+                                    },
+                                    onPick = viewModel::pickYandexWave,
+                                    onReset = viewModel::resetYandexWave,
+                                    onToggleSource = viewModel::toggleWaveSource,
+                                    onSelectAllSources = viewModel::selectAllWaveSources
+                                )
+                            },
                             heroes = homeHeroes,
                             miniPlayerShown = currentTrackTitle != null,
                             onOpenPlaylist = viewModel::openPlaylist,
@@ -1147,43 +1156,12 @@ fun MusicScreen(viewModel: MusicViewModel) {
                     }
                 )
             }
-            androidx.compose.runtime.CompositionLocalProvider(LocalCovered provides pagesCovered) {
-            // What a page pulled off another page uncovers: that page, there as the pull begins, so
-            // that it is what shows under the pull and what stays once the page has gone. It tells
-            // nobody it is pulled: it isn't.
-            pageUnder?.let { under ->
-                if (pagePulled) androidx.compose.runtime.CompositionLocalProvider(LocalPagePulled provides {}) {
-                    Box(modifier = Modifier.fillMaxSize()) { if (under == AppScreen.SEARCH) searchPage() else accountPage(under) }
-                }
-            }
-            pages.AnimatedContent(
-                transitionSpec = {
-                    // Screens share the top-bar geometry now, so a soft fade+scale makes the bar
-                    // look like it stays put while only the content beneath it swaps.
-                    // No size animation: every screen fills the window, and animating the size only
-                    // ever showed when a screen drew nothing for a moment — it then grew out of the
-                    // top-left corner.
-                    if (pagePulled && targetState != null && viewModel.pageUnder(initialState) == targetState) {
-                        // Pulled off onto the page under it: that page is on screen already.
-                        (EnterTransition.None togetherWith androidx.compose.animation.ExitTransition.None) using null
-                    } else {
-                        // Faded on what they draw (see glassFade).
-                        (scaleIn(initialScale = 0.97f, animationSpec = tween(240)) togetherWith
-                            scaleOut(targetScale = 1.02f, animationSpec = tween(160))) using null
-                    }
-                },
-                contentKey = { it }
-            ) { screen ->
-                // Pulled off onto the page under it, that page is on screen already: no fade.
-                val fade = glassFade(enter = if (pagePulled) snap() else tween(240), exit = if (pagePulled) snap() else tween(160))
-                // Home is under the pages, not one of them.
-                if (screen != null) Box(
-                    // A touch on a page stops there: none reaches home under it.
-                    modifier = Modifier.fillMaxSize().then(fade).pointerInput(Unit) { }
-                ) {
-                when (screen) {
+            // Any overlay page over home: rendered both live in [pages] and passively underneath
+            // another page being pulled down (see [pageUnder]).
+            val renderPage: @Composable (AppScreen) -> Unit = { page ->
+                when (page) {
                     AppScreen.HOME, AppScreen.MIX_DETAIL -> Unit
-                    AppScreen.PROFILE, AppScreen.FRIENDS, AppScreen.PERSON, AppScreen.CHATS, AppScreen.CHAT -> accountPage(screen)
+                    AppScreen.PROFILE, AppScreen.FRIENDS, AppScreen.PERSON, AppScreen.CHATS, AppScreen.CHAT -> accountPage(page)
                     AppScreen.HISTORY -> HistoryScreen(
                         tracks = history,
                         favorites = favorites,
@@ -1551,8 +1529,55 @@ fun MusicScreen(viewModel: MusicViewModel) {
                             }
                         }
                     }
-
                 }
+            }
+            androidx.compose.runtime.CompositionLocalProvider(LocalCovered provides pagesCovered) {
+            // What a page pulled off another page uncovers: that page, there as the pull begins, so
+            // that it is what shows under the pull and what stays once the page has gone. It tells
+            // nobody it is pulled: it isn't.
+            pageUnder?.let { under ->
+                androidx.compose.runtime.CompositionLocalProvider(
+                    LocalPagePulled provides {},
+                    LocalPageUnder provides true,
+                    LocalPageSettled provides true
+                ) {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        androidx.compose.runtime.key(under) {
+                            renderPage(under)
+                        }
+                    }
+                }
+            }
+            pages.AnimatedContent(
+                transitionSpec = {
+                    // Screens share the top-bar geometry now, so a soft fade+scale makes the bar
+                    // look like it stays put while only the content beneath it swaps.
+                    // No size animation: every screen fills the window, and animating the size only
+                    // ever showed when a screen drew nothing for a moment — it then grew out of the
+                    // top-left corner.
+                    if (pagePulled && initialState != null && viewModel.pageUnder(initialState) == targetState) {
+                        // Pulled off onto what lies under it (another page, or home when null): it is on screen already.
+                        (EnterTransition.None togetherWith androidx.compose.animation.ExitTransition.None) using null
+                    } else {
+                        // Faded on what they draw (see glassFade).
+                        (scaleIn(initialScale = 0.97f, animationSpec = tween(240)) togetherWith
+                            scaleOut(targetScale = 1.02f, animationSpec = tween(160))) using null
+                    }
+                },
+                contentKey = { it }
+            ) { screen ->
+                val snapped = pagePulled && (pages.targetState == null || viewModel.pageUnder(pulledPage) == pages.targetState)
+                val instantHandoff = remember { pagePulled && screen != null && viewModel.pageUnder(pulledPage) == screen }
+                // Pulled off onto the page under it, that page is on screen already: no fade.
+                val fade = glassFade(enter = if (snapped) snap() else tween(240), exit = if (snapped) snap() else tween(160))
+                // Home is under the pages, not one of them.
+                if (screen != null) androidx.compose.runtime.CompositionLocalProvider(LocalPageSettled provides instantHandoff) {
+                    Box(
+                        // A touch on a page stops there: none reaches home under it.
+                        modifier = Modifier.fillMaxSize().then(fade).pointerInput(Unit) { }
+                    ) {
+                        renderPage(screen)
+                    }
                 }
             }
             }
@@ -1631,8 +1656,8 @@ fun MusicScreen(viewModel: MusicViewModel) {
             AnimatedVisibility(
                 // Not while the avatar's menu stands where it is.
                 visible = currentTrackTitle != null && (selectedTrack == null || playerPulled) && !accountMenu.open,
-                enter = if (selectedTrack != null) EnterTransition.None else slideInVertically(initialOffsetY = { it }) + fadeIn(),
-                exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(),
+                enter = if (selectedTrack != null) EnterTransition.None else slideInVertically(initialOffsetY = { it }),
+                exit = slideOutVertically(targetOffsetY = { it }),
                 modifier = Modifier
                     // Sideways, at the foot of the pane on the right, under the thumb.
                     .align(if (sideways) Alignment.BottomEnd else Alignment.BottomCenter)
@@ -1664,8 +1689,8 @@ fun MusicScreen(viewModel: MusicViewModel) {
                     LocalFrostSources provides listOf(screensFrost),
                     LocalGlass provides true
                 ) {
-                // Its glass faded on the backdrop as it fades in and out.
-                Box(modifier = glassFading()) {
+                // Faded on what it draws (see glassFade), never into an offscreen layer that breaks frosted blur.
+                Box(modifier = glassFade(enter = if (selectedTrack != null) snap() else tween(220), exit = tween(160))) {
                 PlayerBar(
                     title = currentTrackTitle.orEmpty(),
                     // Every credited artist, as the player shows them: it was only the first.
@@ -1816,6 +1841,7 @@ fun MusicScreen(viewModel: MusicViewModel) {
                             )
                         },
                         onAlbumClick = viewModel::openTrackAlbum,
+                        onSelectSpotifyVariant = viewModel::selectSpotifyAudioVariant,
                         onPulledChange = { playerPulled = it },
                         onTouchedChange = { playerTouched = it }
                     )
@@ -2117,16 +2143,19 @@ private enum class HomeCategory(private val ru: String, val service: HomeService
     val title: String get() = tr(ru)
 }
 
-/** Yandex's wave (or Multi-Service Wave when enabled) as home shows it, as "Моя форма". */
+/** "Моя форма" on home: pure Yandex Wave (Mood/Familiarity) when Multi-Wave is off, or Multi-Wave v2 source picker when on. */
 private class HomeWave(
     val on: Boolean,
     val starting: Boolean,
-    val picks: Map<String, String>,
     val multiMode: Boolean = false,
-    val multiSources: List<WaveSource> = emptyList(),
+    val picks: Map<String, String> = emptyMap(),
+    val availableSources: List<WaveSource> = emptyList(),
+    val selectedSources: List<WaveSource> = emptyList(),
     val onToggle: () -> Unit,
     val onPick: (key: String, seed: String) -> Unit,
-    val onReset: () -> Unit
+    val onReset: () -> Unit,
+    val onToggleSource: (WaveSource) -> Unit,
+    val onSelectAllSources: () -> Unit
 )
 
 /**
@@ -2966,7 +2995,7 @@ private fun HomeScreen(
             }
             val feed: @Composable (Modifier, Boolean) -> Unit = { feedModifier, header ->
                 val waveTab = if (yandexConnected) HomeService.Yandex else services.firstOrNull { it != HomeService.Downloads }
-                val showWave = shown == HomeService.Yandex || (wave.multiMode && wave.multiSources.isNotEmpty() && shown == waveTab)
+                val showWave = shown == HomeService.Yandex || (wave.multiMode && wave.availableSources.isNotEmpty() && shown == waveTab)
                 androidx.compose.runtime.CompositionLocalProvider(LocalCovered provides pageCovered) {
                 ServiceFeed(
                     service = shown,
@@ -3294,7 +3323,7 @@ private fun ServiceFeed(
                                 service = service,
                                 title = if (waveHero) tr("Моя форма") else heroShelf?.title.orEmpty(),
                                 live = heroShelf?.live == true,
-                                multiSources = if (waveHero && wave.multiMode && wave.multiSources.size > 1) wave.multiSources else emptyList()
+                                waveSources = if (waveHero && wave?.multiMode == true) wave.selectedSources else emptyList()
                             )
                             notices()
                         },
@@ -3431,14 +3460,16 @@ private fun HeroPage(
         val offset = minOf((area - sizePx - captionPx) / 2, area + peekPx - sizePx - wavePx).coerceAtLeast(0)
         val heroPlaced = subcompose("hero") {
             Box(
-                modifier = Modifier.graphicsLayer {
-                    val gone = away()
-                    val scale = 1f - 0.06f * gone
-                    scaleX = scale
-                    scaleY = scale
-                    alpha = 1f - 0.5f * gone
-                    transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 0.5f)
-                }
+                modifier = Modifier
+                    .graphicsLayer {
+                        val gone = away()
+                        val scale = 1f - 0.06f * gone
+                        scaleX = scale
+                        scaleY = scale
+                        alpha = 1f - 0.5f * gone
+                        transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 0.5f)
+                    }
+                    .glassShown { 1f - 0.5f * away() }
             ) { hero(sizePx.toDp()) }
         }.map { it.measure(loose) }
         val heroY = from + offset
@@ -3473,19 +3504,12 @@ private val HeroTitleHeight = 64.dp
  * section's name large in the middle — in a box as tall for one line as for two, for every
  * service's hero to stand at the same height.
  */
-private fun waveSourceIcon(source: WaveSource): ImageVector = when (source) {
-    WaveSource.SOUNDCLOUD -> ServiceIcons.SoundCloud
-    WaveSource.YANDEX -> ServiceIcons.YandexMusic
-    WaveSource.YOUTUBE -> ServiceIcons.YouTubeMusic
-    WaveSource.SPOTIFY -> ServiceIcons.Spotify
-}
-
 @Composable
 private fun HeroTitle(
     service: HomeService,
     title: String,
     live: Boolean,
-    multiSources: List<WaveSource> = emptyList()
+    waveSources: List<WaveSource> = emptyList()
 ) {
     Column(
         modifier = Modifier
@@ -3498,16 +3522,25 @@ private fun HeroTitle(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            if (multiSources.size > 1) {
-                multiSources.forEach { source ->
+            if (waveSources.size > 1) {
+                waveSources.forEach { source ->
                     Icon(
-                        imageVector = waveSourceIcon(source),
+                        imageVector = waveSourceMark(source),
                         contentDescription = null,
                         tint = PanelColors.accent,
                         modifier = Modifier.size(15.dp)
                     )
                 }
                 Kicker(text = tr("Мультиволна"))
+            } else if (waveSources.size == 1) {
+                val only = waveSources.first()
+                Icon(
+                    imageVector = waveSourceMark(only),
+                    contentDescription = null,
+                    tint = PanelColors.accent,
+                    modifier = Modifier.size(16.dp)
+                )
+                Kicker(text = waveSourceTitle(only))
             } else {
                 service.icon?.let { icon ->
                     Icon(imageVector = icon(), contentDescription = null, tint = PanelColors.accent, modifier = Modifier.size(16.dp))
@@ -3542,21 +3575,20 @@ private fun HeroTitle(
     }
 }
 
-// What «Моя форма» needs under its shape: the mood and the mode, each under its name.
-private val WaveChoicesHeight = 176.dp
+// What «Моя форма» needs under its shape: two frosted-glass rows (Mood & Familiarity) in Yandex Wave mode,
+// or one frosted-glass source ribbon in Multi-Wave mode.
+private val WaveChoicesHeight = 160.dp
 
-/** «Моя форма» as a shelf among the others: its name, "Сбросить" once something is picked, the shape. */
+/** «Моя форма» as a shelf among the others: its name, mode/sources, and the shape. */
 @Composable
 private fun WaveShelfRow(wave: HomeWave, isPlaying: Boolean) {
     Column(modifier = Modifier.padding(top = ShelfTop, bottom = ShelfBottom)) {
         ShelfHeader(
             title = tr("Моя форма"),
             count = null,
-            action = if (wave.picks.isEmpty()) null else {
-                { TextButton(onClick = wave.onReset) { Text(tr("Сбросить")) } }
-            }
+            action = null
         )
-        if (wave.multiMode && wave.multiSources.size > 1) {
+        if (wave.multiMode && wave.selectedSources.isNotEmpty()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -3564,24 +3596,32 @@ private fun WaveShelfRow(wave: HomeWave, isPlaying: Boolean) {
                 horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                wave.multiSources.forEach { source ->
+                wave.selectedSources.forEach { source ->
                     Icon(
-                        imageVector = waveSourceIcon(source),
+                        imageVector = waveSourceMark(source),
                         contentDescription = null,
                         tint = PanelColors.accent,
                         modifier = Modifier.size(14.dp)
                     )
                 }
-                Kicker(text = tr("Мультиволна"))
+                Kicker(
+                    text = if (wave.selectedSources.size > 1) tr("Мультиволна") else waveSourceTitle(wave.selectedSources.first())
+                )
             }
         }
         MyWaveShelf(
             waveOn = wave.on,
             isPlaying = isPlaying,
             starting = wave.starting,
+            multiMode = wave.multiMode,
             picks = wave.picks,
+            availableSources = wave.availableSources,
+            selectedSources = wave.selectedSources,
             onToggle = wave.onToggle,
             onPick = wave.onPick,
+            onReset = wave.onReset,
+            onToggleSource = wave.onToggleSource,
+            onSelectAllSources = wave.onSelectAllSources,
             size = LocalShelfMetrics.current.wave
         )
     }
@@ -3594,11 +3634,16 @@ private fun WaveHero(wave: HomeWave, isPlaying: Boolean, size: Dp) {
         waveOn = wave.on,
         isPlaying = isPlaying,
         starting = wave.starting,
+        multiMode = wave.multiMode,
         picks = wave.picks,
+        availableSources = wave.availableSources,
+        selectedSources = wave.selectedSources,
         onToggle = wave.onToggle,
         onPick = wave.onPick,
-        size = size,
-        onReset = wave.onReset
+        onReset = wave.onReset,
+        onToggleSource = wave.onToggleSource,
+        onSelectAllSources = wave.onSelectAllSources,
+        size = size
     )
 }
 
@@ -6741,20 +6786,14 @@ private fun SettingsScreen(
 
         item {
             val priority by settingsRepository.spotifyAudioPriority.collectAsState()
-            val ytConnected = ytMusicAccount != null
             val scConnected = soundCloudConnected
-            val yaConnected = hasYandexToken
             val subtitle = when {
-                !ytConnected && !scConnected && !yaConnected ->
-                    tr("Ни один сервис воспроизведения не подключён — войдите в YouTube Music, SoundCloud или Яндекс Музыку в «Аккаунтах»")
                 priority == SpotifyAudioPriority.SOUNDCLOUD && !scConnected ->
-                    tr("SoundCloud не подключён — треки Spotify будут подбираться через подключённые сервисы")
-                priority == SpotifyAudioPriority.YOUTUBE && !ytConnected ->
-                    tr("YouTube Music не подключён — треки Spotify будут подбираться через подключённые сервисы")
+                    tr("SoundCloud не подключён — треки Spotify подбираются через YouTube Music и Яндекс Музыку")
                 priority == SpotifyAudioPriority.SOUNDCLOUD ->
-                    tr("Сначала ищет на SoundCloud (с допуском несовпадения имени канала), при отсутствии — YouTube и Яндекс")
+                    tr("Сначала ищет на SoundCloud, при отсутствии — YouTube Music (ISRC) и Яндекс Музыка")
                 else ->
-                    tr("Сначала ищет на YouTube Music, при отсутствии — SoundCloud и Яндекс")
+                    tr("Параллельная гонка по ISRC в YouTube Music и Яндекс Музыке, при отсутствии — SoundCloud")
             }
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
@@ -6920,7 +6959,7 @@ private fun SettingsScreen(
                         SettingsSwitchRow(
                             icon = Icons.Rounded.AutoAwesome,
                             title = tr("Мультиволна"),
-                            subtitle = tr("«Моя форма» смешивает рекомендации всех подключённых сервисов в один бесконечный поток"),
+                            subtitle = tr("«Моя форма» переключается на выбор сервисов и смешивает их в общий поток"),
                             checked = multiServiceWave,
                             onCheckedChange = settingsRepository::setMultiServiceWave
                         )
@@ -7457,8 +7496,10 @@ private fun SearchScreen(
     val activeQuery = resultsOf(activeSource).query
     // The keyboard comes up by itself only for a search not yet typed: opened on results — coming
     // back from an artist, or under one being pulled off — it came up over them for nothing.
+    val isPageUnder = LocalPageUnder.current
     val typingFirst by rememberUpdatedState(activeQuery.isBlank())
     LaunchedEffect(Unit) {
+        if (isPageUnder) return@LaunchedEffect
         kotlinx.coroutines.delay(100)
         // The field isn't composed while an album is open, and focusing a detached requester throws.
         if (isFieldShown && typingFirst) focusRequester.requestFocus()
@@ -8581,21 +8622,23 @@ private fun DownloadsScreen(
         val shownCount = picked?.size?.also { lastCount[0] = it } ?: lastCount[0]
         AnimatedVisibility(
             visible = picking,
-            enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
-            exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(),
+            enter = slideInVertically(initialOffsetY = { it }),
+            exit = slideOutVertically(targetOffsetY = { it }),
             modifier = thumbBarPlacement()
         ) {
-            val all = picked?.size == pickable.size
-            PickingToolbar(
-                count = shownCount,
-                allPicked = all,
-                onCancel = { picked = null },
-                onToggleAll = { picked = if (all) null else pickable.mapTo(HashSet()) { it.id } },
-                onDelete = {
-                    val ids = picked.orEmpty()
-                    pendingDelete = pickable.filter { it.id in ids }.ifEmpty { null }
-                }
-            )
+            Box(modifier = glassFade(enter = tween(220), exit = tween(160))) {
+                val all = picked?.size == pickable.size
+                PickingToolbar(
+                    count = shownCount,
+                    allPicked = all,
+                    onCancel = { picked = null },
+                    onToggleAll = { picked = if (all) null else pickable.mapTo(HashSet()) { it.id } },
+                    onDelete = {
+                        val ids = picked.orEmpty()
+                        pendingDelete = pickable.filter { it.id in ids }.ifEmpty { null }
+                    }
+                )
+            }
         }
     }
 
@@ -9444,26 +9487,31 @@ private fun BoxScope.CollectionBar(
     onShuffle: (() -> Unit)?,
     visible: Boolean = true
 ) {
-    val shown = remember { MutableTransitionState(false) }
+    val settled = LocalPageSettled.current
+    val shown = remember { MutableTransitionState(if (settled) visible else false) }
     LaunchedEffect(visible) { shown.targetState = visible }
     // Sideways the pane has room, and the list beside it is not under the bar.
     val words = labelled || isLandscape()
     AnimatedVisibility(
         visibleState = shown,
-        enter = slideInVertically(spring(dampingRatio = Spring.DampingRatioLowBouncy, stiffness = Spring.StiffnessMediumLow)) { it } + fadeIn(),
-        exit = slideOutVertically { it } + fadeOut(),
+        enter = slideInVertically(spring(dampingRatio = Spring.DampingRatioLowBouncy, stiffness = Spring.StiffnessMediumLow)) { it },
+        exit = slideOutVertically { it },
         modifier = thumbBarPlacement()
     ) {
-        CollectionToolbar(
-            step = step,
-            onStep = onStep,
-            onMore = onMore,
-            labelled = words,
-            isActive = isActive,
-            isPlaying = isPlaying,
-            onPlay = onPlay,
-            onShuffle = onShuffle
-        )
+        // Faded on what it draws (see glassFade), so its frosted pills blur the list cleanly from
+        // the first frame instead of bleeding sharp track text through an offscreen fadeIn() layer.
+        Box(modifier = glassFade(enter = tween(220), exit = tween(160))) {
+            CollectionToolbar(
+                step = step,
+                onStep = onStep,
+                onMore = onMore,
+                labelled = words,
+                isActive = isActive,
+                isPlaying = isPlaying,
+                onPlay = onPlay,
+                onShuffle = onShuffle
+            )
+        }
     }
 }
 
@@ -9532,32 +9580,36 @@ private fun CollectionToolbar(
         // Both spring in once there are tracks to play.
         AnimatedVisibility(
             visible = onShuffle != null,
-            enter = scaleIn(pop) + fadeIn(),
-            exit = scaleOut() + fadeOut()
+            enter = scaleIn(pop),
+            exit = scaleOut()
         ) {
-            val shuffleFill = androidx.compose.ui.graphics.lerp(PanelColors.container, PanelColors.content, 0.08f)
-            Surface(
-                onClick = { onShuffle?.invoke() },
-                modifier = Modifier
-                    .padding(end = 8.dp)
-                    .size(64.dp)
-                    .glassOr(RoundedCornerShape(20.dp), shuffleFill),
-                shape = RoundedCornerShape(20.dp),
-                color = if (glass) Color.Transparent else shuffleFill,
-                contentColor = PanelColors.accent,
-                shadowElevation = if (glass) 0.dp else 6.dp
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(Icons.Rounded.Shuffle, contentDescription = tr("Перемешать"), modifier = Modifier.size(26.dp))
+            Box(modifier = glassFade(enter = tween(200), exit = tween(140))) {
+                val shuffleFill = androidx.compose.ui.graphics.lerp(PanelColors.container, PanelColors.content, 0.08f)
+                Surface(
+                    onClick = { onShuffle?.invoke() },
+                    modifier = Modifier
+                        .padding(end = 8.dp)
+                        .size(64.dp)
+                        .glassOr(RoundedCornerShape(20.dp), shuffleFill),
+                    shape = RoundedCornerShape(20.dp),
+                    color = if (glass) Color.Transparent else shuffleFill,
+                    contentColor = PanelColors.accent,
+                    shadowElevation = if (glass) 0.dp else 6.dp
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(Icons.Rounded.Shuffle, contentDescription = tr("Перемешать"), modifier = Modifier.size(26.dp))
+                    }
                 }
             }
         }
         AnimatedVisibility(
             visible = onPlay != null,
-            enter = scaleIn(pop) + fadeIn(),
-            exit = scaleOut() + fadeOut()
+            enter = scaleIn(pop),
+            exit = scaleOut()
         ) {
-            CollectionPlayButton(isActive = isActive, isPlaying = isPlaying, onClick = { onPlay?.invoke() })
+            Box(modifier = glassFade(enter = tween(200), exit = tween(140))) {
+                CollectionPlayButton(isActive = isActive, isPlaying = isPlaying, onClick = { onPlay?.invoke() })
+            }
         }
     }
 }
@@ -11055,6 +11107,7 @@ private fun TrackDetailScreen(
     onAlbumClick: ((SoundCloudTrack) -> Unit)? = null,
     // Whether the player has been pulled off its place: the screen keeps the mini player ready
     // under it meanwhile, so a pull that folds the player away ends on it.
+    onSelectSpotifyVariant: (String, com.example.myapplication.data.SpotifyAudio.ResolvedVariant) -> Unit = { _, _ -> },
     onPulledChange: (Boolean) -> Unit = {},
     // Whether a finger is on the player: the screen draws what lies under it again, ready for a pull.
     onTouchedChange: (Boolean) -> Unit = {}
@@ -11665,7 +11718,8 @@ private fun TrackDetailScreen(
                         onOpenQueue = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             setQueueOpen(true)
-                        }
+                        },
+                        onSelectSpotifyVariant = onSelectSpotifyVariant
                     )
                 }
             )
@@ -12056,7 +12110,8 @@ private fun PlayerPanel(
     lyricsAvailable: Boolean,
     lyricsShown: Boolean,
     onToggleLyrics: () -> Unit,
-    onOpenQueue: () -> Unit
+    onOpenQueue: () -> Unit,
+    onSelectSpotifyVariant: (String, com.example.myapplication.data.SpotifyAudio.ResolvedVariant) -> Unit = { _, _ -> }
 ) {
     val haptic = LocalHapticFeedback.current
     val onPanel = PanelColors.content
@@ -12134,8 +12189,7 @@ private fun PlayerPanel(
                             .combinedClickable(
                                 onClick = {
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    val summary = com.example.myapplication.data.SpotifyAudio.resolvedVariantSummary(context, spId)
-                                    android.widget.Toast.makeText(context, summary, android.widget.Toast.LENGTH_LONG).show()
+                                    spotifyVariantOpen = true
                                 },
                                 onLongClick = {
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -12150,29 +12204,83 @@ private fun PlayerPanel(
                 if (spotifyVariantOpen && track.spotifyId != null) {
                     val spId = track.spotifyId!!
                     val v = com.example.myapplication.data.SpotifyAudio.resolvedVariant(context, spId)
+                    val alternatives = com.example.myapplication.data.SpotifyAudio.alternativeVariants(spId)
                     AlertDialog(
                         onDismissRequest = { spotifyVariantOpen = false },
                         title = { Text(tr("Источник звука (Spotify)")) },
                         text = {
-                            if (v == null) {
-                                Text(tr("Вариант ещё подбирается…"))
-                            } else {
-                                val sec = (v.durationMs / 1000L).coerceAtLeast(0L)
-                                val dur = "%d:%02d".format(sec / 60L, sec % 60L)
-                                val modeText = when (v.matchMode) {
-                                    "popular" -> tr("Самый популярный на YouTube")
-                                    "loose" -> tr("Свободная длительность")
-                                    else -> tr("Точное совпадение")
-                                }
-                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (v == null) {
+                                    Text(tr("Вариант ещё подбирается…"))
+                                } else {
+                                    val sec = (v.durationMs / 1000L).coerceAtLeast(0L)
+                                    val dur = "%d:%02d".format(sec / 60L, sec % 60L)
+                                    val modeText = when {
+                                        v.isManualOverride -> tr("Выбрано вручную")
+                                        v.matchMode == "isrc" -> tr("По ISRC (точное совпадение)")
+                                        v.matchMode == "popular" -> tr("Популярный вариант YouTube")
+                                        v.matchMode == "loose" -> tr("Свободная длительность")
+                                        else -> tr("Точное совпадение")
+                                    }
                                     Text("${tr("Сервис")}: ${v.source}", style = MaterialTheme.typography.bodyMedium)
                                     Text("${tr("Вариант")}: ${v.title}", style = MaterialTheme.typography.bodyMedium)
                                     if (v.artist.isNotBlank()) {
                                         Text("${tr("Канал / артист")}: ${v.artist}", style = MaterialTheme.typography.bodyMedium)
                                     }
-                                    Text("${tr("Длительность")}: $dur", style = MaterialTheme.typography.bodyMedium)
-                                    Text("${tr("Подбор")}: $modeText", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text("${tr("Длительность")}: $dur · $modeText", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
+                                if (alternatives.size > 1) {
+                                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                                    Text(
+                                        text = tr("Выбрать другой источник"),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    alternatives.forEach { alt ->
+                                        val isCurrent = v?.candidateKey == alt.candidateKey
+                                        val altSec = (alt.durationMs / 1000L).coerceAtLeast(0L)
+                                        val altDur = "%d:%02d".format(altSec / 60L, altSec % 60L)
+                                        Surface(
+                                            onClick = {
+                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                onSelectSpotifyVariant(spId, alt)
+                                                spotifyVariantOpen = false
+                                            },
+                                            shape = RoundedCornerShape(14.dp),
+                                            color = if (isCurrent) MaterialTheme.colorScheme.primaryContainer
+                                            else MaterialTheme.colorScheme.surfaceContainerHigh,
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                                                Text(
+                                                    text = "${alt.source} · $altDur" + if (isCurrent) " · " + tr("активен") else "",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = if (isCurrent) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.primary
+                                                )
+                                                Text(
+                                                    text = alt.title + (alt.artist.takeIf { it.isNotBlank() }?.let { " — $it" }.orEmpty()),
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = {
+                                spotifyVariantOpen = false
+                                runCatching {
+                                    val intent = android.content.Intent(
+                                        android.content.Intent.ACTION_VIEW,
+                                        android.net.Uri.parse("https://open.spotify.com/track/$spId")
+                                    )
+                                    context.startActivity(intent)
+                                }
+                            }) {
+                                Text(tr("Открыть в Spotify"))
                             }
                         },
                         confirmButton = {

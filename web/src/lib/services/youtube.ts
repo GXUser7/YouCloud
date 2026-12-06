@@ -1049,6 +1049,8 @@ function pickAudio(streaming: any): any | null {
 // when the client that gave it is passed over for that video next time.
 const streams = new Map<string, { url: string; until: number; client: string; live: boolean }>()
 const refused = new Map<string, Set<string>>()
+let vrCooldownUntil = 0
+const VR_COOLDOWN_MS = 3 * 60_000
 
 /** An HLS playlist rather than a file: how YouTube and yt-dlp give a broadcast's sound. */
 const isHls = (url: string) => /\/api\/manifest\/hls_|\.m3u8(\?|$)/.test(url)
@@ -1080,6 +1082,7 @@ export function streamFailed(videoId: string): boolean {
   streams.delete(videoId)
   const skip = refused.get(videoId) ?? new Set<string>()
   skip.add(kept.client)
+  if (kept.client === 'VR') vrCooldownUntil = Date.now() + VR_COOLDOWN_MS
   refused.set(videoId, skip)
   return ['YTDLP', 'VR', ...SIGNED_IN_CLIENTS].some((c) => !skip.has(c))
 }
@@ -1129,16 +1132,22 @@ export async function stream(t: Track): Promise<Stream> {
       refusal = first = `yt-dlp: ${(e as Error).message}`
     }
   }
-  if (!url && !skip.has('VR')) {
+  if (!url && !skip.has('VR') && Date.now() >= vrCooldownUntil) {
     try {
       const vr = await playability(videoId)
       if (vr.status === 'OK' && vr.live && vr.hls) {
         url = await unscrambled(vr.hls)
         live = true
       } else if (vr.status === 'OK' && vr.audio[0]) url = vr.audio[0].url
-      else refusal = first = vr.reason || vr.status
+      else {
+        refusal = first = vr.reason || vr.status
+        if (vr.status === 'LOGIN_REQUIRED' || /bot|403|sign in/i.test(refusal)) {
+          vrCooldownUntil = Date.now() + VR_COOLDOWN_MS
+        }
+      }
     } catch (e) {
       refusal = first = (e as Error).message
+      if (/403|bot/i.test(refusal)) vrCooldownUntil = Date.now() + VR_COOLDOWN_MS
     }
   }
   if (!url) {
@@ -1212,6 +1221,8 @@ async function visitorData(): Promise<string | null> {
 
 const FILTER_SONGS = 'EgWKAQIIAWoQEAUQCRADEAQQChAREBAQFQ=='
 const FILTER_VIDEOS = 'EgWKAQIQAWoQEAUQCRADEAQQChAREBAQFQ=='
+const FILTER_ALBUMS = 'EgWKAQIYAWoQEAUQCRADEAQQChAREBAQFQ=='
+const BYLINE_TYPE_PREFIX = /^(?:song|video|single|album|ep|podcast|episode|песня|видео|сингл|альбом|выпуск)$/i
 const VIEW_COUNT_RUN = /\d.*(?:просмотр|прослушив|views|plays)/i
 const SHORT_VIEWS = /(\d+(?:[.,]\d+)?)\s*(тыс|млн|млрд|k|m|b)?/i
 const EXACT_VIEWS = /\d[\d\s\u00a0\u202f,]*/
@@ -1232,9 +1243,49 @@ export interface YtSong {
   videoId: string
   title: string
   artists: string
+  album?: string
   duration?: number
   views?: number
   kind?: 'song' | 'video' | 'web'
+}
+
+/** Splits YTM flexColumn byline segments (`Song • Artist 1 & Artist 2 • Album • 3:21`) cleanly. */
+function parseYtmByline(bylineRuns: { text: string; navigationEndpoint?: any }[]): {
+  artists: string
+  album?: string
+  duration?: number
+  views?: number
+} {
+  const byline = bylineRuns.map((r) => r.text).join('')
+  const durMatch = byline.match(/(?:(\d+):)?(\d{1,2}):(\d{2})\s*$/)
+  const duration = durMatch ? Number(durMatch[1] || 0) * 3600 + Number(durMatch[2]) * 60 + Number(durMatch[3]) : undefined
+  let views: number | undefined
+  let album: string | undefined
+  const artistNames: string[] = []
+  for (const r of bylineRuns) {
+    const txt = r?.text?.trim()
+    if (!txt) continue
+    if (VIEW_COUNT_RUN.test(txt)) {
+      views = parseViewCountText(txt) ?? views
+      continue
+    }
+    const pageType = at(r, 'navigationEndpoint', 'browseEndpoint', 'browseEndpointContextSupportedConfigs', 'browseEndpointContextMusicConfig', 'pageType')
+    const browseId: string | undefined = at(r, 'navigationEndpoint', 'browseEndpoint', 'browseId')
+    if (pageType === 'MUSIC_PAGE_TYPE_ALBUM' || browseId?.startsWith('MPRE')) {
+      album ??= txt
+    } else if (pageType === 'MUSIC_PAGE_TYPE_ARTIST' || pageType === 'MUSIC_PAGE_TYPE_USER_CHANNEL' || browseId?.startsWith('UC')) {
+      artistNames.push(txt)
+    }
+  }
+  if (artistNames.length) {
+    return { artists: artistNames.join(', '), album, duration, views }
+  }
+  // Fallback when runs omit navigationEndpoint: drop leading localized type tag ("Song • ", "Песня • "), views & trailing duration.
+  const parts = byline
+    .split(/\s*•\s*/)
+    .map((p) => p.trim())
+    .filter((p) => p && !BYLINE_TYPE_PREFIX.test(p) && !VIEW_COUNT_RUN.test(p) && !/^(?:\d+:)?\d{1,2}:\d{2}$/.test(p))
+  return { artists: parts[0] ?? '', album: album ?? parts[1], duration, views }
 }
 
 async function searchYtmShelf(query: string, params: string, kind: 'song' | 'video'): Promise<YtSong[]> {
@@ -1256,20 +1307,79 @@ async function searchYtmShelf(query: string, params: string, kind: 'song' | 'vid
         at(row, 'overlay', 'musicItemThumbnailOverlayRenderer', 'content', 'musicPlayButtonRenderer', 'playNavigationEndpoint', 'watchEndpoint', 'videoId')
       const titleRuns: { text: string }[] = at(row, 'flexColumns', 0, 'musicResponsiveListItemFlexColumnRenderer', 'text', 'runs') ?? []
       const title = titleRuns.map((r) => r.text).join('')
-      const bylineRuns: { text: string }[] = at(row, 'flexColumns', 1, 'musicResponsiveListItemFlexColumnRenderer', 'text', 'runs') ?? []
-      const byline = bylineRuns.map((r) => r.text).join('')
-      const durMatch = byline.match(/(?:(\d+):)?(\d{1,2}):(\d{2})\s*$/)
-      const duration = durMatch ? Number(durMatch[1] || 0) * 3600 + Number(durMatch[2]) * 60 + Number(durMatch[3]) : undefined
-      let views: number | undefined
-      for (const r of bylineRuns) {
-        if (r?.text && VIEW_COUNT_RUN.test(r.text)) {
-          views = parseViewCountText(r.text)
-          if (views !== undefined) break
-        }
+      const bylineRuns: { text: string; navigationEndpoint?: any }[] = at(row, 'flexColumns', 1, 'musicResponsiveListItemFlexColumnRenderer', 'text', 'runs') ?? []
+      const parsed = parseYtmByline(bylineRuns)
+      if (videoId && title) {
+        songs.push({ videoId, title, artists: parsed.artists, album: parsed.album, duration: parsed.duration, views: parsed.views, kind })
       }
-      if (videoId && title) songs.push({ videoId, title, artists: byline.split(' • ')[0] ?? '', duration, views, kind })
     }
   }
+  return songs
+}
+
+/** Searches for an official album on YTM and extracts its tracks (rescues short/symbolic Spotify titles). */
+export async function searchAlbumTracks(albumQuery: string): Promise<YtSong[]> {
+  if (!visitor) void visitorData()
+  const headers: Record<string, string> = { 'x-origin': ORIGIN }
+  if (visitor) headers['x-goog-visitor-id'] = visitor
+  const answer = await postJson(
+    `${API}search?prettyPrint=false`,
+    { query: albumQuery, params: FILTER_ALBUMS, context: { client: { clientName: 'WEB_REMIX', clientVersion: clientVersion(), hl: i18n.lang }, user: {} } },
+    { headers },
+  )
+  const tabs = at(answer, 'contents', 'tabbedSearchResultsRenderer', 'tabs', 0, 'tabRenderer', 'content', 'sectionListRenderer', 'contents') ?? []
+  let browseId: string | undefined
+  let albumArtist = ''
+  let albumName = ''
+  for (const section of tabs) {
+    for (const item of at(section, 'musicShelfRenderer', 'contents') ?? []) {
+      const row = item.musicResponsiveListItemRenderer
+      const bid: string | undefined = at(row, 'navigationEndpoint', 'browseEndpoint', 'browseId')
+      if (bid?.startsWith('MPRE')) {
+        browseId = bid
+        const tRuns: { text: string }[] = at(row, 'flexColumns', 0, 'musicResponsiveListItemFlexColumnRenderer', 'text', 'runs') ?? []
+        albumName = tRuns.map((r) => r.text).join('')
+        const bRuns: { text: string; navigationEndpoint?: any }[] = at(row, 'flexColumns', 1, 'musicResponsiveListItemFlexColumnRenderer', 'text', 'runs') ?? []
+        albumArtist = parseYtmByline(bRuns).artists
+        break
+      }
+    }
+    if (browseId) break
+  }
+  if (!browseId) return []
+  const page = await postJson(
+    `${API}browse?prettyPrint=false`,
+    { browseId, context: { client: { clientName: 'WEB_REMIX', clientVersion: clientVersion(), hl: i18n.lang }, user: {} } },
+    { headers },
+  )
+  const songs: YtSong[] = []
+  const walk = (node: any) => {
+    if (!node || typeof node !== 'object') return
+    if (Array.isArray(node)) {
+      for (const x of node) walk(x)
+      return
+    }
+    if (node.musicResponsiveListItemRenderer) {
+      const row = node.musicResponsiveListItemRenderer
+      const videoId =
+        at(row, 'playlistItemData', 'videoId') ??
+        at(row, 'overlay', 'musicItemThumbnailOverlayRenderer', 'content', 'musicPlayButtonRenderer', 'playNavigationEndpoint', 'watchEndpoint', 'videoId')
+      const titleRuns: { text: string }[] = at(row, 'flexColumns', 0, 'musicResponsiveListItemFlexColumnRenderer', 'text', 'runs') ?? []
+      const title = titleRuns.map((r) => r.text).join('')
+      const bylineRuns: { text: string; navigationEndpoint?: any }[] = at(row, 'flexColumns', 1, 'musicResponsiveListItemFlexColumnRenderer', 'text', 'runs') ?? []
+      const fixedRuns: { text: string }[] = at(row, 'fixedColumns', 0, 'musicResponsiveListItemFixedColumnRenderer', 'text', 'runs') ?? []
+      const fixedText = fixedRuns.map((r) => r.text).join('')
+      const parsed = parseYtmByline(bylineRuns)
+      const durMatch = fixedText.match(/(?:(\d+):)?(\d{1,2}):(\d{2})/)
+      const duration = parsed.duration ?? (durMatch ? Number(durMatch[1] || 0) * 3600 + Number(durMatch[2]) * 60 + Number(durMatch[3]) : undefined)
+      if (videoId && title) {
+        songs.push({ videoId, title, artists: parsed.artists || albumArtist, album: albumName || parsed.album, duration, kind: 'song' })
+      }
+      return
+    }
+    for (const v of Object.values(node)) walk(v)
+  }
+  walk(page)
   return songs
 }
 

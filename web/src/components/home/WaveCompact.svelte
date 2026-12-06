@@ -1,21 +1,56 @@
 <script lang="ts">
-  // «Моя волна» on Yandex Music's home: kinetic wave medallion on the left, clean theme-matched
-  // mood & familiarity chips on the right — no extra status clutter, no color coding per mood,
-  // and no duplicate Play button.
+  // «Моя волна» on home: kinetic wave medallion on the left, Variant A frosted-glass Connected
+  // Button Group («Стеклянная лента») on the right.
+  // - Multi-Wave OFF: pure Yandex Music Wave with frosted-glass Mood & Familiarity tuning.
+  // - Multi-Wave ON: frosted-glass Service Selector choosing which connected services feed Multi-Wave v2.
+  import { serviceName, type Service } from '../../lib/catalog'
   import { tr } from '../../lib/i18n.svelte'
+  import { waveShapeForServices } from '../../lib/multiWave'
   import { pathFromRadii, waveRadii } from '../../lib/shapes'
-  import { app, player, startWave, toggle, tuneWave, WAVE } from '../../lib/state.svelte'
+  import {
+    app,
+    connectedWaveSources,
+    effectiveWaveSources,
+    player,
+    resetWave,
+    selectAllWaveSources,
+    startWave,
+    toggle,
+    toggleWaveSource,
+    tuneWave,
+    WAVE,
+  } from '../../lib/state.svelte'
   import Icon from '../Icon.svelte'
   import LoadingIndicator from '../LoadingIndicator.svelte'
+  import ServiceGlyph from '../ServiceGlyph.svelte'
 
   let { size = 'hero' }: { size?: 'hero' } = $props()
   let starting = $state(false)
 
-  const mood = $derived(WAVE.moods.find((m) => m.seed === app.waveMood))
-  const shape = $derived(pathFromRadii(waveRadii(mood?.lobes ?? 9, mood?.depth ?? 0.12)))
-  const midShape = $derived(pathFromRadii(waveRadii((mood?.lobes ?? 9) + 2, Math.min((mood?.depth ?? 0.12) + 0.05, 0.24))))
-  const outerShape = $derived(pathFromRadii(waveRadii(mood?.lobes ?? 9, Math.min((mood?.depth ?? 0.12) + 0.09, 0.28))))
+  const multiMode = $derived(app.multiServiceWave)
+  const available = $derived(connectedWaveSources())
+  const selected = $derived(effectiveWaveSources())
+  const isMultiMix = $derived(multiMode && selected.length > 1)
+  const allActive = $derived(available.length > 0 && selected.length >= available.length)
+  const tuned = $derived(Boolean(app.waveMood || app.waveMode))
+
+  const moodForm = $derived(WAVE.moods.find((m) => m.seed === app.waveMood))
+  const form = $derived(
+    multiMode
+      ? waveShapeForServices(selected)
+      : { lobes: moodForm?.lobes ?? 8, depth: moodForm?.depth ?? 0.07 },
+  )
+  const shape = $derived(pathFromRadii(waveRadii(form.lobes, form.depth)))
+  const midShape = $derived(pathFromRadii(waveRadii(form.lobes + 2, Math.min(form.depth + 0.05, 0.24))))
+  const outerShape = $derived(pathFromRadii(waveRadii(form.lobes, Math.min(form.depth + 0.09, 0.28))))
   const on = $derived(player.wave && player.playing)
+
+  function shortLabel(svc: Service, total: number): string {
+    if (svc === 'ya') return tr('Яндекс')
+    if (svc === 'sc') return total >= 4 ? 'SC' : 'SoundCloud'
+    if (svc === 'yt') return 'YouTube'
+    return 'Spotify'
+  }
 
   async function wave() {
     if (starting) return
@@ -27,9 +62,6 @@
       starting = false
     }
   }
-
-  // Picking a selected chip again returns that axis to untuned.
-  const pick = (key: 'mood' | 'mode', seed: string, current: string | null) => tuneWave(key, current === seed ? null : seed)
 </script>
 
 <section class="wave glass rise {size}" class:playing={on} aria-label={tr('Моя волна')}>
@@ -63,48 +95,119 @@
     </div>
 
     <div class="copy">
+      {#if multiMode && selected.length > 0}
+        <div class="kicker">
+          {#each selected as svc (svc)}
+            <ServiceGlyph service={svc} size={14} />
+          {/each}
+          <span>{isMultiMix ? tr('Мультиволна') : serviceName(selected[0])}</span>
+        </div>
+      {:else}
+        <div class="kicker">
+          <ServiceGlyph service="ya" size={14} />
+          <span>{tr('Яндекс Музыка')}</span>
+        </div>
+      {/if}
       <h2 class="display">{tr('Моя волна')}</h2>
-      <p class="about">{tr('Бесконечный поток музыки, который подстраивается под тебя')}</p>
+      <p class="about">
+        {isMultiMix
+          ? tr('Адаптивный микс из выбранных сервисов — подстраивается под лайки и пропуски')
+          : tr('Бесконечный поток музыки, который подстраивается под тебя')}
+      </p>
     </div>
   </div>
 
-  <div class="tuner">
-    <div class="chips" role="radiogroup" aria-label={tr('Настроение')}>
-      {#each WAVE.moods as m (m.seed)}
-        {@const picked = app.waveMood === m.seed}
-        <button
-          type="button"
-          class="chip mood"
-          class:picked
-          role="radio"
-          aria-checked={picked}
-          onclick={() => pick('mood', m.seed, app.waveMood)}
-        >
-          {#if picked}<span class="check" aria-hidden="true"><Icon name="check" size={16} weight={600} /></span>{/if}
-          <span>{m.title}</span>
-        </button>
-      {/each}
-    </div>
+  {#if multiMode}
+    {#if available.length > 0}
+      <div class="sources-block">
+        {#if available.length > 1}
+          <div class="sources-head">
+            <span class="sources-label">{tr('Источники · %s из %s', selected.length, available.length)}</span>
+            {#if !allActive}
+              <button type="button" class="select-all" onclick={selectAllWaveSources}>
+                {tr('Выбрать все')}
+              </button>
+            {:else}
+              <span class="all-on">{tr('Все активны')}</span>
+            {/if}
+          </div>
+        {/if}
 
-    <div class="divider" aria-hidden="true"></div>
+        <div class="ribbon" role="group" aria-label={tr('Сервисы волны')}>
+          {#each available as svc, idx (svc)}
+            {@const picked = selected.includes(svc)}
+            <button
+              type="button"
+              class="seg"
+              class:picked
+              class:first={idx === 0}
+              class:last={idx === available.length - 1}
+              class:multi={available.length > 1}
+              aria-pressed={picked}
+              title={serviceName(svc)}
+              onclick={() => toggleWaveSource(svc)}
+            >
+              <ServiceGlyph service={svc} size={19} />
+              <span class="seg-name">{shortLabel(svc, available.length)}</span>
+            </button>
+          {/each}
+        </div>
+      </div>
+    {/if}
+  {:else}
+    <div class="sources-block tuning-block">
+      <div class="tuning-group">
+        <div class="sources-head">
+          <span class="sources-label">{tr('Настроение')}</span>
+          {#if tuned}
+            <button type="button" class="select-all" onclick={resetWave}>
+              {tr('Сбросить')}
+            </button>
+          {/if}
+        </div>
+        <div class="ribbon tuning" role="group" aria-label={tr('Настроение')}>
+          {#each WAVE.moods as mood, idx (mood.seed)}
+            {@const picked = app.waveMood === mood.seed}
+            <button
+              type="button"
+              class="seg seg-text"
+              class:picked
+              class:first={idx === 0}
+              class:last={idx === WAVE.moods.length - 1}
+              class:multi={true}
+              aria-pressed={picked}
+              onclick={() => tuneWave('mood', mood.seed)}
+            >
+              <span class="seg-title">{mood.title}</span>
+            </button>
+          {/each}
+        </div>
+      </div>
 
-    <div class="chips" role="radiogroup" aria-label={tr('Знакомство')}>
-      {#each WAVE.modes as m (m.seed)}
-        {@const picked = app.waveMode === m.seed}
-        <button
-          type="button"
-          class="chip mode"
-          class:picked
-          role="radio"
-          aria-checked={picked}
-          onclick={() => pick('mode', m.seed, app.waveMode)}
-        >
-          {#if picked}<span class="check" aria-hidden="true"><Icon name="check" size={16} weight={600} /></span>{/if}
-          <span>{m.title}</span>
-        </button>
-      {/each}
+      <div class="tuning-group">
+        <div class="sources-head">
+          <span class="sources-label">{tr('Знакомство')}</span>
+        </div>
+        <div class="ribbon tuning" role="group" aria-label={tr('Знакомство')}>
+          {#each WAVE.modes as mode, idx (mode.seed)}
+            {@const picked = app.waveMode === mode.seed}
+            <button
+              type="button"
+              class="seg seg-text"
+              class:picked
+              class:first={idx === 0}
+              class:last={idx === WAVE.modes.length - 1}
+              class:multi={true}
+              aria-pressed={picked}
+              onclick={() => tuneWave('mode', mode.seed)}
+            >
+              <span class="seg-title">{mode.title}</span>
+            </button>
+          {/each}
+        </div>
+      </div>
     </div>
-  </div>
+  {/if}
 </section>
 
 <style>
@@ -116,7 +219,7 @@
     border-radius: var(--r-2xl);
     padding: clamp(20px, 2.2cqw, 28px);
     display: grid;
-    grid-template-columns: minmax(0, 1.1fr) minmax(300px, 0.9fr);
+    grid-template-columns: minmax(0, 1.08fr) minmax(300px, 0.92fr);
     align-items: center;
     gap: clamp(18px, 2.2cqw, 28px);
   }
@@ -285,7 +388,17 @@
     display: flex;
     flex-direction: column;
     align-items: flex-start;
-    gap: 8px;
+    gap: 6px;
+  }
+  .kicker {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--primary);
+    font-size: 11.5px;
+    font-weight: 750;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
   }
   h2 {
     font-size: clamp(28px, 3cqw, 42px);
@@ -301,70 +414,138 @@
     line-height: 1.45;
   }
 
-  /* ---- Right stage: clean theme-matched tuning chips ---- */
-  .tuner {
+  /* ---- Right stage: Variant A («Стеклянная лента») frosted connected button group ---- */
+  .sources-block {
     min-width: 0;
     display: flex;
     flex-direction: column;
+    gap: 10px;
+  }
+  .tuning-block {
     gap: 12px;
-    padding: 16px 18px;
-    border-radius: var(--r-xl);
-    background: color-mix(in oklab, var(--on-surface) 5.5%, transparent);
   }
-  .divider {
-    height: 1px;
-    background: color-mix(in oklab, var(--on-surface) 7%, transparent);
-  }
-  .chips {
+  .tuning-group {
     display: flex;
-    flex-wrap: wrap;
+    flex-direction: column;
     gap: 7px;
   }
-  .chip {
-    display: inline-flex;
+  .sources-head {
+    display: flex;
     align-items: center;
-    gap: 6px;
-    height: 36px;
-    padding: 0 15px;
+    justify-content: space-between;
+    gap: 8px;
+    min-height: 22px;
+    padding: 0 4px;
+  }
+  .sources-label {
+    font-size: 11.5px;
+    font-weight: 700;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    color: var(--on-surface-variant);
+  }
+  .select-all {
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--primary);
+    padding: 2px 6px;
     border-radius: var(--r-full);
-    background: color-mix(in oklab, var(--on-surface) 8.5%, transparent);
-    color: var(--on-surface);
-    font-size: 13.5px;
-    font-weight: 650;
-    white-space: nowrap;
-    transition:
-      background-color 240ms var(--ease-emph),
-      color 240ms var(--ease-emph),
-      transform var(--d-fast) var(--spring-fast);
+    transition: background-color 180ms var(--ease-emph), transform var(--d-fast) var(--spring-fast);
   }
-  .chip:hover {
-    background: color-mix(in oklab, var(--on-surface) 14%, transparent);
+  .select-all:hover {
+    background: color-mix(in oklab, var(--primary) 14%, transparent);
   }
-  .chip:active {
+  .select-all:active {
     transform: scale(0.95);
   }
-  .chip.picked {
-    padding-left: 11px;
-    background: var(--primary-container);
-    color: var(--on-primary-container);
+  .all-on {
+    font-size: 12px;
+    font-weight: 650;
+    color: var(--primary);
+  }
+
+  .ribbon {
+    display: flex;
+    align-items: stretch;
+    gap: 4px;
+    height: 60px;
+  }
+  .ribbon.tuning {
+    height: 46px;
+  }
+  .seg-text {
+    flex-direction: row;
+    padding: 0 10px;
+  }
+  .seg-title {
+    font-size: 13px;
+    font-weight: 650;
+    line-height: 1;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 100%;
+  }
+  .seg.picked .seg-title {
+    font-weight: 750;
+  }
+  .seg {
+    flex: 1 1 0%;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    padding: 0 8px;
+    border: none;
+    border-radius: 10px;
+    background: color-mix(in oklab, var(--surface-container-highest) 64%, transparent);
+    backdrop-filter: blur(24px) saturate(140%);
+    -webkit-backdrop-filter: blur(24px) saturate(140%);
+    color: color-mix(in oklab, var(--on-surface) 78%, transparent);
+    transition:
+      flex-grow 380ms cubic-bezier(0.34, 1.48, 0.64, 1),
+      border-radius 360ms cubic-bezier(0.34, 1.42, 0.64, 1),
+      background-color 240ms var(--ease-emph),
+      color 220ms var(--ease-emph),
+      transform var(--d-fast) var(--spring-fast);
+  }
+  .seg.first {
+    border-top-left-radius: 30px;
+    border-bottom-left-radius: 30px;
+  }
+  .seg.last {
+    border-top-right-radius: 30px;
+    border-bottom-right-radius: 30px;
+  }
+  .seg:hover {
+    background: color-mix(in oklab, var(--surface-container-highest) 80%, transparent);
+    color: var(--on-surface);
+  }
+  .seg:active {
+    transform: scale(0.96);
+  }
+  .seg.picked {
+    border-radius: 999px;
+    background: var(--primary);
+    color: var(--on-primary);
+  }
+  .seg.picked.multi {
+    flex-grow: 1.24;
+  }
+  .seg.picked:hover {
+    background: color-mix(in oklab, var(--primary) 90%, var(--on-surface));
+    color: var(--on-primary);
+  }
+  .seg-name {
+    font-size: 11px;
     font-weight: 700;
-  }
-  .chip.mode.picked {
-    background: var(--secondary-container);
-    color: var(--on-secondary-container);
-  }
-  .chip.picked:hover {
-    filter: brightness(1.06);
-  }
-  .check {
-    display: grid;
-    animation: check-in var(--d-fast) var(--spring-fast);
-  }
-  @keyframes check-in {
-    from {
-      transform: scale(0.4) rotate(-30deg);
-      opacity: 0;
-    }
+    line-height: 1;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 100%;
   }
 
   @container page (max-width: 900px) {
@@ -389,8 +570,14 @@
     .copy {
       align-items: center;
     }
-    .tuner {
-      padding: 14px;
+    .ribbon {
+      height: 54px;
+    }
+    .ribbon.tuning {
+      height: 42px;
+    }
+    .seg-title {
+      font-size: 12px;
     }
   }
   @media (prefers-reduced-motion: reduce) {
@@ -402,7 +589,8 @@
     }
     .play,
     .play-face > svg > path,
-    .ring > path {
+    .ring > path,
+    .seg {
       transition: none;
     }
   }

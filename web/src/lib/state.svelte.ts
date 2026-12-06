@@ -21,6 +21,15 @@ import { WAVE_MODES, WAVE_MOODS } from './mock'
 import { HttpError } from './net'
 import * as yandex from './services/yandex'
 import { freshRadioTracks, radioEndType, radioHistory, radioQueue, rememberRadioTrack } from './radioHistory'
+import {
+  buildWaveTasteProfile,
+  interleaveByRank,
+  MultiWaveEngine,
+  trackBridgeQuery,
+  WAVE_SERVICE_ORDER,
+  waveLeadArtistKey,
+  type WavePlaySample,
+} from './multiWave'
 import type { SpotifyAudioPriority } from './services/spotifyMatch'
 import { reason, toast } from './toast.svelte'
 
@@ -73,6 +82,17 @@ export const PLAYER_LOOKS = [
 ] as const
 export type PlayerLook = (typeof PLAYER_LOOKS)[number]['value']
 
+function initialWaveSources(): Service[] {
+  const saved = stored<Service[] | null>('waveSources', null)
+  if (Array.isArray(saved)) {
+    const valid = WAVE_SERVICE_ORDER.filter((s) => saved.includes(s))
+    if (valid.length) return valid
+  }
+  return [...WAVE_SERVICE_ORDER]
+}
+
+const bootWaveSources = initialWaveSources()
+
 export const app = $state({
   route: parseHash(),
   service: stored<Service>('service', 'sc'),
@@ -94,6 +114,7 @@ export const app = $state({
   videoYouTube: stored('videoYouTube', true),
   playerLook: stored<PlayerLook>('playerLook', 'classic'),
   showLiveInLiked: stored('showLiveInLiked', true),
+  waveSources: bootWaveSources,
   multiServiceWave: stored('multiServiceWave', false),
   spotifyAudioPriority: stored<SpotifyAudioPriority>('spotifyAudioPriority', 'yt'),
   query: '',
@@ -133,7 +154,7 @@ export function openPanel(panel: Panel) {
  *  connected services, or the tracks related to the last (SoundCloud/YouTube/Spotify). */
 export type Radio =
   | { kind: 'ya'; sessionId: string; batchOf: Record<string, string | undefined>; uid: number }
-  | { kind: 'multi'; sessionId?: string; batchOf: Record<string, string | undefined>; uid: number }
+  | { kind: 'multi'; sessionId?: string; batchOf: Record<string, string | undefined>; uid: number; sources?: Service[] }
   | { kind: 'related' }
 
 export const player = $state({
@@ -969,15 +990,36 @@ function feedback(radio: YaRadio, type: yandex.RadioEvent, track?: Track, played
   report({ kind: 'feedback', sessionId: radio.sessionId, batchId, type, track, played, timestamp: new Date().toISOString() }, radio.uid)
 }
 
+// Lightweight play clock for every track (all services) -> feeds Web PlayLog and Multi-Wave v2 skip/complete signals.
+let waveTrackClock: { track: Track; played: number; clock: number; running: boolean } | null = null
+let wavePlayLog: WavePlaySample[] = stored<WavePlaySample[]>('wavePlayLog', [])
+
+function recordWavePlaySample(track: Track, playedSec: number) {
+  const enough = track.duration > 0 ? Math.min(25, track.duration * 0.5) : 25
+  if (playedSec < enough) return
+  const artist = track.artists?.[0]?.name ?? ''
+  if (!artist) return
+  wavePlayLog.push({ id: track.id, artist, at: Date.now(), sec: Math.round(playedSec) })
+  if (wavePlayLog.length > 600) wavePlayLog = wavePlayLog.slice(-600)
+  remember('wavePlayLog', wavePlayLog)
+}
+
 /** Count audible time, not the seek position or the time spent paused/buffering. */
 function listenClock(running?: boolean) {
-  const p = radioPlay
-  if (!p) return
   const now = performance.now()
-  if (p.running) p.played += Math.max(0, now - p.clock) / 1000
-  p.clock = now
-  p.position = audio.currentTime
-  p.running = running ?? (!audio.paused && !audio.ended && !audio.seeking && audio.readyState >= 3)
+  const active = running ?? (!audio.paused && !audio.ended && !audio.seeking && audio.readyState >= 3)
+  const p = radioPlay
+  if (p) {
+    if (p.running) p.played += Math.max(0, now - p.clock) / 1000
+    p.clock = now
+    p.position = audio.currentTime
+    p.running = active
+  }
+  if (waveTrackClock) {
+    if (waveTrackClock.running) waveTrackClock.played += Math.max(0, now - waveTrackClock.clock) / 1000
+    waveTrackClock.clock = now
+    waveTrackClock.running = active
+  }
 }
 
 let checkpointAt = 0
@@ -1003,12 +1045,66 @@ function playReport(p: RadioPlay) {
 function radioLiked(t: Track, liked: boolean) {
   const p = radioPlay
   if (p?.radio && p.track.id === t.id) feedback(p.radio, liked ? 'like' : 'unlike', t, undefined, p.batchId)
+  if (liked && player.radio?.kind === 'multi') {
+    const rt = getMultiWaveRuntime(player.radio)
+    rt.engine.recordPositive(t, 1.8, rt.sources)
+  }
+}
+
+function pruneOrPivotMultiWaveQueue(radio: Extract<Radio, { kind: 'multi' }>, pivot: boolean, purgeArtist: string | null) {
+  if (player.radio !== radio) return
+  const head = player.queue.slice(0, player.index + 1)
+  const after = player.queue.slice(player.index + 1)
+  const cleaned = pivot
+    ? []
+    : purgeArtist
+      ? after.filter((id) => {
+          const cand = trackOf(id)
+          return !cand || waveLeadArtistKey(cand) !== purgeArtist
+        })
+      : after
+  if (cleaned.length !== after.length) {
+    player.queue = head.concat(cleaned)
+    saveQueue()
+  }
+  if (pivot) {
+    radio.sessionId = undefined
+    const rt = getMultiWaveRuntime(radio)
+    const tasteTracks = collectMultiWaveTastePool(rt)
+    const freshAnchor = rt.engine.pickTasteAnchor(tasteTracks)
+    if (freshAnchor) rt.engine.setSessionAnchor(freshAnchor, rt.sources)
+    refill(true)
+  } else if (cleaned.length !== after.length) {
+    refill()
+  }
 }
 
 function radioTold(t: Track | undefined, type: 'trackFinished' | 'skip' | 'dislike') {
+  listenClock()
+  const wc = waveTrackClock
+  const playedSec = wc && t && wc.track.id === t.id ? wc.played : player.position
+  if (wc && (!t || wc.track.id === t.id)) {
+    recordWavePlaySample(wc.track, wc.played)
+    waveTrackClock = null
+  }
+  if (t && player.radio?.kind === 'multi') {
+    const radio = player.radio
+    const rt = getMultiWaveRuntime(radio)
+    if (type === 'trackFinished') {
+      rt.engine.recordPositive(t, 1.0, rt.sources)
+    } else if (type === 'dislike') {
+      const pivot = rt.engine.recordDislike(t)
+      const art = waveLeadArtistKey(t)
+      pruneOrPivotMultiWaveQueue(radio, pivot, art.length >= 2 ? art : null)
+    } else {
+      const outcome = rt.engine.recordSkip(t, playedSec, t.duration || player.duration || 0, rt.sources)
+      if (outcome.vibePivot || outcome.purgeArtist) {
+        pruneOrPivotMultiWaveQueue(radio, outcome.vibePivot, outcome.purgeArtist)
+      }
+    }
+  }
   const p = radioPlay
   if (!p || t?.id !== p.track.id) return
-  listenClock()
   if (p.radio) feedback(p.radio, type, p.track, Math.round(p.played), p.batchId)
   playReport(p)
   radioPlay = null
@@ -1016,8 +1112,16 @@ function radioTold(t: Track | undefined, type: 'trackFinished' | 'skip' | 'disli
 }
 
 function radioHeard(t: Track) {
+  if (waveTrackClock?.track.id !== t.id) {
+    waveTrackClock = { track: t, played: 0, clock: performance.now(), running: true }
+  }
   if (!t.ya || radioPlay?.track.id === t.id) return
-  const radio = player.radio?.kind === 'ya' ? player.radio : null
+  const radio: YaRadio | null =
+    player.radio?.kind === 'ya'
+      ? player.radio
+      : player.radio?.kind === 'multi' && player.radio.sessionId
+        ? { kind: 'ya', sessionId: player.radio.sessionId, batchOf: player.radio.batchOf, uid: player.radio.uid }
+        : null
   const timestamp = new Date().toISOString()
   radioPlay = {
     track: t, uid: radio?.uid ?? accounts.ya?.uid ?? 0, radio, batchId: radio?.batchOf[t.id], playId: crypto.randomUUID(), timestamp,
@@ -1049,160 +1153,294 @@ addEventListener('pageshow', () => {
 // track is held back only for a few hours after it was heard, or every batch would be thrown away.
 const FAVOURITES_REST = 3 * 60 * 60_000
 
-function batchExclusions(queued: () => string[], favourites = () => player.wave && app.waveMode === 'favorite') {
+function batchExclusions(
+  queued: () => string[],
+  favourites = () => player.wave && !app.multiServiceWave && app.waveMode === 'favorite',
+) {
   return () => {
     const since = favourites() ? Date.now() - FAVOURITES_REST : -Infinity
     return { history: heard.filter((h) => h.at >= since), queued: queued(), disliked }
   }
 }
 
-function trackFingerprint(id: string): string {
-  const t = trackOf(id)
-  if (!t) return id
-  const art = (t.artists[0]?.name ?? '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '')
-  const title = (t.title ?? '').toLowerCase().replace(/\s*[(\[][^)\]]*[)\]]/g, '').replace(/[^\p{L}\p{N}]+/gu, '')
-  return art && title ? `${art}:${title}` : id
+export function connectedWaveSources(): Service[] {
+  return WAVE_SERVICE_ORDER.filter((svc) => live.signedIn(svc))
 }
 
-const multiUsedSeeds = new Set<string>()
+export function effectiveWaveSources(): Service[] {
+  const connected = connectedWaveSources()
+  if (!connected.length) return []
+  const active = connected.filter((s) => app.waveSources.includes(s))
+  return active.length ? active : [connected[0]]
+}
+
+function saveWaveSources(sources: Service[]) {
+  const ordered = WAVE_SERVICE_ORDER.filter((s) => sources.includes(s))
+  if (!ordered.length) return
+  app.waveSources = ordered
+  remember('waveSources', ordered)
+}
+
+export function toggleWaveSource(svc: Service) {
+  const connected = connectedWaveSources()
+  if (!connected.includes(svc)) return
+  const current = new Set(effectiveWaveSources())
+  if (current.has(svc)) {
+    if (current.size <= 1) return
+    current.delete(svc)
+  } else {
+    current.add(svc)
+  }
+  saveWaveSources([...current])
+  if (player.wave && app.multiServiceWave) startWave(true)
+}
+
+export function selectAllWaveSources() {
+  const connected = connectedWaveSources()
+  if (!connected.length) return
+  saveWaveSources(connected)
+  if (player.wave && app.multiServiceWave) startWave(true)
+}
+
+export function setMultiServiceWave(enabled: boolean) {
+  app.multiServiceWave = enabled
+  remember('multiServiceWave', enabled)
+  if (player.wave) startWave(true)
+}
+
+type MultiWaveRadio = Extract<Radio, { kind: 'multi' }>
+interface MultiWaveRuntime {
+  sources: Service[]
+  engine: MultiWaveEngine
+  likedCache: Partial<Record<Service, Track[]>>
+  bridgedAnchors: Map<string, Track>
+  bridgedTasteIds: Set<string>
+  initialized: boolean
+}
+
+const multiWaveRuntimes = new WeakMap<MultiWaveRadio, MultiWaveRuntime>()
 let multiHeardFps = new Set<string>(stored<string[]>('multiWaveHeardFps', []))
 
-function rememberMultiWaveFp(fp: string) {
-  if (!fp) return
-  multiHeardFps.delete(fp)
-  multiHeardFps.add(fp)
-  if (multiHeardFps.size > 600) {
-    const keep = [...multiHeardFps].slice(-600)
-    multiHeardFps = new Set(keep)
-  }
+function persistMultiWaveFps(engine: MultiWaveEngine) {
+  multiHeardFps = new Set(engine.seenFingerprintsSnapshot(600))
   remember('multiWaveHeardFps', [...multiHeardFps])
 }
 
+function getMultiWaveRuntime(radio: MultiWaveRadio): MultiWaveRuntime {
+  let rt = multiWaveRuntimes.get(radio)
+  if (rt) return rt
+  const sources = radio.sources?.length ? radio.sources.filter((s) => live.signedIn(s)) : effectiveWaveSources()
+  const favTracks = Object.keys(favorites.has)
+    .filter((id) => favorites.has[id])
+    .map((id) => trackOf(id))
+    .filter((t): t is Track => !!t)
+  const queueTracks = player.queue.map((id) => trackOf(id)).filter((t): t is Track => !!t)
+  const tasteProfile = buildWaveTasteProfile(wavePlayLog, favTracks, queueTracks)
+  const engine = new MultiWaveEngine({
+    initialSeenFingerprints: multiHeardFps,
+    tasteProfile,
+  })
+  engine.markQueued(queueTracks)
+  rt = {
+    sources: sources.length ? sources : effectiveWaveSources(),
+    engine,
+    likedCache: {},
+    bridgedAnchors: new Map(),
+    bridgedTasteIds: new Set(),
+    initialized: false,
+  }
+  multiWaveRuntimes.set(radio, rt)
+  return rt
+}
+
+function collectMultiWaveTastePool(rt: MultiWaveRuntime): Track[] {
+  const map = new Map<string, Track>()
+  for (const id of Object.keys(favorites.has)) {
+    if (!favorites.has[id]) continue
+    const t = trackOf(id)
+    if (t && !disliked.has(t.id) && !rt.engine.isSuppressed(t)) map.set(t.id, t)
+  }
+  for (const list of Object.values(rt.likedCache)) {
+    for (const t of list ?? []) {
+      if (!disliked.has(t.id) && !rt.engine.isSuppressed(t)) map.set(t.id, t)
+    }
+  }
+  for (const id of player.queue) {
+    const t = trackOf(id)
+    if (t && !disliked.has(t.id) && !rt.engine.isSuppressed(t)) map.set(t.id, t)
+  }
+  return [...map.values()]
+}
+
 async function fetchMultiWaveTracks(
-  radio: Extract<Radio, { kind: 'multi' }>,
+  radio: MultiWaveRadio,
   existingIds: string[],
 ): Promise<string[]> {
-  const isFavMode = app.waveMode === 'favorite'
-  const recentHeardIds = isFavMode
-    ? heard.filter((h) => h.at >= Date.now() - FAVOURITES_REST).map((h) => h.id)
-    : heard.map((h) => h.id)
-  const seenIds = new Set([...existingIds, ...recentHeardIds])
-  const seenFp = new Set([
-    ...existingIds.map(trackFingerprint),
-    ...(isFavMode ? [] : [...multiHeardFps]),
-  ])
-  const pools: string[][] = []
+  const rt = getMultiWaveRuntime(radio)
+  const sources = rt.sources.filter((s) => live.signedIn(s))
+  if (!sources.length) return []
 
-  const tasks: Promise<string[]>[] = []
+  // Refresh liked pools once per session for selected non-Yandex services so PlayLog + likes taste profile is rich.
+  await Promise.all(
+    sources
+      .filter((s) => s !== 'ya' && !rt.likedCache[s])
+      .map(async (svc) => {
+        const lib = await live.library(svc).catch(() => null)
+        const liked = welcome(lib?.likedIds ?? [])
+          .map((id) => trackOf(id))
+          .filter((t): t is Track => !!t)
+        rt.likedCache[svc] = liked
+      }),
+  )
 
-  if (accounts.ya) {
-    tasks.push(
-      (async () => {
-        try {
+  const allFavorites = new Map<string, Track>()
+  for (const id of Object.keys(favorites.has)) {
+    if (!favorites.has[id]) continue
+    const t = trackOf(id)
+    if (t) allFavorites.set(t.id, t)
+  }
+  for (const list of Object.values(rt.likedCache)) {
+    for (const t of list ?? []) allFavorites.set(t.id, t)
+  }
+  const existingTracks = existingIds.map((id) => trackOf(id)).filter((t): t is Track => !!t)
+  rt.engine.updateTasteProfile(buildWaveTasteProfile(wavePlayLog, [...allFavorites.values()], existingTracks))
+  rt.engine.markQueued(existingTracks)
+
+  if (!rt.initialized) {
+    rt.initialized = true
+    const anchor = rt.engine.pickTasteAnchor(collectMultiWaveTastePool(rt))
+    if (anchor) rt.engine.setSessionAnchor(anchor, sources)
+  }
+
+  const pickBridgeQuery = (): string | null => {
+    const pool = collectMultiWaveTastePool(rt)
+    if (!pool.length) return null
+    const fresh = pool.filter((t) => !rt.bridgedTasteIds.has(t.id))
+    const chosen = rt.engine.pickTasteAnchor(
+      fresh.length
+        ? fresh
+        : (() => {
+            rt.bridgedTasteIds.clear()
+            return pool
+          })(),
+    )
+    if (!chosen) return null
+    rt.bridgedTasteIds.add(chosen.id)
+    return trackBridgeQuery(chosen)
+  }
+
+  const byService = new Map<Service, Track[]>()
+
+  await Promise.all(
+    sources.map(async (svc) => {
+      try {
+        if (svc === 'ya') {
           await flushReports()
           if (!radio.sessionId) {
-            const seeds = waveSeeds()
-            let batch: yandex.RadioBatch
-            try {
-              batch = await yandex.radioStart(seeds, radioQueue(heard))
-            } catch {
-              batch = await yandex.radioStart(['user:onyourwave'], radioQueue(heard))
-            }
+            const batch = await yandex.radioStart(['user:onyourwave'], radioQueue(heard))
             radio.sessionId = batch.sessionId
             const fresh = await freshRadioTracks(
               batch,
               () => yandex.radioMore(batch.sessionId, radioQueue(heard)),
-              batchExclusions(() => existingIds),
+              batchExclusions(() => existingIds, () => false),
             )
             Object.assign(radio.batchOf, fresh.batchOf)
-            return fresh.tracks
+            const tracks = welcome(fresh.tracks)
+              .map((id) => trackOf(id))
+              .filter((t): t is Track => !!t && !rt.engine.isDisliked(t))
+            if (tracks.length) byService.set('ya', tracks)
           } else {
             const fresh = await freshRadioTracks(
               null,
               () => yandex.radioMore(radio.sessionId!, radioQueue(heard)),
-              batchExclusions(() => existingIds),
+              batchExclusions(() => existingIds, () => false),
             )
             Object.assign(radio.batchOf, fresh.batchOf)
-            return fresh.tracks
+            const tracks = welcome(fresh.tracks)
+              .map((id) => trackOf(id))
+              .filter((t): t is Track => !!t && !rt.engine.isDisliked(t))
+            if (tracks.length) byService.set('ya', tracks)
           }
-        } catch {
-          return []
+          return
         }
-      })(),
-    )
-  }
 
-  for (const svc of ['yt', 'sc', 'sp'] as Service[]) {
-    if (!live.signedIn(svc)) continue
-    tasks.push(
-      (async () => {
-        try {
-          // Never pull from home screen recommendation shelves (live.home); use only the user's own
-          // liked tracks and tracks discovered in the wave queue as seeds for relatedTo().
-          const lib = await live.library(svc).catch(() => null)
-          const likedPool = welcome(lib?.likedIds ?? [])
-          const queuePool = [...existingIds].reverse().filter((id) => trackOf(id)?.service === svc && !disliked.has(id))
-          const candidateSeeds = [...queuePool, ...shuffledTracks(likedPool)]
-          const freshSeeds = candidateSeeds.filter((id) => !multiUsedSeeds.has(id)).slice(0, 2)
-          const chosenSeeds = freshSeeds.length ? freshSeeds : shuffledTracks(candidateSeeds).slice(0, 2)
-          for (const s of chosenSeeds) {
-            multiUsedSeeds.add(s)
-            if (multiUsedSeeds.size > 200) {
-              const first = multiUsedSeeds.values().next().value
-              if (first) multiUsedSeeds.delete(first)
+        const likedPool = (rt.likedCache[svc] ?? []).filter((t) => !disliked.has(t.id) && !rt.engine.isSuppressed(t))
+        const queuePool = [...existingTracks].reverse().filter((t) => t.service === svc && !disliked.has(t.id) && !rt.engine.isSuppressed(t))
+        const seedPoolMap = new Map<string, Track>()
+        for (const t of [...queuePool, ...likedPool]) seedPoolMap.set(t.id, t)
+        const seedPool = [...seedPoolMap.values()]
+
+        const seeds: Track[] = []
+        // Cross-service live vibe steering: bridge the enjoyed anchor from another service first.
+        const liveAnchor = rt.engine.consumeCrossBridgeAnchor(svc)
+        if (liveAnchor) {
+          const cacheKey = `${svc}:${liveAnchor.id}`
+          let bridged: Track | undefined = rt.bridgedAnchors.get(cacheKey)
+          if (!bridged) {
+            const q = trackBridgeQuery(liveAnchor)
+            if (q) {
+              const res = await live.search(svc, q).catch(() => null)
+              const found = welcome(res?.tracks ?? [])
+                .map((id) => trackOf(id))
+                .find((t): t is Track => !!t && !rt.engine.isSuppressed(t))
+              if (found) {
+                rt.bridgedAnchors.set(cacheKey, found)
+                bridged = found
+              }
             }
           }
-          const seedSet = new Set(chosenSeeds)
-          const relLists = await Promise.all(
-            chosenSeeds.map((sid) =>
-              live
-                .relatedTo(trackOf(sid))
-                .then((list) => welcome(list).filter((id) => !seedSet.has(id)))
-                .catch(() => [] as string[]),
-            ),
-          )
-          const related = shuffledTracks(relLists.flat())
-          if (isFavMode) {
-            return [...shuffledTracks(likedPool), ...related].slice(0, 12)
-          }
-          return related.slice(0, 10)
-        } catch {
-          return []
+          if (bridged) seeds.push(bridged)
         }
-      })(),
-    )
-  }
 
-  const results = await Promise.all(tasks)
-  for (const list of results) {
-    if (list.length) pools.push(list)
-  }
-  const out: string[] = []
-  let added = true
-  while (added && out.length < 24) {
-    added = false
-    for (const pool of pools) {
-      while (pool.length) {
-        const candidate = pool.shift()!
-        if (disliked.has(candidate) || seenIds.has(candidate)) continue
-        const fp = trackFingerprint(candidate)
-        if (seenFp.has(fp)) continue
-        seenIds.add(candidate)
-        seenFp.add(fp)
-        rememberMultiWaveFp(fp)
-        out.push(candidate)
-        added = true
-        break
+        if (seeds.length < 2) {
+          for (const s of rt.engine.pickSeeds(svc, seedPool, 2 - seeds.length)) {
+            if (!seeds.some((x) => x.id === s.id)) seeds.push(s)
+          }
+        }
+        if (seeds.length < 2) {
+          const q = pickBridgeQuery()
+          if (q) {
+            const res = await live.search(svc, q).catch(() => null)
+            const found = welcome(res?.tracks ?? [])
+              .map((id) => trackOf(id))
+              .find((t): t is Track => !!t && !rt.engine.isSuppressed(t))
+            if (found && !seeds.some((x) => x.id === found.id)) seeds.push(found)
+          }
+        }
+
+        const seedSet = new Set(seeds.map((s) => s.id))
+        const relLists = await Promise.all(
+          seeds.map((seed) =>
+            live
+              .relatedTo(seed)
+              .then((ids) =>
+                welcome(ids)
+                  .filter((id) => !seedSet.has(id))
+                  .map((id) => trackOf(id))
+                  .filter((t): t is Track => !!t && !rt.engine.isDisliked(t)),
+              )
+              .catch(() => [] as Track[]),
+          ),
+        )
+        // Preserve native relevance rank across seeds instead of shuffling away rank #1.
+        const ranked = interleaveByRank(relLists)
+        if (ranked.length) byService.set(svc, ranked)
+      } catch {
+        // One service failing never blocks the rest of Multi-Wave.
       }
-    }
-  }
-  return out
+    }),
+  )
+
+  const targetCount = Math.max(12, sources.length * 4)
+  const mixed = rt.engine.mix(byService, targetCount, new Set(allFavorites.keys()))
+  persistMultiWaveFps(rt.engine)
+  return mixed.map((t) => t.id)
 }
 
 /** Tops the queue up from its radio when only a couple of tracks are left. */
-function refill(): Promise<void> {
+function refill(force = false): Promise<void> {
   const radio = player.radio
-  if (!radio || player.index < player.queue.length - 3) return Promise.resolve()
+  if (!radio || (!force && player.index < player.queue.length - 3)) return Promise.resolve()
   const pending = refilling.get(radio)
   if (pending) return pending
   const filling = (async () => {
@@ -1211,7 +1449,7 @@ function refill(): Promise<void> {
       if (radio.kind === 'ya') {
         await flushReports()
         if (accounts.ya?.uid !== radio.uid || player.radio !== radio) return
-        const batch = await freshRadioTracks(null, () => yandex.radioMore(radio.sessionId, radioQueue(heard)), batchExclusions(() => player.queue))
+        const batch = await freshRadioTracks(null, () => yandex.radioMore(radio.sessionId, radioQueue(heard)), batchExclusions(() => player.queue, () => false))
         more = batch.tracks
         Object.assign(radio.batchOf, batch.batchOf)
       } else if (radio.kind === 'multi') {
@@ -1246,7 +1484,11 @@ const waveSeeds = () => [
   ...(app.waveMode ? [`settingDiversity:${app.waveMode}`] : []),
 ]
 
-/** «Моя волна»: Yandex's endless radio for this listener (or Multi-Service Wave across all connected services). */
+/**
+ * «Моя волна»:
+ * - When Multi-Wave is OFF in settings: pure Yandex Music Rotor wave tuned by Mood & Familiarity.
+ * - When Multi-Wave is ON in settings: Multi-Wave v2 across selected services (or native Yandex Rotor if only Yandex is selected).
+ */
 export async function startWave(retune = false) {
   if (!retune && player.wave && (player.radio?.kind === 'ya' || player.radio?.kind === 'multi')) {
     if (!player.playing) toggle()
@@ -1256,35 +1498,50 @@ export async function startWave(retune = false) {
   const uid = accounts.ya?.uid ?? 0
 
   if (app.multiServiceWave) {
-    try {
-      const radio: Extract<Radio, { kind: 'multi' }> = { kind: 'multi', batchOf: {}, uid }
-      const tracks = await fetchMultiWaveTracks(radio, [])
-      if (request !== radioRequest) return
-      if (!tracks.length) throw new Error(tr('волна ничего не предложила'))
-      playQueue(tracks, 0, tr('Моя волна'), 'ya-wave', radio, true)
+    const sources = effectiveWaveSources()
+    if (!sources.length) {
+      toast(tr('Подключи хотя бы один сервис в Настройках, чтобы запустить волну'))
       return
-    } catch (e) {
-      if (request === radioRequest && !accounts.ya) {
-        toast(tr('Волна не запустилась: %s', reason(e)))
+    }
+    const useMultiEngine = sources.length > 1 || sources[0] !== 'ya'
+    if (useMultiEngine) {
+      try {
+        const radio: MultiWaveRadio = { kind: 'multi', batchOf: {}, uid, sources }
+        const tracks = await fetchMultiWaveTracks(radio, [])
+        if (request !== radioRequest) return
+        if (!tracks.length) throw new Error(tr('волна ничего не предложила'))
+        const title = sources.length > 1 ? tr('Мультиволна') : tr('Моя волна')
+        playQueue(tracks, 0, title, 'ya-wave', radio, true)
+        if (radio.sessionId) {
+          const firstYa = tracks.find((id) => radio.batchOf[id])
+          if (firstYa) {
+            feedback({ kind: 'ya', sessionId: radio.sessionId, batchOf: radio.batchOf, uid }, 'radioStarted', undefined, undefined, radio.batchOf[firstYa])
+          }
+        }
         return
+      } catch (e) {
+        if (request === radioRequest && !accounts.ya) {
+          toast(tr('Волна не запустилась: %s', reason(e)))
+          return
+        }
       }
     }
+  } else if (!accounts.ya) {
+    toast(tr('Войди в Яндекс Музыку в Настройках, чтобы запустить «Мою волну»'))
+    return
   }
 
-  const seeds = waveSeeds()
   try {
-    let batch: yandex.RadioBatch
-    try {
-      batch = await yandex.radioStart(seeds, radioQueue(heard))
-    } catch (e) {
-      // Some tunings are refused; the wave plays untuned rather than not at all.
-      if (seeds.length === 1 || request !== radioRequest) throw e
-      batch = await yandex.radioStart(['user:onyourwave'], radioQueue(heard))
-    }
+    const seeds = app.multiServiceWave ? ['user:onyourwave'] : waveSeeds()
+    const batch = await yandex.radioStart(seeds, radioQueue(heard))
     if (request !== radioRequest || (accounts.ya?.uid ?? 0) !== uid) return
     const radio: YaRadio = { kind: 'ya', sessionId: batch.sessionId, batchOf: {}, uid }
     feedback(radio, 'radioStarted', undefined, undefined, batch.batchId)
-    const fresh = await freshRadioTracks(batch, () => yandex.radioMore(radio.sessionId, radioQueue(heard)), batchExclusions(() => player.queue.slice(player.index, player.index + 1), () => app.waveMode === 'favorite'))
+    const fresh = await freshRadioTracks(
+      batch,
+      () => yandex.radioMore(radio.sessionId, radioQueue(heard)),
+      batchExclusions(() => player.queue.slice(player.index, player.index + 1)),
+    )
     if (request !== radioRequest || (accounts.ya?.uid ?? 0) !== uid) return
     if (!fresh.tracks.length) throw new Error(tr('волна ничего не предложила'))
     radio.batchOf = fresh.batchOf
@@ -1295,11 +1552,19 @@ export async function startWave(retune = false) {
 }
 
 export function tuneWave(key: 'mood' | 'mode', seed: string | null) {
-  if (key === 'mood') app.waveMood = seed
-  else app.waveMode = seed
-  remember(key === 'mood' ? 'waveMood' : 'waveMode', seed)
-  // A tuned wave is a session of its own: a wave playing starts over, tuned so.
-  if (player.wave) startWave(true)
+  if (key === 'mood') app.waveMood = app.waveMood === seed ? null : seed
+  else app.waveMode = app.waveMode === seed ? null : seed
+  remember(key === 'mood' ? 'waveMood' : 'waveMode', key === 'mood' ? app.waveMood : app.waveMode)
+  if (player.wave && !app.multiServiceWave) startWave(true)
+}
+
+export function resetWave() {
+  if (!app.waveMood && !app.waveMode) return
+  app.waveMood = null
+  app.waveMode = null
+  remember('waveMood', null)
+  remember('waveMode', null)
+  if (player.wave && !app.multiServiceWave) startWave(true)
 }
 
 export const WAVE = { moods: WAVE_MOODS, modes: WAVE_MODES }
