@@ -26,7 +26,7 @@
 
 <br>
 
-<img src="docs/banner.png" width="100%" alt="YouTube Music, Мультиволна «Моя форма», плеер Spotify с +AI, меню трека и витрина профиля">
+<img src="docs/banner-v8.png" width="100%" alt="YouTube Music, Мультиволна «Моя форма», плеер Spotify с +AI, меню трека и витрина профиля">
 
 </div>
 
@@ -69,7 +69,7 @@
 - **Ссылки открываются в YouCloud:** трек, альбом, плейлист или артист любого сервиса — из «Поделиться», Telegram или браузера.
 
 </td>
-    <td width="38%" align="center"><img src="docs/screenshots/home-my-wave.jpg" width="260" alt="Мультиволна «Моя форма» с четырьмя источниками"></td>
+    <td width="38%" align="center"><img src="docs/screenshots/home-multi-wave.jpg" width="260" alt="Мультиволна «Моя форма» с четырьмя источниками"></td>
   </tr>
 </table>
 
@@ -87,7 +87,7 @@
 
 <table>
   <tr>
-    <td width="38%" align="center"><img src="docs/screenshots/player.jpg" width="260" alt="Плеер с динамической темой, Spotify и восстановлением +AI"></td>
+    <td width="38%" align="center"><img src="docs/screenshots/player-v8.jpg" width="260" alt="Плеер с динамической темой, Spotify и восстановлением +AI"></td>
     <td width="62%" valign="middle">
 
 ### Плеер
@@ -150,7 +150,7 @@
 - **Быстро и без битых файлов:** параллельная очередь с проверкой длительности каждого скачанного файла.
 
 </td>
-    <td width="38%" align="center"><img src="docs/screenshots/downloads.jpg" width="260" alt="Скачанное — играет без сети"></td>
+    <td width="38%" align="center"><img src="docs/screenshots/downloads-v8.jpg" width="260" alt="Скачанное — играет без сети"></td>
   </tr>
 </table>
 
@@ -219,7 +219,7 @@
 <br>
 <table>
   <tr>
-    <td align="center"><img src="docs/screenshots/home-mixes.jpg" width="190" alt="Миксы SoundCloud"><br><sub>Миксы SoundCloud</sub></td>
+    <td align="center"><img src="docs/screenshots/home-mixes-v8.jpg" width="190" alt="Миксы SoundCloud"><br><sub>Миксы SoundCloud</sub></td>
     <td align="center"><img src="docs/screenshots/home-library.jpg" width="190" alt="Моя музыка — На устройстве"><br><sub>На устройстве</sub></td>
     <td align="center"><img src="docs/screenshots/search.jpg" width="190" alt="Поиск по четырём сервисам"><br><sub>Поиск по 4 сервисам</sub></td>
     <td align="center"><img src="docs/screenshots/player-menu.jpg" width="190" alt="Меню трека поверх плеера"><br><sub>Меню трека</sub></td>
