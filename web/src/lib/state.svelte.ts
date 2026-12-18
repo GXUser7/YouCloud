@@ -108,6 +108,8 @@ export const app = $state({
   playerWave: stored('playerWave', true),
   waveLook: stored<WaveLook>('waveLook', 'dunes'),
   waveHears: stored('waveHears', true),
+  waveVideoOpacity: stored('waveVideoOpacity', 78),
+  waveVideoAuto: stored('waveVideoAuto', true),
   playerVideo: stored('playerVideo', true),
   playerVideoBlur: stored('playerVideoBlur', 14),
   videoYandex: stored('videoYandex', true),

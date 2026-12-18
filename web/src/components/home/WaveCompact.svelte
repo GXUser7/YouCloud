@@ -1,8 +1,7 @@
 <script lang="ts">
-  // «Моя волна» on home: kinetic wave medallion on the left, Variant A frosted-glass Connected
-  // Button Group («Стеклянная лента») on the right.
-  // - Multi-Wave OFF: pure Yandex Music Wave with frosted-glass Mood & Familiarity tuning.
-  // - Multi-Wave ON: frosted-glass Service Selector choosing which connected services feed Multi-Wave v2.
+  // «Моя волна» on home (3a): open frameless hero stage with a single sculptural M3E wave shape
+  // (no card box, no own colours/auras, no 3 overlapping rings) and the lush native M3 Expressive
+  // morphing ribbon floating beneath it.
   import { serviceName, type Service } from '../../lib/catalog'
   import { tr } from '../../lib/i18n.svelte'
   import { waveShapeForServices } from '../../lib/multiWave'
@@ -38,11 +37,9 @@
   const form = $derived(
     multiMode
       ? waveShapeForServices(selected)
-      : { lobes: moodForm?.lobes ?? 8, depth: moodForm?.depth ?? 0.07 },
+      : { lobes: moodForm?.lobes ?? 8, depth: moodForm?.depth ?? 0.09 },
   )
   const shape = $derived(pathFromRadii(waveRadii(form.lobes, form.depth)))
-  const midShape = $derived(pathFromRadii(waveRadii(form.lobes + 2, Math.min(form.depth + 0.05, 0.24))))
-  const outerShape = $derived(pathFromRadii(waveRadii(form.lobes, Math.min(form.depth + 0.09, 0.28))))
   const on = $derived(player.wave && player.playing)
 
   function shortLabel(svc: Service, total: number): string {
@@ -64,50 +61,36 @@
   }
 </script>
 
-<section class="wave glass rise {size}" class:playing={on} aria-label={tr('Моя волна')}>
-  <span class="aura primary" aria-hidden="true"></span>
-  <span class="aura secondary" aria-hidden="true"></span>
-
-  <div class="hero-side">
-    <div class="medallion">
-      <svg class="ring outer" viewBox="0 0 100 100" aria-hidden="true"><path d={outerShape} /></svg>
-      <svg class="ring mid" viewBox="0 0 100 100" aria-hidden="true"><path d={midShape} /></svg>
-      <button
-        type="button"
-        class="play"
-        onclick={wave}
-        disabled={starting}
-        aria-busy={starting}
-        aria-label={on ? tr('Пауза') : tr('Включить волну')}
-      >
-        <span class="play-face">
-          <svg viewBox="0 0 100 100" aria-hidden="true"><path d={shape} /></svg>
-          <span class="glyph">
-            {#if starting}
-              <LoadingIndicator size={44} contained={false} />
-            {:else}
-              <Icon name={on ? 'pause' : 'play_arrow'} fill size={54} />
-            {/if}
-          </span>
+<section class="wave-stage rise {size}" class:playing={on} aria-label={tr('Моя волна')}>
+  <div class="wave-center">
+    <button
+      type="button"
+      class="play"
+      onclick={wave}
+      disabled={starting}
+      aria-busy={starting}
+      aria-label={on ? tr('Пауза') : tr('Включить волну')}
+    >
+      <span class="play-face">
+        <svg viewBox="0 0 100 100" aria-hidden="true"><path d={shape} /></svg>
+        <span class="glyph">
+          {#if starting}
+            <LoadingIndicator size={48} contained={false} />
+          {:else}
+            <Icon name={on ? 'pause' : 'play_arrow'} fill size={58} />
+          {/if}
         </span>
-      </button>
-      <span class="sr-only" role="status">{starting ? tr('Волна подбирает треки…') : on ? tr('Сейчас играет') : ''}</span>
-    </div>
+      </span>
+    </button>
 
     <div class="copy">
-      {#if multiMode && selected.length > 0}
-        <div class="kicker">
-          {#each selected as svc (svc)}
-            <ServiceGlyph service={svc} size={14} />
-          {/each}
-          <span>{isMultiMix ? tr('Мультиволна') : serviceName(selected[0])}</span>
-        </div>
-      {:else}
-        <div class="kicker">
-          <ServiceGlyph service="ya" size={14} />
-          <span>{tr('Яндекс Музыка')}</span>
-        </div>
-      {/if}
+      <span class="kicker">
+        {#if multiMode && selected.length > 0}
+          {isMultiMix ? tr('Мультиволна') : serviceName(selected[0])}
+        {:else}
+          {tr('Персональный поток')}
+        {/if}
+      </span>
       <h2 class="display">{tr('Моя волна')}</h2>
       <p class="about">
         {isMultiMix
@@ -115,11 +98,13 @@
           : tr('Бесконечный поток музыки, который подстраивается под тебя')}
       </p>
     </div>
+
+    <span class="sr-only" role="status">{starting ? tr('Волна подбирает треки…') : on ? tr('Сейчас играет') : ''}</span>
   </div>
 
   {#if multiMode}
     {#if available.length > 0}
-      <div class="sources-block">
+      <div class="controls-float">
         {#if available.length > 1}
           <div class="sources-head">
             <span class="sources-label">{tr('Источники · %s из %s', selected.length, available.length)}</span>
@@ -127,13 +112,11 @@
               <button type="button" class="select-all" onclick={selectAllWaveSources}>
                 {tr('Выбрать все')}
               </button>
-            {:else}
-              <span class="all-on">{tr('Все активны')}</span>
             {/if}
           </div>
         {/if}
 
-        <div class="ribbon" role="group" aria-label={tr('Сервисы волны')}>
+        <div class="ribbon row" role="group" aria-label={tr('Сервисы волны')}>
           {#each available as svc, idx (svc)}
             {@const picked = selected.includes(svc)}
             <button
@@ -147,7 +130,7 @@
               title={serviceName(svc)}
               onclick={() => toggleWaveSource(svc)}
             >
-              <ServiceGlyph service={svc} size={19} />
+              <ServiceGlyph service={svc} size={18} />
               <span class="seg-name">{shortLabel(svc, available.length)}</span>
             </button>
           {/each}
@@ -155,7 +138,7 @@
       </div>
     {/if}
   {:else}
-    <div class="sources-block tuning-block">
+    <div class="controls-float tuning-block">
       <div class="tuning-group">
         <div class="sources-head">
           <span class="sources-label">{tr('Настроение')}</span>
@@ -211,115 +194,26 @@
 </section>
 
 <style>
-  .wave {
-    position: relative;
-    isolation: isolate;
-    overflow: clip;
-    margin-top: var(--gap);
-    border-radius: var(--r-2xl);
-    padding: clamp(20px, 2.2cqw, 28px);
-    display: grid;
-    grid-template-columns: minmax(0, 1.08fr) minmax(300px, 0.92fr);
+  .wave-stage {
+    padding: clamp(24px, 3cqw, 36px) 0 clamp(10px, 1.4cqw, 18px);
+    display: flex;
+    flex-direction: column;
     align-items: center;
-    gap: clamp(18px, 2.2cqw, 28px);
+    gap: clamp(22px, 2.4cqw, 28px);
   }
 
-  .aura {
-    position: absolute;
-    z-index: -1;
-    border-radius: 50%;
-    pointer-events: none;
-    transition: opacity var(--d-slow) var(--ease-emph);
-    animation: breathe 9s ease-in-out infinite alternate;
-  }
-  .aura.primary {
-    width: 48%;
-    aspect-ratio: 1;
-    left: -10%;
-    top: 50%;
-    translate: 0 -50%;
-    background: var(--primary);
-    -webkit-mask-image: radial-gradient(closest-side, #000 0%, #0007 42%, transparent 100%);
-    mask-image: radial-gradient(closest-side, #000 0%, #0007 42%, transparent 100%);
-    opacity: 0.2;
-  }
-  .aura.secondary {
-    width: 44%;
-    aspect-ratio: 1;
-    right: -12%;
-    bottom: -24%;
-    background: var(--tertiary);
-    -webkit-mask-image: radial-gradient(closest-side, #000 0%, #0006 40%, transparent 100%);
-    mask-image: radial-gradient(closest-side, #000 0%, #0006 40%, transparent 100%);
-    opacity: 0.14;
-    animation-direction: alternate-reverse;
-  }
-  .playing .aura.primary {
-    opacity: 0.32;
-  }
-  .playing .aura.secondary {
-    opacity: 0.22;
-  }
-  :global(:root[data-theme='light']) .aura.primary {
-    opacity: 0.15;
-  }
-  :global(:root[data-theme='light']) .playing .aura.primary {
-    opacity: 0.24;
-  }
-  @keyframes breathe {
-    to {
-      transform: scale(1.1);
-    }
-  }
-
-  /* ---- Left stage: kinetic medallion + headline ---- */
-  .hero-side {
-    min-width: 0;
+  .wave-center {
     display: flex;
     align-items: center;
-    gap: clamp(18px, 2cqw, 26px);
+    justify-content: center;
+    gap: clamp(22px, 2.8cqw, 34px);
+    max-width: 100%;
   }
-  .medallion {
-    position: relative;
-    flex: none;
-    width: clamp(144px, 12cqw, 174px);
-    aspect-ratio: 1;
-    display: grid;
-    place-items: center;
-  }
-  .ring {
-    position: absolute;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    pointer-events: none;
-    transition: opacity var(--d-slow) var(--ease-emph);
-  }
-  .ring.outer {
-    fill: var(--primary);
-    opacity: 0.12;
-    animation: wave-turn 58s linear infinite reverse;
-  }
-  .ring.mid {
-    inset: 7%;
-    width: 86%;
-    height: 86%;
-    fill: var(--primary);
-    opacity: 0.18;
-    animation: wave-turn 42s linear infinite;
-  }
-  .playing .ring.outer {
-    opacity: 0.2;
-  }
-  .playing .ring.mid {
-    opacity: 0.28;
-  }
-  .ring > path {
-    transition: d var(--d-slow) var(--spring);
-  }
+
   .play {
     position: relative;
-    width: 70%;
+    flex: none;
+    width: clamp(134px, 12.5cqw, 168px);
     aspect-ratio: 1;
     display: grid;
     place-items: center;
@@ -333,7 +227,7 @@
     width: 100%;
     height: 100%;
     pointer-events: none;
-    filter: drop-shadow(0 16px 24px color-mix(in oklab, var(--primary) 38%, transparent));
+    filter: drop-shadow(0 22px 34px color-mix(in oklab, #000 36%, transparent));
   }
   .play-face > svg {
     position: absolute;
@@ -342,7 +236,7 @@
     height: 100%;
     fill: var(--primary);
     overflow: visible;
-    animation: wave-turn 60s linear infinite;
+    animation: wave-turn 64s linear infinite;
   }
   .play-face > svg > path {
     transform-origin: 50px 50px;
@@ -350,18 +244,18 @@
   }
   .play:enabled:hover,
   .play:focus-visible {
-    transform: translateY(-2px) scale(1.06);
+    transform: translateY(-2px) scale(1.05);
   }
   .play:enabled:hover .play-face > svg > path,
   .play:focus-visible .play-face > svg > path {
-    rotate: 22deg;
-    fill: color-mix(in oklab, var(--primary) 88%, var(--on-surface));
+    rotate: 18deg;
+    fill: color-mix(in oklab, var(--primary) 90%, var(--on-surface));
   }
   .play:enabled:active {
     transform: scale(0.94);
   }
   .playing .play-face > svg > path {
-    rotate: 18deg;
+    rotate: 14deg;
   }
   .glyph {
     position: relative;
@@ -388,38 +282,35 @@
     display: flex;
     flex-direction: column;
     align-items: flex-start;
-    gap: 6px;
+    gap: 8px;
   }
   .kicker {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    color: var(--primary);
-    font-size: 11.5px;
-    font-weight: 750;
-    letter-spacing: 0.1em;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
     text-transform: uppercase;
+    color: var(--on-surface-variant);
   }
   h2 {
-    font-size: clamp(28px, 3cqw, 42px);
-    line-height: 1.06;
+    font-size: clamp(34px, 4.1cqw, 54px);
+    line-height: 1.04;
     margin: 0;
     overflow-wrap: anywhere;
   }
   .about {
-    max-width: 36ch;
-    font-size: 14.5px;
+    max-width: 40ch;
+    font-size: 15px;
     color: var(--on-surface-variant);
     text-wrap: pretty;
     line-height: 1.45;
   }
 
-  /* ---- Right stage: Variant A («Стеклянная лента») frosted connected button group ---- */
-  .sources-block {
-    min-width: 0;
+  /* ---- Floating M3 Expressive Morphing Ribbon ---- */
+  .controls-float {
+    width: min(100%, 700px);
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 8px;
   }
   .tuning-block {
     gap: 12px;
@@ -427,29 +318,30 @@
   .tuning-group {
     display: flex;
     flex-direction: column;
-    gap: 7px;
+    gap: 6px;
   }
   .sources-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    min-height: 22px;
+    min-height: 20px;
     padding: 0 4px;
   }
   .sources-label {
     font-size: 11.5px;
     font-weight: 700;
-    letter-spacing: 0.09em;
+    letter-spacing: 0.08em;
     text-transform: uppercase;
     color: var(--on-surface-variant);
+    font-variant-numeric: tabular-nums;
   }
   .select-all {
-    font-size: 12px;
+    font-size: 12.5px;
     font-weight: 700;
     color: var(--primary);
-    padding: 2px 6px;
-    border-radius: var(--r-full);
+    padding: 2px 8px;
+    border-radius: 10px;
     transition: background-color 180ms var(--ease-emph), transform var(--d-fast) var(--spring-fast);
   }
   .select-all:hover {
@@ -458,52 +350,31 @@
   .select-all:active {
     transform: scale(0.95);
   }
-  .all-on {
-    font-size: 12px;
-    font-weight: 650;
-    color: var(--primary);
-  }
 
   .ribbon {
     display: flex;
     align-items: stretch;
-    gap: 4px;
-    height: 60px;
+    gap: 5px;
+    height: 50px;
   }
   .ribbon.tuning {
     height: 46px;
-  }
-  .seg-text {
-    flex-direction: row;
-    padding: 0 10px;
-  }
-  .seg-title {
-    font-size: 13px;
-    font-weight: 650;
-    line-height: 1;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    max-width: 100%;
-  }
-  .seg.picked .seg-title {
-    font-weight: 750;
   }
   .seg {
     flex: 1 1 0%;
     min-width: 0;
     display: flex;
-    flex-direction: column;
+    flex-direction: row;
     align-items: center;
     justify-content: center;
-    gap: 4px;
-    padding: 0 8px;
+    gap: 8px;
+    padding: 0 12px;
     border: none;
-    border-radius: 10px;
+    border-radius: 12px;
     background: color-mix(in oklab, var(--surface-container-highest) 64%, transparent);
-    backdrop-filter: blur(24px) saturate(140%);
-    -webkit-backdrop-filter: blur(24px) saturate(140%);
-    color: color-mix(in oklab, var(--on-surface) 78%, transparent);
+    backdrop-filter: blur(24px) saturate(135%);
+    -webkit-backdrop-filter: blur(24px) saturate(135%);
+    color: color-mix(in oklab, var(--on-surface) 80%, transparent);
     transition:
       flex-grow 380ms cubic-bezier(0.34, 1.48, 0.64, 1),
       border-radius 360ms cubic-bezier(0.34, 1.42, 0.64, 1),
@@ -512,15 +383,15 @@
       transform var(--d-fast) var(--spring-fast);
   }
   .seg.first {
-    border-top-left-radius: 30px;
-    border-bottom-left-radius: 30px;
+    border-top-left-radius: 28px;
+    border-bottom-left-radius: 28px;
   }
   .seg.last {
-    border-top-right-radius: 30px;
-    border-bottom-right-radius: 30px;
+    border-top-right-radius: 28px;
+    border-bottom-right-radius: 28px;
   }
   .seg:hover {
-    background: color-mix(in oklab, var(--surface-container-highest) 80%, transparent);
+    background: color-mix(in oklab, var(--surface-container-highest) 82%, transparent);
     color: var(--on-surface);
   }
   .seg:active {
@@ -532,14 +403,15 @@
     color: var(--on-primary);
   }
   .seg.picked.multi {
-    flex-grow: 1.24;
+    flex-grow: 1.22;
   }
   .seg.picked:hover {
     background: color-mix(in oklab, var(--primary) 90%, var(--on-surface));
     color: var(--on-primary);
   }
-  .seg-name {
-    font-size: 11px;
+  .seg-name,
+  .seg-title {
+    font-size: 13.5px;
     font-weight: 700;
     line-height: 1;
     white-space: nowrap;
@@ -547,31 +419,33 @@
     text-overflow: ellipsis;
     max-width: 100%;
   }
-
-  @container page (max-width: 900px) {
-    .wave {
-      grid-template-columns: minmax(0, 1fr);
-    }
-    .aura.primary {
-      width: 90%;
-      left: 5%;
-      top: 26%;
-    }
+  .seg-text .seg-title {
+    font-weight: 650;
   }
-  @container page (max-width: 560px) {
-    .hero-side {
+  .seg.picked .seg-title {
+    font-weight: 750;
+  }
+
+  @container page (max-width: 640px) {
+    .wave-center {
       flex-direction: column;
       text-align: center;
-      gap: 14px;
-    }
-    .medallion {
-      width: 136px;
+      gap: 16px;
     }
     .copy {
       align-items: center;
     }
     .ribbon {
-      height: 54px;
+      height: 52px;
+      gap: 4px;
+    }
+    .ribbon.row .seg {
+      flex-direction: column;
+      gap: 3px;
+      padding: 0 6px;
+    }
+    .ribbon.row .seg-name {
+      font-size: 11px;
     }
     .ribbon.tuning {
       height: 42px;
@@ -581,15 +455,11 @@
     }
   }
   @media (prefers-reduced-motion: reduce) {
-    .ring.outer,
-    .ring.mid,
-    .play-face > svg,
-    .aura {
+    .play-face > svg {
       animation: none;
     }
     .play,
     .play-face > svg > path,
-    .ring > path,
     .seg {
       transition: none;
     }

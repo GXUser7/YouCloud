@@ -1,7 +1,7 @@
 <script lang="ts">
-  // What a service's home leads with: left stage pairs the active set cover (glowing cleanly into
-  // frosted glass) with vertically balanced typography and a connected 3-button action bar; on the
-  // right, a compact tonal switcher deck lists the rest of the leading picks so there is no dead void.
+  // Leading service hero (3a): open frameless centered cover carousel — zero card box, zero own
+  // colour/tint/aura. Active mix cover sits large in the center with neighbouring mixes flanking it;
+  // clicking any side cover glides it into the center, clicking the center cover opens the set.
   import { tr } from '../../lib/i18n.svelte'
   import { set } from '../../lib/catalog'
   import { tracksCount } from '../../lib/format'
@@ -18,450 +18,395 @@
   $effect(() => {
     if (current >= picks.length) current = 0
   })
-  const s = $derived(set(picks[current] ?? picks[0]))
-  const playingThis = $derived(player.contextId === s.id)
-  const playing = $derived(playingThis && player.playing)
-  const trackSummary = $derived(s.tracks.length ? tracksCount(s.tracks.length) : '')
-  const fullSub = $derived([s.subtitle, trackSummary].filter(Boolean).join(' · '))
 
-  const COVER_REST = roundedSquarePolygon(26 / 130)
-  const COVER_HOVER = roundedSquarePolygon(46 / 130)
+  const s = $derived(picks.length ? set(picks[current] ?? picks[0]) : null)
+  const playingThis = $derived(Boolean(s && player.contextId === s.id))
+  const playing = $derived(playingThis && player.playing)
+  const trackSummary = $derived(s?.tracks.length ? tracksCount(s.tracks.length) : '')
+  const fullSub = $derived([s?.subtitle, trackSummary].filter(Boolean).join(' · '))
+
+  const COVER_REST = roundedSquarePolygon(0.28)
+  const COVER_HOVER = roundedSquarePolygon(0.42)
   const COVER_PLAYING = clipPolygon('cookie12')
+  const SIDE_SHAPE = roundedSquarePolygon(0.28)
+
+  type SlotRole = 'far' | 'near' | 'center'
+  interface Slot {
+    idx: number
+    id: string
+    role: SlotRole
+    offset: number
+  }
+
+  const slots = $derived.by((): Slot[] => {
+    const n = picks.length
+    if (n === 0) return []
+    const offsets =
+      n >= 5 ? [-2, -1, 0, 1, 2]
+      : n >= 3 ? [-1, 0, 1]
+      : n === 2 ? [0, 1]
+      : [0]
+    return offsets.map((offset) => {
+      const idx = (current + offset + n) % n
+      const role: SlotRole = offset === 0 ? 'center' : Math.abs(offset) === 1 ? 'near' : 'far'
+      return { idx, id: picks[idx], role, offset }
+    })
+  })
 
   function play() {
+    if (!s) return
     if (playingThis) toggle()
     else playSet(s.id)
   }
 
-  function pickAt(i: number) {
-    if (current === i) play()
-    else current = i
+  function clickSlot(slot: Slot) {
+    if (slot.role === 'center') {
+      go('set/' + slot.id)
+    } else {
+      current = slot.idx
+    }
   }
 
   function key(e: KeyboardEvent) {
-    const step =
-      e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 0
+    if (picks.length <= 1) return
+    const step = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0
     if (!step) return
     e.preventDefault()
     current = (current + step + picks.length) % picks.length
-    ;(e.currentTarget as HTMLElement).querySelectorAll<HTMLElement>('.pick-row')[current]?.focus()
   }
 </script>
 
-{#if picks.length}
+{#if picks.length && s}
   <section
-    class="spotlight glass rise"
-    class:single={picks.length === 1}
+    class="carousel-stage rise"
     style:--rest={COVER_REST}
     style:--hover={COVER_HOVER}
     style:--playing-shape={COVER_PLAYING}
-    style:--spot-tint={s.color || 'var(--primary)'}
+    style:--side-shape={SIDE_SHAPE}
     aria-label={title}
   >
-    {#key s.id}
-      <div class="ambient" aria-hidden="true">
-        {#if s.cover}
-          <img class="ambient-img" src={s.cover} alt="" decoding="async" />
-        {/if}
-        <span class="ambient-tint"></span>
-      </div>
-    {/key}
-
-    <div class="stage">
-      <button type="button" class="cover" class:active={playing} onclick={() => go('set/' + s.id)} aria-label={s.title}>
-        {#key s.id}
-          <span class="cover-art">
-            <Cover seed={s.id} color={s.color} src={s.cover} kind={s.kind} label={s.label} />
+    <div
+      class="carousel-track"
+      role="listbox"
+      aria-label={title}
+      tabindex="0"
+      onkeydown={key}
+    >
+      {#each slots as slot (`${slot.offset}:${slot.id}`)}
+        {@const item = set(slot.id)}
+        {@const isCenter = slot.role === 'center'}
+        <button
+          type="button"
+          class="car-item {slot.role}"
+          class:playing={isCenter && playing}
+          role="option"
+          aria-selected={isCenter}
+          onclick={() => clickSlot(slot)}
+          aria-label={item.title}
+          title={item.title}
+        >
+          <span class="car-frame">
+            <span class="car-art">
+              <Cover seed={item.id} color={item.color} src={item.cover} kind={item.kind} label={item.label} />
+            </span>
           </span>
-        {/key}
-      </button>
-
-      <div class="info">
-        <div class="meta-row">
-          {#if title}<span class="pill">{title}</span>{/if}
-          {#if picks.length > 1}
-            <span class="pill count">{current + 1} / {picks.length}</span>
+          {#if !isCenter}
+            <span class="car-cap">{item.title}</span>
           {/if}
-          {#if playing}
-            <span class="pill live"><EqBars size={12} />{tr('Сейчас играет')}</span>
-          {/if}
-        </div>
-
-        {#key s.id}
-          <div class="words">
-            <h2 class="display">{s.title}</h2>
-            {#if fullSub}<p class="sub">{fullSub}</p>{/if}
-          </div>
-        {/key}
-
-        <div class="actions">
-          <button type="button" class="btn filled large play-btn" class:playing onclick={play}>
-            {#key playing}<span class="ic"><Icon name={playing ? 'pause' : 'play_arrow'} fill size={24} /></span>{/key}
-            {playing ? tr('Пауза') : tr('Слушать')}
-          </button>
-          <button type="button" class="icon-btn tonal l act-mid" onclick={() => playSet(s.id, true)} aria-label={tr('Перемешать')} title={tr('Перемешать')}>
-            <Icon name="shuffle" size={22} />
-          </button>
-          <button type="button" class="icon-btn glassy l act-end" onclick={() => go('set/' + s.id)} aria-label={tr('Открыть')} title={tr('Открыть')}>
-            <Icon name="arrow_forward" size={22} />
-          </button>
-        </div>
-      </div>
+        </button>
+      {/each}
     </div>
 
-    {#if picks.length > 1}
-      <div class="deck" role="tablist" aria-label={title} tabindex="-1" onkeydown={key}>
-        <div class="seg-list compact picks-list">
-          {#each picks as id, i (id)}
-            {@const item = set(id)}
-            {@const isNow = player.contextId === id && player.playing}
-            <button
-              type="button"
-              class="seg-item pick-row"
-              class:on={i === current}
-              class:now={isNow}
-              role="tab"
-              aria-selected={i === current}
-              tabindex={i === current ? 0 : -1}
-              onclick={() => pickAt(i)}
-              aria-label={item.title}
-              title={item.title}
-            >
-              <span class="pick-art">
-                <Cover seed={item.id} color={item.color} src={item.cover} kind={item.kind} label={item.label} />
-              </span>
-              <span class="pick-meta">
-                <span class="ellipsis pick-title">{item.title}</span>
-                {#if item.subtitle}<span class="ellipsis pick-sub">{item.subtitle}</span>{/if}
-              </span>
-              <span class="pick-ind" aria-hidden="true">
-                {#if isNow}
-                  <EqBars size={14} />
-                {:else if i === current}
-                  <Icon name="play_arrow" fill size={18} />
-                {/if}
-              </span>
-            </button>
-          {/each}
+    <div class="carousel-meta">
+      <span class="kicker">
+        {#if playing}<EqBars size={12} />{/if}
+        {#if title}<span>{title}</span>{/if}
+        {#if picks.length > 1}
+          {#if title}<span aria-hidden="true">·</span>{/if}
+          <span class="tabular">{tr('%s из %s', current + 1, picks.length)}</span>
+        {/if}
+      </span>
+
+      {#key s.id}
+        <div class="words">
+          <h2 class="display">{s.title}</h2>
+          {#if fullSub}<p class="sub ellipsis">{fullSub}</p>{/if}
         </div>
+      {/key}
+
+      <div class="actions">
+        <button type="button" class="btn filled large play-btn" class:playing onclick={play}>
+          {#key playing}
+            <span class="ic"><Icon name={playing ? 'pause' : 'play_arrow'} fill size={24} /></span>
+          {/key}
+          {playing ? tr('Пауза') : tr('Слушать')}
+        </button>
+        <button
+          type="button"
+          class="sq-btn"
+          onclick={() => playSet(s.id, true)}
+          aria-label={tr('Перемешать')}
+          title={tr('Перемешать')}
+        >
+          <Icon name="shuffle" size={21} />
+        </button>
+        <button
+          type="button"
+          class="sq-btn"
+          onclick={() => go('set/' + s.id)}
+          aria-label={tr('Открыть')}
+          title={tr('Открыть')}
+        >
+          <Icon name="arrow_forward" size={21} />
+        </button>
       </div>
-    {/if}
+    </div>
   </section>
 {/if}
 
 <style>
-  .spotlight {
-    position: relative;
-    isolation: isolate;
-    overflow: clip;
-    margin-top: var(--gap);
-    border-radius: var(--r-2xl);
-    padding: clamp(18px, 2cqw, 24px);
-    display: grid;
-    grid-template-columns: minmax(0, 1.38fr) minmax(270px, 0.86fr);
+  .carousel-stage {
+    padding: clamp(14px, 2cqw, 24px) 0 clamp(8px, 1.2cqw, 16px);
+    display: flex;
+    flex-direction: column;
     align-items: center;
-    gap: clamp(18px, 2cqw, 26px);
-  }
-  .spotlight.single {
-    grid-template-columns: minmax(0, 1fr);
+    gap: clamp(18px, 2cqw, 24px);
   }
 
-  /* Ambient tinted bloom matching the featured mix's cover art. */
-  .ambient {
-    position: absolute;
-    inset: 0;
-    z-index: -1;
-    overflow: hidden;
-    pointer-events: none;
-    animation: ambient-in 480ms var(--ease-emph);
-  }
-  .ambient-img {
-    position: absolute;
-    inset: -24px;
-    width: calc(100% + 48px);
-    height: calc(100% + 48px);
-    object-fit: cover;
-    filter: blur(56px) saturate(1.45);
-    opacity: 0.24;
-    transform: scale(1.06);
-  }
-  .ambient-tint {
-    position: absolute;
-    inset: 0;
-    background:
-      radial-gradient(58% 95% at 14% 48%, color-mix(in oklab, var(--spot-tint) 36%, transparent), transparent 72%),
-      radial-gradient(50% 80% at 88% 85%, color-mix(in oklab, var(--primary) 20%, transparent), transparent 76%);
-  }
-  :global(:root[data-theme='light']) .ambient-img {
-    opacity: 0.14;
-  }
-  :global(:root[data-theme='light']) .ambient-tint {
-    background:
-      radial-gradient(58% 95% at 14% 48%, color-mix(in oklab, var(--spot-tint) 20%, transparent), transparent 72%),
-      radial-gradient(50% 80% at 88% 85%, color-mix(in oklab, var(--primary) 12%, transparent), transparent 76%);
-  }
-  @keyframes ambient-in {
-    from {
-      opacity: 0;
-    }
-  }
-
-  /* ---- Left hero stage ---- */
-  .stage {
-    min-width: 0;
+  .carousel-track {
+    width: 100%;
     display: flex;
     align-items: center;
-    gap: clamp(18px, 2.2cqw, 28px);
+    justify-content: center;
+    gap: clamp(14px, 1.9cqw, 24px);
+    min-height: clamp(200px, 21cqw, 268px);
+    outline: none;
   }
-  .cover {
+
+  .car-item {
+    position: relative;
     flex: none;
-    width: clamp(182px, 15cqw, 224px);
-    aspect-ratio: 1;
-    filter: drop-shadow(0 20px 28px color-mix(in oklab, #000 44%, transparent));
-    transition: transform var(--d-spatial) var(--spring);
+    display: grid;
+    place-items: center;
+    transition:
+      transform var(--d-spatial) var(--spring),
+      opacity 260ms var(--ease-emph),
+      filter 260ms var(--ease-emph);
   }
-  .cover-art {
+  .car-item.center {
+    width: clamp(188px, 20cqw, 252px);
+    aspect-ratio: 1;
+    z-index: 2;
+    filter: drop-shadow(0 28px 42px color-mix(in oklab, #000 50%, transparent));
+  }
+  .car-item.near {
+    width: clamp(128px, 14cqw, 176px);
+    aspect-ratio: 1;
+    opacity: 0.72;
+    filter: drop-shadow(0 18px 28px color-mix(in oklab, #000 34%, transparent));
+  }
+  .car-item.far {
+    width: clamp(92px, 10cqw, 126px);
+    aspect-ratio: 1;
+    opacity: 0.42;
+    transform: scale(0.95);
+    filter: drop-shadow(0 14px 22px color-mix(in oklab, #000 28%, transparent));
+  }
+
+  .car-item.near:hover,
+  .car-item.far:hover,
+  .car-item.near:focus-visible,
+  .car-item.far:focus-visible {
+    opacity: 0.96;
+    transform: translateY(-4px) scale(1.04);
+  }
+  .car-item.center:hover,
+  .car-item.center:focus-visible {
+    transform: translateY(-4px) scale(1.02);
+  }
+  .car-item:active {
+    transform: scale(0.96) !important;
+  }
+
+  .car-frame {
     display: block;
     width: 100%;
     height: 100%;
-    clip-path: var(--rest);
+    clip-path: var(--side-shape);
     transition: clip-path var(--d-slow) var(--spring);
-    animation: cover-in var(--d-slow) var(--spring) backwards;
   }
-  .cover:hover {
-    transform: translateY(-4px) rotate(-1.5deg);
+  .car-item.center .car-frame {
+    clip-path: var(--rest);
   }
-  .cover:hover .cover-art {
+  .car-item.center:hover .car-frame,
+  .car-item.center:focus-visible .car-frame {
     clip-path: var(--hover);
   }
-  .cover.active .cover-art {
+  .car-item.center.playing .car-frame {
     clip-path: var(--playing-shape);
   }
-  .cover:active {
-    transform: scale(0.96);
-    transition-duration: var(--d-fast);
+
+  .car-art {
+    display: block;
+    width: 100%;
+    height: 100%;
+    animation: cover-in 360ms var(--ease-in-place);
+    transition: transform var(--d-slow) var(--spring);
+  }
+  .car-item:hover .car-art {
+    transform: scale(1.05);
   }
   @keyframes cover-in {
     from {
-      opacity: 0;
-      transform: scale(0.88) rotate(-3deg);
+      opacity: 0.55;
+      transform: scale(0.96);
     }
   }
 
-  .info {
-    flex: 1;
-    min-width: 0;
+  .car-cap {
+    position: absolute;
+    left: 50%;
+    bottom: -24px;
+    transform: translateX(-50%);
+    font-size: 12px;
+    font-weight: 650;
+    color: var(--on-surface-variant);
+    white-space: nowrap;
+    max-width: 150px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    opacity: 0;
+    transition: opacity 180ms var(--ease-emph);
+    pointer-events: none;
+  }
+  .car-item.near:hover .car-cap,
+  .car-item.far:hover .car-cap,
+  .car-item.near:focus-visible .car-cap,
+  .car-item.far:focus-visible .car-cap {
+    opacity: 1;
+  }
+
+  /* ---- Centered meta & M3E actions ---- */
+  .carousel-meta {
     display: flex;
     flex-direction: column;
-    align-items: flex-start;
-    justify-content: center;
-    gap: 11px;
-  }
-  .meta-row {
-    display: flex;
-    flex-wrap: wrap;
     align-items: center;
-    gap: 6px;
+    text-align: center;
+    gap: 8px;
+    max-width: min(100%, 700px);
   }
-  .pill {
+  .kicker {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    height: 26px;
-    padding: 0 11px;
-    border-radius: var(--r-full);
-    background: color-mix(in oklab, var(--on-surface) 9%, transparent);
-    color: var(--on-surface-variant);
-    font-size: 11.5px;
-    font-weight: 800;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-  }
-  .pill.count {
-    font-variant-numeric: tabular-nums;
-    letter-spacing: 0.02em;
-  }
-  .pill.live {
-    background: var(--primary-container);
-    color: var(--on-primary-container);
-    text-transform: none;
-    letter-spacing: 0.01em;
+    gap: 7px;
     font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--on-surface-variant);
+  }
+  .tabular {
+    font-variant-numeric: tabular-nums;
   }
   .words {
-    min-width: 0;
-    max-width: 100%;
     display: flex;
     flex-direction: column;
+    align-items: center;
     gap: 6px;
-    animation: words-in var(--d-spatial) var(--ease-in-place) backwards;
-  }
-  h2 {
-    font-size: clamp(24px, 2.55cqw, 36px);
-    line-height: 1.08;
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
-    overflow-wrap: anywhere;
-    padding-bottom: 0.04em;
-  }
-  .sub {
-    font-size: 14.5px;
-    line-height: 1.4;
-    color: var(--on-surface-variant);
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
+    max-width: 100%;
+    animation: words-in 300ms var(--ease-in-place);
   }
   @keyframes words-in {
     from {
       opacity: 0;
-      transform: translateY(8px);
+      transform: translateY(6px);
     }
   }
+  h2 {
+    font-size: clamp(26px, 3.2cqw, 40px);
+    line-height: 1.06;
+    overflow-wrap: anywhere;
+  }
+  .sub {
+    max-width: min(100%, 58ch);
+    font-size: 14.5px;
+    color: var(--on-surface-variant);
+  }
+
   .actions {
-    display: flex;
+    margin-top: 6px;
+    display: inline-flex;
     align-items: center;
-    gap: 3px;
-    margin-top: 4px;
+    gap: 5px;
   }
   .play-btn {
-    --r: 28px 10px 10px 28px;
-  }
-  .act-mid {
-    --r: 10px;
-  }
-  .act-end {
-    --r: 10px 28px 28px 10px;
+    height: 50px;
+    padding: 0 26px;
+    border-radius: var(--r-full);
+    font-size: 15px;
+    font-weight: 750;
   }
   .play-btn .ic {
     display: grid;
-    animation: xb-swap 260ms var(--ease-in-place);
-  }
-  .play-btn.playing {
-    --r: 18px 10px 10px 18px;
-  }
-
-  /* ---- Right vertical mix selector deck ---- */
-  .deck {
-    min-width: 0;
-    padding: 8px;
-    border-radius: 22px;
-    background: color-mix(in oklab, var(--on-surface) 5.5%, transparent);
-  }
-  .picks-list {
-    max-height: 298px;
-    overflow-y: auto;
-    scrollbar-width: none;
-  }
-  .picks-list::-webkit-scrollbar {
-    display: none;
-  }
-  .pick-row {
-    display: flex;
-    align-items: center;
-    gap: 11px;
-    padding: 7px 10px 7px 7px;
-    background: color-mix(in oklab, var(--on-surface) 4.5%, transparent);
-    text-align: left;
-    transition: background-color 200ms var(--ease-emph), transform var(--d-fast) var(--spring-fast);
-  }
-  .pick-row:hover {
-    background: color-mix(in oklab, var(--on-surface) 10%, transparent);
-  }
-  .pick-row:active {
-    transform: scale(0.985);
-  }
-  .pick-row.on {
-    background: color-mix(in oklab, var(--primary) 18%, color-mix(in oklab, var(--on-surface) 5%, transparent));
-  }
-  .pick-art {
-    width: 42px;
-    height: 42px;
-    flex: none;
-    overflow: hidden;
-    clip-path: var(--shape-row);
-    transition: clip-path var(--d-slow) var(--spring);
-  }
-  .pick-row.on .pick-art,
-  .pick-row:hover .pick-art {
-    clip-path: var(--shape-cookie9);
-  }
-  .pick-meta {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
-  }
-  .pick-title {
-    font-size: 13.5px;
-    font-weight: 700;
-    color: var(--on-surface);
-  }
-  .pick-row.on .pick-title {
-    color: var(--primary);
-  }
-  .pick-sub {
-    font-size: 12px;
-    color: var(--on-surface-variant);
-  }
-  .pick-ind {
-    flex: none;
-    width: 24px;
-    height: 24px;
-    display: grid;
     place-items: center;
-    color: var(--primary);
+    animation: ic-pop 280ms var(--spring-fast);
+  }
+  @keyframes ic-pop {
+    from {
+      transform: scale(0.7);
+      opacity: 0.5;
+    }
+  }
+  .sq-btn {
+    width: 50px;
+    height: 50px;
+    border-radius: 16px;
+    display: inline-grid;
+    place-items: center;
+    background: color-mix(in oklab, var(--on-surface) 9%, transparent);
+    color: var(--on-surface);
+    transition:
+      background-color 180ms var(--ease-emph),
+      transform var(--d-fast) var(--spring-fast),
+      border-radius 180ms var(--ease-emph);
+  }
+  .sq-btn:hover {
+    background: color-mix(in oklab, var(--on-surface) 15%, transparent);
+  }
+  .sq-btn:active {
+    transform: scale(0.94);
+    border-radius: 10px;
   }
 
-  @container page (max-width: 940px) {
-    .spotlight {
-      grid-template-columns: minmax(0, 1fr);
-    }
-    .deck {
-      padding: 6px;
-      border-radius: 20px;
-    }
-    .picks-list {
-      flex-direction: row;
-      max-height: none;
-      overflow-x: auto;
-      overflow-y: hidden;
-      gap: 6px;
-    }
-    .pick-row {
-      flex: 0 0 auto;
-      min-width: 196px;
-      max-width: 240px;
-      border-radius: 14px !important;
+  @container page (max-width: 820px) {
+    .car-item.far {
+      display: none;
     }
   }
-  @container page (max-width: 580px) {
-    .stage {
-      flex-direction: column;
-      align-items: center;
-      text-align: center;
+  @container page (max-width: 540px) {
+    .carousel-track {
+      gap: 12px;
+      min-height: 186px;
     }
-    .cover {
-      width: min(210px, 64cqw);
+    .car-item.center {
+      width: 176px;
     }
-    .info {
-      align-items: center;
+    .car-item.near {
+      width: 104px;
     }
-    .meta-row {
-      justify-content: center;
+    .car-cap {
+      display: none;
     }
   }
   @media (prefers-reduced-motion: reduce) {
-    .cover-art,
+    .car-item,
+    .car-frame,
+    .car-art,
     .words,
-    .ambient {
+    .play-btn .ic,
+    .sq-btn {
       animation: none;
+      transition: none;
     }
   }
 </style>

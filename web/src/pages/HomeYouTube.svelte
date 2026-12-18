@@ -11,7 +11,6 @@
   import ExtensionCard from '../components/ExtensionCard.svelte'
   import HomeHeader from '../components/home/HomeHeader.svelte'
   import LibraryShelves from '../components/home/LibraryShelves.svelte'
-  import QuickRow from '../components/home/QuickRow.svelte'
   import Spotlight from '../components/home/Spotlight.svelte'
   import Icon from '../components/Icon.svelte'
   import Loading from '../components/Loading.svelte'
@@ -49,7 +48,7 @@
   </div>
 {/snippet}
 
-<HomeHeader service="yt" note={home.ytNote} />
+<HomeHeader service="yt" note={home.ytNote} lib={home.lib} signedIn={home.signedIn} />
 {#if home.status === 'loading'}
   <Loading text={tr('Спрашиваю YouTube Music…')} />
 {:else if home.status === 'error'}
@@ -63,11 +62,9 @@
   {#if !home.servedFromCache && ext === null}
     <ExtensionCard why={tr('YouTube отдаёт звук только на твой IP, а не Cloudflare. Подборки и поиск видно и так, а играть будет через расширение.')} />
   {/if}
-  <QuickRow service="yt" lib={home.lib} signedIn={home.signedIn} />
   {#if quick}
     <section class="section quick rise">{@render picks(quick, quickIndex, 12)}</section>
   {/if}
-  <LibraryShelves lib={home.lib} />
   {#each sections as section, i (section.title + i)}
     {#if section === quick || section === lead}
       <!-- shown above -->
@@ -82,6 +79,7 @@
   {:else}
     <Problem empty title={tr('Пусто')} message={tr('YouTube Music ничего не предложил.')} onretry={home.retry} />
   {/each}
+  <LibraryShelves lib={home.lib} />
 {/if}
 
 <style>

@@ -7,7 +7,6 @@
   import { reason } from '../lib/toast.svelte'
   import HomeHeader from '../components/home/HomeHeader.svelte'
   import Spotlight from '../components/home/Spotlight.svelte'
-  import QuickRow from '../components/home/QuickRow.svelte'
   import LibraryShelves from '../components/home/LibraryShelves.svelte'
   import Icon from '../components/Icon.svelte'
   import Shelf from '../components/Shelf.svelte'
@@ -21,7 +20,7 @@
   const rest = $derived(home.sections.filter((s) => s !== lead))
 </script>
 
-<HomeHeader service="sp" />
+<HomeHeader service="sp" lib={home.lib} signedIn={home.signedIn} />
 
 {#if (home.status === 'checking' || home.status === 'loading') && !home.sections.length}
   <Loading text={tr('Загружаем Spotify…')} />
@@ -31,10 +30,6 @@
   {#if lead}
     <Spotlight lead={lead.sets} title={lead.title} />
   {/if}
-
-  <QuickRow service="sp" lib={home.lib} signedIn={home.signedIn} />
-
-  <LibraryShelves lib={home.lib} />
 
   {#each rest as sec, i (sec.title)}
     {#if sec.tracks?.length}
@@ -61,6 +56,8 @@
       </Shelf>
     {/if}
   {/each}
+
+  <LibraryShelves lib={home.lib} />
 {/if}
 
 <style>

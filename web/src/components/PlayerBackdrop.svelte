@@ -4,6 +4,7 @@
   import Hls from 'hls.js'
   import { untrack } from 'svelte'
   import { BridgeLoader } from '../lib/hlsBridge'
+  import { readable } from '../lib/media.svelte'
   import { app, currentTrack, player, playingSound } from '../lib/state.svelte'
   import { resolveTrackVideo, videoPositionFor, type TrackVideo } from '../lib/trackVideo'
   import PlayerWave from './PlayerWave.svelte'
@@ -12,6 +13,7 @@
 
   let video = $state<TrackVideo | null>(null)
   let ready = $state(false)
+  let videoLuma = $state<number | null>(null)
   let videoEl = $state<HTMLVideoElement>()
   let hls: Hls | null = null
   let resolveSeq = 0
@@ -61,8 +63,19 @@
     el.defaultMuted = true
     el.playsInline = true
     el.loop = v.loop
+    videoLuma = null
+
+    let triedCors = false
+    const onCorsFallback = () => {
+      if (!triedCors) return
+      triedCors = false
+      el.crossOrigin = null
+      el.src = v.url
+      el.load()
+    }
 
     if (v.hls && (v.bridge || !el.canPlayType('application/vnd.apple.mpegurl')) && Hls.isSupported()) {
+      el.crossOrigin = null
       const instance = new Hls({
         enableWorker: true,
         startPosition: -1,
@@ -83,14 +96,22 @@
       instance.attachMedia(el)
       hls = instance
     } else {
+      // Request CORS where the host allows it (e.g. YouTube via extension/Masaki) so PlayerWave
+      // can sample real-time video brightness for auto contrast; fall back cleanly if refused.
+      triedCors = readable(v.url)
+      el.crossOrigin = triedCors ? 'anonymous' : null
+      el.addEventListener('error', onCorsFallback, { once: true })
       el.src = v.url
     }
 
     return () => {
+      el.removeEventListener('error', onCorsFallback)
       cleanupHls()
       el.pause()
+      el.crossOrigin = null
       el.removeAttribute('src')
       el.load()
+      videoLuma = null
     }
   })
 
@@ -198,6 +219,42 @@
     }
   })
 
+  // Sample the live video frame brightness ~3x/sec into a tiny 16x9 canvas so PlayerWave can
+  // automatically boost contrast over bright videos (like white flags) and stay airy over dark clips.
+  $effect(() => {
+    const el = videoEl
+    if (!ready || !el || !app.playerWave || !app.waveVideoAuto) {
+      videoLuma = null
+      return
+    }
+    const probe = document.createElement('canvas')
+    probe.width = 16
+    probe.height = 9
+    const pctx = probe.getContext('2d', { willReadFrequently: true })
+    if (!pctx) return
+
+    let tainted = false
+    const sample = () => {
+      if (tainted || document.hidden || el.readyState < 2 || !el.videoWidth) return
+      try {
+        pctx.drawImage(el, 0, 0, 16, 9)
+        const data = pctx.getImageData(0, 0, 16, 9).data
+        let sum = 0
+        for (let i = 0; i < data.length; i += 4) {
+          sum += (0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2]) / 255
+        }
+        videoLuma = sum / (data.length / 4)
+      } catch {
+        // Cross-origin video without CORS: stop probing and let PlayerWave use its smart fallback.
+        tainted = true
+        videoLuma = null
+      }
+    }
+    sample()
+    const timer = setInterval(sample, 340)
+    return () => clearInterval(timer)
+  })
+
   const blurPx = $derived(Math.max(0, Math.min(48, Math.round(app.playerVideoBlur))))
   const scale = $derived(1 + blurPx * 0.0045)
   const lowBlur = $derived(blurPx < 10)
@@ -221,7 +278,7 @@
     {/if}
   {/if}
   {#if app.playerWave}
-    <PlayerWave {around} overlay={ready} />
+    <PlayerWave {around} overlay={ready} backdropLuma={videoLuma} />
   {/if}
 </div>
 

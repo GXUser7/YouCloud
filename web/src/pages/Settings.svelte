@@ -146,6 +146,17 @@
     remember('playerVideoBlur', clamped)
   }
 
+  const WAVE_OPACITY_PRESETS = [
+    { value: 45, label: tr('Мягко') },
+    { value: 78, label: tr('Заметно') },
+    { value: 100, label: tr('Плотно') },
+  ]
+  function setWaveVideoOpacity(pct: number) {
+    const clamped = Math.max(15, Math.min(100, Math.round(pct)))
+    app.waveVideoOpacity = clamped
+    remember('waveVideoOpacity', clamped)
+  }
+
   type NavId = 'account' | 'services' | 'look' | 'library' | 'network' | 'about'
   const navItems: { id: NavId; icon: string; label: string }[] = [
     { id: 'account', icon: 'person', label: tr('Аккаунт') },
@@ -535,7 +546,7 @@
               <div class="seg-row-inner">
                 <div>
                   <span class="t-name">{tr('Под музыку')}</span>
-                  <span class="muted t-sub">{tr('Бас поднимает волну, верхи дают рябь. Выключено — она просто медленно течёт')}</span>
+                  <span class="muted t-sub">{tr('Бас, гитары, вокал и верхи движут свои слои. Выключено — волна просто спокойно течёт')}</span>
                 </div>
                 <Switch
                   checked={app.waveHears}
@@ -546,6 +557,48 @@
                   }}
                 />
               </div>
+
+              {#if app.playerVideo}
+                <div class="blur-box">
+                  <div class="blur-head">
+                    <span class="t-name inline-icon"><Icon name="contrast" size={18} />{tr('Прозрачность поверх видео')}</span>
+                    <span class="blur-badge">{app.waveVideoOpacity}%</span>
+                  </div>
+                  <Slider
+                    value={(app.waveVideoOpacity - 15) / 85}
+                    thickness={14}
+                    label={tr('Прозрачность поверх видео')}
+                    onchange={(f) => setWaveVideoOpacity(15 + f * 85)}
+                    onrelease={(f) => setWaveVideoOpacity(15 + f * 85)}
+                  />
+                  <div class="presets">
+                    {#each WAVE_OPACITY_PRESETS as p (p.value)}
+                      <button
+                        class="chip preset"
+                        class:on={app.waveVideoOpacity === p.value}
+                        onclick={() => setWaveVideoOpacity(p.value)}
+                      >
+                        {p.label} · {p.value}%
+                      </button>
+                    {/each}
+                  </div>
+                </div>
+
+                <div class="seg-row-inner">
+                  <div>
+                    <span class="t-name">{tr('Подстраивать под яркость видео')}</span>
+                    <span class="muted t-sub">{tr('На светлых клипах усиливает контраст волны, на тёмных делает мягче')}</span>
+                  </div>
+                  <Switch
+                    checked={app.waveVideoAuto}
+                    label={tr('Подстраивать под яркость видео')}
+                    onchange={(v) => {
+                      app.waveVideoAuto = v
+                      remember('waveVideoAuto', v)
+                    }}
+                  />
+                </div>
+              {/if}
             </div>
           {/if}
         </div>

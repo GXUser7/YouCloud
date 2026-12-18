@@ -9,7 +9,6 @@
   import ExtensionCard from '../components/ExtensionCard.svelte'
   import HomeHeader from '../components/home/HomeHeader.svelte'
   import LibraryShelves from '../components/home/LibraryShelves.svelte'
-  import QuickRow from '../components/home/QuickRow.svelte'
   import Spotlight from '../components/home/Spotlight.svelte'
   import WaveCompact from '../components/home/WaveCompact.svelte'
   import Loading from '../components/Loading.svelte'
@@ -38,16 +37,15 @@
   {:else if lead}
     <Spotlight lead={lead.sets} title={lead.title} />
   {/if}
-  <QuickRow service="ya" lib={home.lib} signedIn={home.signedIn} />
-  <LibraryShelves lib={home.lib} />
   {#each sections.filter((x) => x.sets.length && (home.signedIn || x !== lead)) as section (section.title)}
     <Shelf title={section.title}>
       {#each section.sets as id (id)}<SetCard {id} size={184} />{/each}
     </Shelf>
   {/each}
+  <LibraryShelves lib={home.lib} />
 {/snippet}
 
-<HomeHeader service="ya" />
+<HomeHeader service="ya" lib={home.lib} signedIn={home.signedIn} />
 {#if home.servedFromCache && home.status === 'ready'}
   {@render content(home.sections)}
 {:else if ext === null}

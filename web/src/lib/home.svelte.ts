@@ -23,9 +23,6 @@ import { i18n, tr, type Lang } from './i18n.svelte'
 import * as live from './live'
 import { markLiked } from './state.svelte'
 
-/** How many of the listener's playlists home shows as tiles up top; the rest are a row of cards. */
-export const QUICK_PLAYLISTS = 7
-
 /** The row home leads with: the listener's own (made for them, mixes) before what everyone gets. */
 export function leading(sections: live.Section[]): live.Section | undefined {
   const withSets = sections.filter((s) => s.sets.length)

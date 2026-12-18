@@ -1,13 +1,12 @@
-// What the full player's wave hears: multi-band levels, kick/snare/riff/cymbal transients,
-// musical drive and a 32-band live spectrum off two AnalyserNodes.
+// What the full player's wave hears: zero-latency, instrument-separated levels, kick/snare/cymbal
+// transients and a 32-band live spectrum off AnalyserNodes.
 //
 // The playing <audio> is captured (captureStream), not routed through Web Audio: routed, a stream
 // from another origin that doesn't allow it (CORS) would go silent for the listener too, while a
 // capture of it is only refused. SoundCloud's and Yandex's streams are asked for in CORS and heard,
-// as is whatever plays through hls.js; YouTube's are where the extension or Masaki let the page
-// read them (media.svelte.ts, readable). Where nothing can be heard — that refusal, a browser
-// without the capture (Firefox's own mutes the element, Safari has none), a stand-in track with
-// no sound — the wave breathes organically on its own while the music plays.
+// as is whatever plays through hls.js; YouTube's (and Spotify audio via YouTube) are heard where
+// the extension (>= 0.8) or Masaki (>= 0.10) adds CORS (media.svelte.ts, readable). Where nothing
+// can be heard, the wave breathes calmly on its own while the music plays.
 
 import { player, playingSound } from './state.svelte'
 import {
@@ -104,8 +103,9 @@ function attach(track: MediaStreamTrack) {
   if (!analyser) {
     analyser = ctx.createAnalyser()
     analyser.fftSize = 2048
-    // Lower smoothing than 0.5 so fast metal riffs and 16th-note kicks stay crisp and agile.
-    analyser.smoothingTimeConstant = 0.25
+    // Zero internal Web Audio smoothing: hearingCore handles instant-attack / clean-release
+    // envelopes directly so hits lock 1-to-1 to the ear with minimal latency (~21 ms window).
+    analyser.smoothingTimeConstant = 0
     bins = new Float32Array(analyser.frequencyBinCount)
   }
   if (!onsetAnalyser) {
@@ -144,7 +144,9 @@ function connect(now: number, forceRecapture = false): boolean {
   if (el === captured && srcNow !== capturedSrc) {
     capturedSrc = srcNow
     recapturedForSrc = ''
-    resetState()
+    // Chromium can leave an existing captureStream silent after <audio>.src changes on the same
+    // element — recapture immediately so the new track is heard from the very first frame.
+    forceRecapture = true
   }
 
   const track = liveAudioTrack(stream)
@@ -154,8 +156,6 @@ function connect(now: number, forceRecapture = false): boolean {
     return true
   }
 
-  // Reconnect immediately when the underlying <audio> element swapped (takeOver); only throttle
-  // retries against the exact same element.
   if (!forceRecapture && el === captured && now - triedAt < 900) {
     return false
   }
@@ -177,8 +177,6 @@ function connect(now: number, forceRecapture = false): boolean {
     return true
   }
 
-  // Chromium sometimes returns a MediaStream whose audio track appears a few dozen milliseconds
-  // later once decoding begins — attach immediately when addtrack fires instead of waiting 1 s.
   const currentStream = stream
   onAddTrack = (e: MediaStreamTrackEvent) => {
     if (stream !== currentStream || e.track.kind !== 'audio' || e.track.readyState !== 'live') return
@@ -188,30 +186,29 @@ function connect(now: number, forceRecapture = false): boolean {
   return false
 }
 
-/** Organic, non-metronomic fallback breathing when audio cannot be heard (CORS / waveHears off). */
+/** Calm, gentle fallback breathing when audio cannot be read (CORS / waveHears off). */
 function fillBreathing(now: number) {
   const t = now / 1000
-  const swell = 0.5 + 0.5 * Math.sin(t * 0.42)
-  const bass = 0.34 + 0.22 * Math.sin(t * 1.15) + 0.08 * Math.sin(t * 2.35 + 0.7)
-  const mid = 0.44 + 0.2 * Math.sin(t * 0.78 + 1.1) + 0.1 * Math.cos(t * 1.9 - 0.4)
-  const high = 0.2 + 0.14 * Math.sin(t * 2.1 + 0.3) + 0.07 * Math.sin(t * 3.7)
-  const drive = 0.38 + 0.24 * swell + 0.1 * Math.sin(t * 1.4 + 2.0)
-  const flux = 0.18 + 0.14 * (0.5 + 0.5 * Math.sin(t * 1.7 + 0.6))
+  const bass = 0.22 + 0.1 * Math.sin(t * 0.85)
+  const mid = 0.28 + 0.1 * Math.sin(t * 0.55 + 1.1)
+  const high = 0.1 + 0.05 * Math.sin(t * 1.4 + 0.4)
+  const drive = 0.24 + 0.08 * Math.sin(t * 0.4)
   for (let j = 0; j < BANDS; j++) {
     const u = j / (BANDS - 1)
-    const lowW = Math.pow(1 - u, 1.8)
-    const midW = Math.exp(-Math.pow((u - 0.45) / 0.25, 2))
-    const hiW = Math.pow(u, 1.3)
-    const wave = 0.72 + 0.28 * Math.sin(t * (1.05 + (j % 5) * 0.28) + j * 1.15)
-    spectrum[j] = Math.min(1, (bass * lowW + 0.85 * mid * midW + 0.65 * high * hiW) * wave)
+    const lowW = Math.pow(1 - u, 2)
+    const midW = Math.exp(-Math.pow((u - 0.45) / 0.24, 2))
+    const hiW = Math.pow(u, 1.5)
+    const wave = 0.82 + 0.18 * Math.sin(t * (0.65 + (j % 4) * 0.18) + j * 0.9)
+    spectrum[j] = Math.min(1, (bass * lowW + 0.8 * mid * midW + 0.5 * high * hiW) * wave)
   }
-  return { bass, mid, high, drive, flux }
+  return { bass, mid, high, drive, flux: 0.08 }
 }
 
 /** Where the wave stands now, [dt] seconds after it was asked last. [listen] keeps the setting «Под музыку». */
 export function hear(now: number, dtRaw: number, listen: boolean): Levels {
   const dt = Math.min(0.1, Math.max(0.001, dtRaw))
   const playing = player.playing && !player.loading
+  let heard = false
   let bass = 0
   let mid = 0
   let high = 0
@@ -222,7 +219,6 @@ export function hear(now: number, dtRaw: number, listen: boolean): Levels {
   let flux = 0
   let kick = false
   let hit = false
-  let heard = false
   spectrum.fill(0)
 
   if (listen && playing && connect(now) && analyser && onsetAnalyser && bins && onsetBins && ctx) {
@@ -245,8 +241,6 @@ export function hear(now: number, dtRaw: number, listen: boolean): Levels {
         flux = frame.flux
         spectrum.set(frame.bands)
       } else {
-        // If the element is actively playing audible sound yet the capture outputs digital silence
-        // for > 1.6 s (can happen in Chromium after src reuse), recapture once for this src.
         const el = playingSound()
         const shouldBeAudible = !el.paused && el.readyState >= 2 && el.currentTime > 0.35 && !el.muted && el.volume > 0.01
         if (shouldBeAudible) {
@@ -278,19 +272,33 @@ export function hear(now: number, dtRaw: number, listen: boolean): Levels {
   levels.heard = heard
   levels.kick = kick
   levels.hit = hit
-  levels.punch = heard ? punch : 0
-  levels.snap = heard ? snap : 0
-  levels.spark = heard ? spark : 0
-  // Snappy rise & agile decay when hearing real music so fast metal passages stay crisp, not mushy.
-  levels.bass = ease(levels.bass, bass, dt, heard ? 26 : 3.5, heard ? 8.5 : 2.2)
-  levels.mid = ease(levels.mid, mid, dt, heard ? 22 : 3.5, heard ? 7.5 : 2.2)
-  levels.high = ease(levels.high, high, dt, heard ? 36 : 4, heard ? 11 : 2.8)
-  levels.drive = ease(levels.drive, drive, dt, heard ? 5.5 : 2, heard ? 1.8 : 1.2)
-  levels.flux = ease(levels.flux, flux, dt, heard ? 18 : 3, heard ? 6.5 : 2)
-  levels.energy = ease(levels.energy, playing ? 1 : 0, dt, 2.6, 1.1)
-  for (let j = 0; j < BANDS; j++) {
-    levels.bands[j] = ease(levels.bands[j], spectrum[j], dt, heard ? 28 : 4, heard ? 8.5 : 2.5)
+  levels.energy = ease(levels.energy, playing ? 1 : 0, dt, 3.2, 1.4)
+
+  if (heard) {
+    // Pass hearingCore's zero-latency envelopes straight through with no second lag stage!
+    levels.punch = punch
+    levels.snap = snap
+    levels.spark = spark
+    levels.bass = bass
+    levels.mid = mid
+    levels.high = high
+    levels.drive = ease(levels.drive, drive, dt, 4.5, 2.2)
+    levels.flux = ease(levels.flux, flux, dt, 6, 3.5)
+    levels.bands.set(spectrum)
+  } else {
+    levels.punch = ease(levels.punch, 0, dt, 8, 8)
+    levels.snap = ease(levels.snap, 0, dt, 8, 8)
+    levels.spark = ease(levels.spark, 0, dt, 8, 8)
+    levels.bass = ease(levels.bass, bass, dt, 2.5, 2.0)
+    levels.mid = ease(levels.mid, mid, dt, 2.5, 2.0)
+    levels.high = ease(levels.high, high, dt, 2.8, 2.0)
+    levels.drive = ease(levels.drive, drive, dt, 2.0, 1.5)
+    levels.flux = ease(levels.flux, flux, dt, 2.5, 2.0)
+    for (let j = 0; j < BANDS; j++) {
+      levels.bands[j] = ease(levels.bands[j], spectrum[j], dt, 3.0, 2.2)
+    }
   }
+
   return levels
 }
 

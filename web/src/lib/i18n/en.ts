@@ -146,6 +146,7 @@ export const EN: Record<string, string> = {
   'Эфиры YouTube играют с расширением 0.6.1 и новее — обнови его в Настройках': 'YouTube live streams play with the extension 0.6.1 and later — update it in Settings',
   'Есть ненормативная лексика': 'Explicit',
   'Моя волна': 'My Wave',
+  'Персональный поток': 'Personal stream',
   'Включить волну': 'Play My Wave',
   'Волна подбирает треки…': 'The wave is picking tracks…',
   'Бесконечный поток музыки, который подстраивается под тебя': 'An endless stream of music that tunes itself to you',
@@ -398,6 +399,14 @@ export const EN: Record<string, string> = {
   'Шёлк': 'Silk',
   'Под музыку': 'To the music',
   'Бас поднимает волну, верхи дают рябь. Выключено — она просто медленно течёт': 'The bass lifts the wave, the highs ripple it. Off, it just flows slowly',
+  'Бас, гитары, вокал и верхи движут свои слои. Выключено — волна просто спокойно течёт':
+    'Bass, guitars, vocals and highs each drive their own layers. Off, the wave just flows calmly',
+  'Прозрачность поверх видео': 'Wave opacity over video',
+  'Заметно': 'Visible',
+  'Плотно': 'Bold',
+  'Подстраивать под яркость видео': 'Adapt to video brightness',
+  'На светлых клипах усиливает контраст волны, на тёмных делает мягче':
+    'Boosts wave contrast over bright clips and softens it over dark ones',
   'Связь с сервисами': 'Connection to services',
   'Сайт ходит в сервисы через Worker на Cloudflare. Проверка ищет «muse» в каждом и показывает первый трек.':
     'The site reaches the services through a Cloudflare Worker. The check searches each for “muse” and shows the first track.',

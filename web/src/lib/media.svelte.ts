@@ -30,7 +30,7 @@ export function reach(url: string | null | undefined): string | null {
 /** Whose sound [hostname] serves, for asking it in CORS: SoundCloud's CDNs, Yandex's storage, YouTube's. */
 function soundOf(hostname: string): 'sc' | 'ya' | 'yt' | null {
   if (CDN.test(hostname)) return 'sc'
-  if (/\.storage\.yandex\.net$/.test(hostname)) return 'ya'
+  if (/(?:^|\.)(?:storage|mds|strm)\.yandex\.net$/.test(hostname)) return 'ya'
   if (/(^|\.)googlevideo\.com$/.test(hostname)) return 'yt'
   return null
 }

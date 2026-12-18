@@ -1,144 +1,80 @@
-// Spring-inertia motion engine for «Волна в плеере» (PlayerWave.svelte).
-// Turns multi-band audio levels (hearingCore.ts) into continuous physical motion:
-// velocity-driven flow, elastic kick & snare/riff springs, alternating groove sway,
-// high-frequency shimmer phase and turbulence that stays vividly alive on dense metal walls
-// while remaining serene on quiet verses and pauses.
+// Zero-lag motion state for «Волна в плеере» (PlayerWave.svelte).
+//
+// Deliberately avoids velocity-integrated springs (which delay peaks by ~100 ms and break
+// audio-visual sync) and avoids jittery phase-jerks or strobe flashes. Every instrument envelope
+// peaks on the exact frame of the sound and settles cleanly, while ambient drift stays serene.
 
 import type { Levels } from './hearingCore'
 
-export type WavePhysics = {
-  /** Primary wave travel phase (accelerates with drive, flux and drum hits). */
+export type WaveMotion = {
+  /** Calm, steady ambient drift phase (never jerks on hits; slow when quiet, moderately flowing when loud). */
   flow: number
-  /** Secondary counter-phase for cross-waves and harmonic interference. */
-  drift: number
-  /** Fast high-frequency shimmer/ripple phase driven by cymbals, hats and distortion fizz. */
-  ripple: number
-  /** Rotational phase for Shape look (speeds up with drive and kicks forward on impacts). */
+  /** Slow hypnotic rotation phase for Shape look (~40–75 s per full turn). */
   spin: number
-  /** Instantaneous phase speed multiplier (exported for testing / diagnostics). */
+  /** Current flow speed (rad/s). */
   flowSpeed: number
-  /** Elastic low-end kick spring displacement (0..1.4) and velocity. */
+  /** Zero-lag kick envelope (0..1): snaps immediately on kick, decays cleanly in ~130 ms. */
   kick: number
-  kickVel: number
-  /** Snappy mid-range snare/guitar-chug spring displacement (0..1.3) and velocity. */
+  /** Zero-lag snare envelope (0..1): snaps immediately on snare/backbeat, decays in ~115 ms. */
   snap: number
-  snapVel: number
-  /** High-frequency spark/shimmer envelope (0..1.2). */
-  shimmer: number
-  /** Alternating horizontal groove sway (-1..1) and velocity. */
-  sway: number
-  swayVel: number
-  swayDir: number
-  /** Smoothed musical drive/intensity (0..1). */
+  /** Zero-lag cymbal / hi-hat crest shimmer (0..1). */
+  spark: number
+  /** Smoothed section intensity (0..1): keeps quiet verses genuinely calm and choruses full. */
   drive: number
-  /** Smoothed spectral turbulence (0..1) — keeps dense tremolo/blastbeat walls alive. */
-  turbulence: number
-  /** Smoothed internal bloom/glow intensity (0..1.3). */
+  /** Warm low-end under-glow tied directly to kick & bass (never strobes). */
   glow: number
-  /** Edge/crest flash brightness on snare/cymbal/kick attacks (0..1.2). */
-  flash: number
 }
 
-const clamp = (v: number, lo = 0, hi = 1) => (v < lo ? lo : v > hi ? hi : v)
+const clamp = (v: number) => (v <= 0 ? 0 : v >= 1 ? 1 : v)
 const ease = (v: number, to: number, dt: number, up: number, down: number) =>
   v + (to - v) * (1 - Math.exp(-dt * (to > v ? up : down)))
 
-export function createWavePhysics(): WavePhysics {
+export function createWaveMotion(): WaveMotion {
   return {
     flow: 0,
-    drift: 0,
-    ripple: 0,
     spin: 0,
-    flowSpeed: 0.2,
+    flowSpeed: 0.15,
     kick: 0,
-    kickVel: 0,
     snap: 0,
-    snapVel: 0,
-    shimmer: 0,
-    sway: 0,
-    swayVel: 0,
-    swayDir: 1,
+    spark: 0,
     drive: 0,
-    turbulence: 0,
     glow: 0,
-    flash: 0,
   }
 }
 
-/** Advances one critically-to-underdamped spring toward [target] with bounded step for stability. */
-function stepSpring(pos: number, vel: number, target: number, stiffness: number, damping: number, dt: number): [number, number] {
-  // Two sub-steps keep high-stiffness springs rock-solid even at 30 fps (dt = 0.033s).
-  const half = dt * 0.5
-  let p = pos
-  let v = vel
-  for (let s = 0; s < 2; s++) {
-    const acc = (target - p) * stiffness - v * damping
-    v += acc * half
-    p += v * half
-  }
-  return [p, v]
-}
-
-export function stepWavePhysics(p: WavePhysics, L: Levels, dtRaw: number): WavePhysics {
+export function stepWaveMotion(m: WaveMotion, L: Levels, dtRaw: number): WaveMotion {
   const dt = Math.min(0.06, Math.max(0.001, dtRaw))
   const e = L.energy
 
-  // Smooth drive and spectral turbulence so intensity changes feel weighty yet responsive.
-  p.drive = ease(p.drive, L.drive * e, dt, 4.5, 1.4)
-  p.turbulence = ease(p.turbulence, L.flux * e, dt, 14, 2.2)
+  // Section intensity rises smoothly into choruses and settles calmly in quiet verses/pauses.
+  m.drive = ease(m.drive, L.drive * e, dt, 3.2, 1.8)
 
-  // Elastic kick spring: sharp forward velocity impulse on low-end onset + continuous bass body support.
-  if (L.kick && e > 0.15) {
-    p.kickVel += (5.4 + 3.2 * L.punch) * e
-  }
-  const kickTarget = (0.58 * L.punch + 0.24 * L.bass * (0.4 + 0.6 * p.drive)) * e
-  ;[p.kick, p.kickVel] = stepSpring(p.kick, p.kickVel, kickTarget, 155, 17, dt)
-  p.kick = clamp(p.kick, 0, 1.45)
+  // Instant-attack, clean-release instrument impulses (0-frame lag to the ear!).
+  const kickTarget = clamp(L.punch * e)
+  m.kick = kickTarget >= m.kick ? kickTarget : m.kick * Math.exp(-dt / 0.13)
 
-  // Snappy mid/snare/guitar-riff spring: crisp crack + alternating groove sway.
-  if (L.hit && e > 0.15) {
-    p.snapVel += (6.2 + 3.4 * L.snap) * e
-    p.swayDir = -p.swayDir
-    p.swayVel += p.swayDir * (2.6 + 2.2 * L.snap) * e
-  } else if (L.kick && e > 0.15) {
-    p.swayVel += p.swayDir * (1.2 + 1.1 * L.punch) * e
-  }
-  const snapTarget = (0.62 * L.snap + 0.28 * L.mid * (0.35 + 0.65 * p.turbulence)) * e
-  ;[p.snap, p.snapVel] = stepSpring(p.snap, p.snapVel, snapTarget, 210, 20, dt)
-  p.snap = clamp(p.snap, 0, 1.35)
+  const snapTarget = clamp(L.snap * e)
+  m.snap = snapTarget >= m.snap ? snapTarget : m.snap * Math.exp(-dt / 0.115)
 
-  // Continuous organic sway even during steady riffs (never frozen at center).
-  const swayTarget = 0.22 * p.drive * Math.sin(p.drift * 1.4) * e
-  ;[p.sway, p.swayVel] = stepSpring(p.sway, p.swayVel, swayTarget, 48, 8.5, dt)
-  p.sway = clamp(p.sway, -1.1, 1.1)
+  const sparkTarget = clamp((0.6 * L.spark + 0.45 * L.high) * e)
+  m.spark = sparkTarget >= m.spark ? m.spark + (sparkTarget - m.spark) * 0.88 : m.spark * Math.exp(-dt / 0.095)
 
-  // High-frequency shimmer (cymbals, hi-hats, distorted guitar sizzle).
-  const shimmerTarget = clamp((0.68 * L.high + 0.65 * L.spark + 0.25 * L.flux) * e, 0, 1.25)
-  p.shimmer = ease(p.shimmer, shimmerTarget, dt, 26, 7.5)
+  // Calm, continuous ambient flow: serene on pause/verses (0.14–0.32), gently flowing on loud parts (0.7–1.05).
+  // Never accelerates abruptly on individual hits so the eye reads real instruments instead of racing sine waves.
+  const targetSpeed = 0.14 + e * (0.18 + 0.68 * m.drive)
+  m.flowSpeed = ease(m.flowSpeed, targetSpeed, dt, 2.5, 1.8)
+  m.flow += dt * m.flowSpeed
 
-  // Dynamic phase velocity: serene ~0.22 on pause, ~1.0 on calm verses, surging 2.8–3.8 on metal.
-  const surge = 0.92 * p.kick + 0.82 * p.snap + 0.75 * p.turbulence
-  const speed = 0.22 + e * (0.52 + 1.28 * p.drive + 0.34 * L.mid + surge)
-  p.flowSpeed = ease(p.flowSpeed, speed, dt, 12, 3.8)
+  // Slow meditative turn for Shape: ~0.06..0.18 rad/s (one full turn in 35–100 seconds — never frantic!).
+  m.spin += dt * (0.04 + e * (0.05 + 0.1 * m.drive))
 
-  p.flow += dt * p.flowSpeed
-  p.drift += dt * (0.16 + e * (0.48 + 1.15 * p.drive + 0.7 * p.snap + 0.5 * p.turbulence))
-  p.ripple += dt * (0.55 + e * (1.6 + 4.4 * p.shimmer + 3.2 * p.turbulence + 2.2 * p.snap))
-  p.spin += dt * (0.18 + e * (0.55 + 2.1 * p.drive + 1.8 * p.kick + 1.4 * p.snap))
-
-  // Wrap phases modulo a large multiple of 2*PI so long sessions never lose float precision.
   const WRAP = Math.PI * 2048
-  if (p.flow > WRAP) p.flow -= WRAP
-  if (p.drift > WRAP) p.drift -= WRAP
-  if (p.ripple > WRAP) p.ripple -= WRAP
-  if (p.spin > WRAP) p.spin -= WRAP
+  if (m.flow > WRAP) m.flow -= WRAP
+  if (m.spin > WRAP) m.spin -= WRAP
 
-  // Internal bloom & crest flash.
-  const glowTarget = clamp((0.18 + 0.42 * p.drive + 0.42 * p.kick + 0.28 * p.snap + 0.22 * L.bass) * e, 0, 1.3)
-  p.glow = ease(p.glow, glowTarget, dt, 16, 4.2)
+  // Grounded low-end glow follows bass & kick smoothly without strobing.
+  const glowTarget = clamp((0.14 * m.drive + 0.48 * L.bass + 0.42 * m.kick) * e)
+  m.glow = glowTarget > m.glow ? m.glow + (glowTarget - m.glow) * 0.8 : ease(m.glow, glowTarget, dt, 10, 5.5)
 
-  const flashTarget = clamp((0.62 * p.snap + 0.55 * p.shimmer + 0.35 * p.kick) * e, 0, 1.25)
-  p.flash = ease(p.flash, flashTarget, dt, 28, 7.5)
-
-  return p
+  return m
 }
