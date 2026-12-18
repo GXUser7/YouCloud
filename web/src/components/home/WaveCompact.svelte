@@ -1,7 +1,7 @@
 <script lang="ts">
-  // «Моя волна» on home (3a): open frameless hero stage with a single sculptural M3E wave shape
-  // (no card box, no own colours/auras, no 3 overlapping rings) and the lush native M3 Expressive
-  // morphing ribbon floating beneath it.
+  // «Моя волна» on home: full-width open frameless hero stage (no card box, no own colours/auras,
+  // no 3 overlapping rings). Single monumental sculptural M3E shape + title on the left, native
+  // M3 Expressive morphing ribbon on the right — fills wide screens cleanly without dead margins.
   import { serviceName, type Service } from '../../lib/catalog'
   import { tr } from '../../lib/i18n.svelte'
   import { waveShapeForServices } from '../../lib/multiWave'
@@ -61,8 +61,8 @@
   }
 </script>
 
-<section class="wave-stage rise {size}" class:playing={on} aria-label={tr('Моя волна')}>
-  <div class="wave-center">
+<section class="wave-stage glass rise {size}" class:playing={on} aria-label={tr('Моя волна')}>
+  <div class="wave-left">
     <button
       type="button"
       class="play"
@@ -77,7 +77,7 @@
           {#if starting}
             <LoadingIndicator size={48} contained={false} />
           {:else}
-            <Icon name={on ? 'pause' : 'play_arrow'} fill size={58} />
+            <Icon name={on ? 'pause' : 'play_arrow'} fill size={60} />
           {/if}
         </span>
       </span>
@@ -104,7 +104,7 @@
 
   {#if multiMode}
     {#if available.length > 0}
-      <div class="controls-float">
+      <div class="controls-side">
         {#if available.length > 1}
           <div class="sources-head">
             <span class="sources-label">{tr('Источники · %s из %s', selected.length, available.length)}</span>
@@ -116,7 +116,7 @@
           </div>
         {/if}
 
-        <div class="ribbon row" role="group" aria-label={tr('Сервисы волны')}>
+        <div class="ribbon" role="group" aria-label={tr('Сервисы волны')}>
           {#each available as svc, idx (svc)}
             {@const picked = selected.includes(svc)}
             <button
@@ -130,7 +130,7 @@
               title={serviceName(svc)}
               onclick={() => toggleWaveSource(svc)}
             >
-              <ServiceGlyph service={svc} size={18} />
+              <ServiceGlyph service={svc} size={20} />
               <span class="seg-name">{shortLabel(svc, available.length)}</span>
             </button>
           {/each}
@@ -138,7 +138,7 @@
       </div>
     {/if}
   {:else}
-    <div class="controls-float tuning-block">
+    <div class="controls-side tuning-block">
       <div class="tuning-group">
         <div class="sources-head">
           <span class="sources-label">{tr('Настроение')}</span>
@@ -195,25 +195,29 @@
 
 <style>
   .wave-stage {
-    padding: clamp(24px, 3cqw, 36px) 0 clamp(10px, 1.4cqw, 18px);
-    display: flex;
-    flex-direction: column;
+    position: relative;
+    isolation: isolate;
+    overflow: clip;
+    margin-top: var(--gap);
+    border-radius: var(--r-2xl);
+    padding: clamp(22px, 2.4cqw, 30px) clamp(24px, 2.8cqw, 36px);
+    display: grid;
+    grid-template-columns: minmax(0, 1.08fr) minmax(360px, 0.92fr);
     align-items: center;
-    gap: clamp(22px, 2.4cqw, 28px);
+    gap: clamp(24px, 3cqw, 44px);
   }
 
-  .wave-center {
+  .wave-left {
+    min-width: 0;
     display: flex;
     align-items: center;
-    justify-content: center;
-    gap: clamp(22px, 2.8cqw, 34px);
-    max-width: 100%;
+    gap: clamp(20px, 2.4cqw, 32px);
   }
 
   .play {
     position: relative;
     flex: none;
-    width: clamp(134px, 12.5cqw, 168px);
+    width: clamp(142px, 13cqw, 184px);
     aspect-ratio: 1;
     display: grid;
     place-items: center;
@@ -292,25 +296,25 @@
     color: var(--on-surface-variant);
   }
   h2 {
-    font-size: clamp(34px, 4.1cqw, 54px);
+    font-size: clamp(34px, 3.8cqw, 52px);
     line-height: 1.04;
     margin: 0;
     overflow-wrap: anywhere;
   }
   .about {
-    max-width: 40ch;
+    max-width: 38ch;
     font-size: 15px;
     color: var(--on-surface-variant);
     text-wrap: pretty;
     line-height: 1.45;
   }
 
-  /* ---- Floating M3 Expressive Morphing Ribbon ---- */
-  .controls-float {
-    width: min(100%, 700px);
+  /* ---- Right stage: native M3 Expressive Morphing Ribbon ---- */
+  .controls-side {
+    min-width: 0;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 10px;
   }
   .tuning-block {
     gap: 12px;
@@ -355,20 +359,20 @@
     display: flex;
     align-items: stretch;
     gap: 5px;
-    height: 50px;
+    height: 62px;
   }
   .ribbon.tuning {
-    height: 46px;
+    height: 48px;
   }
   .seg {
     flex: 1 1 0%;
     min-width: 0;
     display: flex;
-    flex-direction: row;
+    flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 8px;
-    padding: 0 12px;
+    gap: 4px;
+    padding: 0 10px;
     border: none;
     border-radius: 12px;
     background: color-mix(in oklab, var(--surface-container-highest) 64%, transparent);
@@ -382,13 +386,17 @@
       color 220ms var(--ease-emph),
       transform var(--d-fast) var(--spring-fast);
   }
+  .seg.seg-text {
+    flex-direction: row;
+    padding: 0 12px;
+  }
   .seg.first {
-    border-top-left-radius: 28px;
-    border-bottom-left-radius: 28px;
+    border-top-left-radius: 31px;
+    border-bottom-left-radius: 31px;
   }
   .seg.last {
-    border-top-right-radius: 28px;
-    border-bottom-right-radius: 28px;
+    border-top-right-radius: 31px;
+    border-bottom-right-radius: 31px;
   }
   .seg:hover {
     background: color-mix(in oklab, var(--surface-container-highest) 82%, transparent);
@@ -409,9 +417,8 @@
     background: color-mix(in oklab, var(--primary) 90%, var(--on-surface));
     color: var(--on-primary);
   }
-  .seg-name,
-  .seg-title {
-    font-size: 13.5px;
+  .seg-name {
+    font-size: 11.5px;
     font-weight: 700;
     line-height: 1;
     white-space: nowrap;
@@ -419,36 +426,40 @@
     text-overflow: ellipsis;
     max-width: 100%;
   }
-  .seg-text .seg-title {
+  .seg-title {
+    font-size: 13.5px;
     font-weight: 650;
+    line-height: 1;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 100%;
   }
   .seg.picked .seg-title {
     font-weight: 750;
   }
 
-  @container page (max-width: 640px) {
-    .wave-center {
+  @container page (max-width: 920px) {
+    .wave-stage {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 20px;
+    }
+  }
+  @container page (max-width: 580px) {
+    .wave-left {
       flex-direction: column;
       text-align: center;
-      gap: 16px;
+      gap: 14px;
     }
     .copy {
       align-items: center;
     }
     .ribbon {
-      height: 52px;
+      height: 54px;
       gap: 4px;
     }
-    .ribbon.row .seg {
-      flex-direction: column;
-      gap: 3px;
-      padding: 0 6px;
-    }
-    .ribbon.row .seg-name {
-      font-size: 11px;
-    }
     .ribbon.tuning {
-      height: 42px;
+      height: 44px;
     }
     .seg-title {
       font-size: 12px;

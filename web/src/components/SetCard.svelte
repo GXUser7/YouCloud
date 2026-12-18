@@ -6,7 +6,7 @@
   // (lib/shapes), never by animating border-radius.
   import { tr } from '../lib/i18n.svelte'
   import { set as setOf } from '../lib/catalog'
-  import { go, player, playSet, toggle } from '../lib/state.svelte'
+  import { go, likedContext, likedTracks, player, playSet, toggle } from '../lib/state.svelte'
   import { CIRCLE_POLYGON, clipPolygon, roundedSquarePolygon } from '../lib/shapes'
   import Cover from './Cover.svelte'
   import Icon from './Icon.svelte'
@@ -15,7 +15,7 @@
   let { id, size = 196, subtitle }: { id: string; size?: number; subtitle?: string } = $props()
 
   const s = $derived(setOf(id))
-  const playingThis = $derived(player.contextId === id)
+  const playingThis = $derived(player.contextId === (s.kind === 'liked' ? likedContext(id) : id))
   const round = $derived(s.kind === 'station')
   // Corners as a share of the half-width, so they keep their look at any width the grid gives.
   const rest = $derived(round ? CIRCLE_POLYGON : roundedSquarePolygon(0.26))
@@ -34,7 +34,7 @@
     <span class="frame">
       <span class="img">
         {#if s.kind === 'liked' && !s.cover}
-          <LikedArt ids={s.tracks} seed={s.id} color={s.color} />
+          <LikedArt ids={likedTracks(s.tracks)} seed={s.id} color={s.color} />
         {:else}
           <Cover seed={s.id} color={s.color} src={s.cover} kind={s.kind} label={s.label} title={s.kind === 'genre' || s.kind === 'personal' ? s.title : ''} />
         {/if}

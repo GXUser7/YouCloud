@@ -1,31 +1,24 @@
 <script lang="ts">
-  // Top row of a service's home (3a): greeting + quiet inline service kicker on the left,
-  // compact service «Любимое» shortcut (or sign-in action when signed out) on the right.
-  // No bottom QuickRow cluttering the space between the hero stage and music shelves.
+  // Top row of a service's home: quiet greeting + inline service kicker.
+  // Listener's likes & playlists live in their own regular shelf below (LibraryShelves), never
+  // crammed into corner buttons; only a quiet sign-in action appears here when signed out.
   import type { Service } from '../../lib/catalog'
-  import { serviceName, set } from '../../lib/catalog'
+  import { serviceName } from '../../lib/catalog'
   import { greeting } from '../../lib/home.svelte'
   import { tr } from '../../lib/i18n.svelte'
-  import type { Library } from '../../lib/live'
-  import { go, likedTracks } from '../../lib/state.svelte'
+  import { go } from '../../lib/state.svelte'
   import Icon from '../Icon.svelte'
-  import LikedArt from '../LikedArt.svelte'
   import ServiceGlyph from '../ServiceGlyph.svelte'
 
   let {
     service,
     note = '',
-    lib = null,
     signedIn = true,
   }: {
     service: Service
     note?: string
-    lib?: Library | null
     signedIn?: boolean
   } = $props()
-
-  const liked = $derived(lib ? set(lib.liked) : null)
-  const likedIds = $derived(liked ? likedTracks(liked.tracks) : [])
 </script>
 
 <header class="hello rise">
@@ -38,30 +31,15 @@
     </span>
   </div>
 
-  {#if liked}
+  {#if !signedIn}
     <button
       type="button"
-      class="shortcut glass"
-      onclick={() => go('set/' + liked.id)}
-      title={tr('Любимое')}
-    >
-      <span class="shortcut-art">
-        <LikedArt ids={likedIds} seed={liked.id} color={liked.color} />
-      </span>
-      <span class="shortcut-label">{tr('Любимое')}</span>
-      {#if likedIds.length}
-        <span class="shortcut-count">{likedIds.length}</span>
-      {/if}
-    </button>
-  {:else if !signedIn}
-    <button
-      type="button"
-      class="shortcut glass sign"
+      class="sign glass"
       onclick={() => go('settings')}
       title={tr('Войди в %s, чтобы видеть свои лайки и плейлисты', serviceName(service))}
     >
       <Icon name="login" size={17} />
-      <span class="shortcut-label">{tr('Войти')}</span>
+      <span>{tr('Войти')}</span>
     </button>
   {/if}
 </header>
@@ -71,7 +49,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 16px;
+    gap: 14px 20px;
     flex-wrap: wrap;
     padding-top: 4px;
   }
@@ -102,12 +80,12 @@
     font-size: 13px;
   }
 
-  .shortcut {
+  .sign {
     display: inline-flex;
     align-items: center;
-    gap: 9px;
-    height: 40px;
-    padding: 0 14px 0 7px;
+    gap: 7px;
+    height: 38px;
+    padding: 0 14px;
     border-radius: 14px;
     color: var(--on-surface);
     font-size: 13.5px;
@@ -116,41 +94,10 @@
       background-color 180ms var(--ease-emph),
       transform var(--d-fast) var(--spring-fast);
   }
-  .shortcut.sign {
-    padding: 0 14px;
-    gap: 7px;
-  }
-  .shortcut:hover {
+  .sign:hover {
     background: var(--glass-strong);
   }
-  .shortcut:active {
+  .sign:active {
     transform: scale(0.96);
-  }
-  .shortcut-art {
-    width: 26px;
-    height: 26px;
-    border-radius: 8px;
-    overflow: hidden;
-    flex: none;
-  }
-  .shortcut-count {
-    color: var(--on-surface-variant);
-    font-weight: 600;
-    font-variant-numeric: tabular-nums;
-  }
-
-  @container page (max-width: 560px) {
-    .hello {
-      gap: 10px;
-    }
-    .shortcut {
-      height: 36px;
-      font-size: 13px;
-      padding: 0 11px 0 6px;
-    }
-    .shortcut-art {
-      width: 24px;
-      height: 24px;
-    }
   }
 </style>

@@ -20,7 +20,7 @@
   const rest = $derived(home.sections.filter((s) => s !== lead))
 </script>
 
-<HomeHeader service="sp" lib={home.lib} signedIn={home.signedIn} />
+<HomeHeader service="sp" signedIn={home.signedIn} />
 
 {#if (home.status === 'checking' || home.status === 'loading') && !home.sections.length}
   <Loading text={tr('Загружаем Spotify…')} />
@@ -55,9 +55,9 @@
         {/each}
       </Shelf>
     {/if}
+    {#if i === 0}<LibraryShelves lib={home.lib} />{/if}
   {/each}
-
-  <LibraryShelves lib={home.lib} />
+  {#if !rest.length}<LibraryShelves lib={home.lib} />{/if}
 {/if}
 
 <style>

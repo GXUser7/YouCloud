@@ -32,20 +32,22 @@
 
 {#snippet content(sections: import('../lib/live').Section[])}
   {@const lead = leading(sections)}
+  {@const rows = sections.filter((x) => x.sets.length && (home.signedIn || x !== lead))}
   {#if home.signedIn}
     <WaveCompact size="hero" />
   {:else if lead}
     <Spotlight lead={lead.sets} title={lead.title} />
   {/if}
-  {#each sections.filter((x) => x.sets.length && (home.signedIn || x !== lead)) as section (section.title)}
+  {#each rows as section, i (section.title)}
     <Shelf title={section.title}>
       {#each section.sets as id (id)}<SetCard {id} size={184} />{/each}
     </Shelf>
+    {#if i === 0}<LibraryShelves lib={home.lib} />{/if}
   {/each}
-  <LibraryShelves lib={home.lib} />
+  {#if !rows.length}<LibraryShelves lib={home.lib} />{/if}
 {/snippet}
 
-<HomeHeader service="ya" lib={home.lib} signedIn={home.signedIn} />
+<HomeHeader service="ya" signedIn={home.signedIn} />
 {#if home.servedFromCache && home.status === 'ready'}
   {@render content(home.sections)}
 {:else if ext === null}

@@ -15,7 +15,7 @@
   const home = useHome('sc')
 </script>
 
-<HomeHeader service="sc" lib={home.lib} signedIn={home.signedIn} />
+<HomeHeader service="sc" signedIn={home.signedIn} />
 {#if home.status === 'loading'}
   <Loading text={tr('Спрашиваю SoundCloud…')} />
 {:else if home.status === 'error'}
@@ -23,13 +23,15 @@
 {:else if home.status === 'ready'}
   {@const sections = home.sections}
   {@const lead = leading(sections)}
+  {@const rows = sections.filter((x) => x.sets.length && x !== lead)}
   {#if lead}<Spotlight lead={lead.sets} title={lead.title} />{/if}
-  {#each sections.filter((x) => x.sets.length && x !== lead) as section (section.title)}
+  {#each rows as section, i (section.title)}
     <Shelf title={section.title}>
       {#each section.sets as id (id)}<SetCard {id} size={184} />{/each}
     </Shelf>
+    {#if i === 0}<LibraryShelves lib={home.lib} />{/if}
   {/each}
-  <LibraryShelves lib={home.lib} />
+  {#if !rows.length}<LibraryShelves lib={home.lib} />{/if}
   {#if !sections.length}
     <Problem empty title={tr('Пусто')} message={tr('SoundCloud ничего не предложил. Попробуй позже.')} onretry={home.retry} />
   {/if}

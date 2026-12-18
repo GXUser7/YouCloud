@@ -1,7 +1,7 @@
 <script lang="ts">
-  // Leading service hero (3a): open frameless centered cover carousel — zero card box, zero own
-  // colour/tint/aura. Active mix cover sits large in the center with neighbouring mixes flanking it;
-  // clicking any side cover glides it into the center, clicking the center cover opens the set.
+  // Leading service hero (3a): full-width open frameless centered cover carousel — zero card box,
+  // zero own colour/tint/aura. Scales across wide screens (up to 7 covers when available) so there
+  // are no dead side margins; gentler 20% corner radius keeps YouTube/Spotify cover text unclipped.
   import { tr } from '../../lib/i18n.svelte'
   import { set } from '../../lib/catalog'
   import { tracksCount } from '../../lib/format'
@@ -25,12 +25,12 @@
   const trackSummary = $derived(s?.tracks.length ? tracksCount(s.tracks.length) : '')
   const fullSub = $derived([s?.subtitle, trackSummary].filter(Boolean).join(' · '))
 
-  const COVER_REST = roundedSquarePolygon(0.28)
-  const COVER_HOVER = roundedSquarePolygon(0.42)
+  const COVER_REST = roundedSquarePolygon(0.2)
+  const COVER_HOVER = roundedSquarePolygon(0.32)
   const COVER_PLAYING = clipPolygon('cookie12')
-  const SIDE_SHAPE = roundedSquarePolygon(0.28)
+  const SIDE_SHAPE = roundedSquarePolygon(0.2)
 
-  type SlotRole = 'far' | 'near' | 'center'
+  type SlotRole = 'edge' | 'far' | 'near' | 'center'
   interface Slot {
     idx: number
     id: string
@@ -42,13 +42,15 @@
     const n = picks.length
     if (n === 0) return []
     const offsets =
-      n >= 5 ? [-2, -1, 0, 1, 2]
+      n >= 7 ? [-3, -2, -1, 0, 1, 2, 3]
+      : n >= 5 ? [-2, -1, 0, 1, 2]
       : n >= 3 ? [-1, 0, 1]
       : n === 2 ? [0, 1]
       : [0]
     return offsets.map((offset) => {
       const idx = (current + offset + n) % n
-      const role: SlotRole = offset === 0 ? 'center' : Math.abs(offset) === 1 ? 'near' : 'far'
+      const abs = Math.abs(offset)
+      const role: SlotRole = abs === 0 ? 'center' : abs === 1 ? 'near' : abs === 2 ? 'far' : 'edge'
       return { idx, id: picks[idx], role, offset }
     })
   })
@@ -166,11 +168,11 @@
 
 <style>
   .carousel-stage {
-    padding: clamp(14px, 2cqw, 24px) 0 clamp(8px, 1.2cqw, 16px);
+    padding: clamp(10px, 1.4cqw, 18px) 0 clamp(4px, 0.8cqw, 10px);
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: clamp(18px, 2cqw, 24px);
+    gap: clamp(14px, 1.6cqw, 20px);
   }
 
   .carousel-track {
@@ -178,8 +180,8 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: clamp(14px, 1.9cqw, 24px);
-    min-height: clamp(200px, 21cqw, 268px);
+    gap: clamp(14px, 1.7cqw, 24px);
+    min-height: clamp(210px, 22cqw, 294px);
     outline: none;
   }
 
@@ -194,29 +196,39 @@
       filter 260ms var(--ease-emph);
   }
   .car-item.center {
-    width: clamp(188px, 20cqw, 252px);
+    width: clamp(200px, 21.5cqw, 286px);
     aspect-ratio: 1;
-    z-index: 2;
+    z-index: 3;
     filter: drop-shadow(0 28px 42px color-mix(in oklab, #000 50%, transparent));
   }
   .car-item.near {
-    width: clamp(128px, 14cqw, 176px);
+    width: clamp(140px, 15.5cqw, 212px);
     aspect-ratio: 1;
-    opacity: 0.72;
+    z-index: 2;
+    opacity: 0.78;
     filter: drop-shadow(0 18px 28px color-mix(in oklab, #000 34%, transparent));
   }
   .car-item.far {
-    width: clamp(92px, 10cqw, 126px);
+    width: clamp(102px, 11.4cqw, 158px);
     aspect-ratio: 1;
-    opacity: 0.42;
-    transform: scale(0.95);
+    z-index: 1;
+    opacity: 0.48;
+    transform: scale(0.96);
     filter: drop-shadow(0 14px 22px color-mix(in oklab, #000 28%, transparent));
+  }
+  .car-item.edge {
+    width: clamp(82px, 8.2cqw, 116px);
+    aspect-ratio: 1;
+    opacity: 0.24;
+    transform: scale(0.92);
   }
 
   .car-item.near:hover,
   .car-item.far:hover,
+  .car-item.edge:hover,
   .car-item.near:focus-visible,
-  .car-item.far:focus-visible {
+  .car-item.far:focus-visible,
+  .car-item.edge:focus-visible {
     opacity: 0.96;
     transform: translateY(-4px) scale(1.04);
   }
@@ -272,7 +284,7 @@
     font-weight: 650;
     color: var(--on-surface-variant);
     white-space: nowrap;
-    max-width: 150px;
+    max-width: 160px;
     overflow: hidden;
     text-overflow: ellipsis;
     opacity: 0;
@@ -281,6 +293,7 @@
   }
   .car-item.near:hover .car-cap,
   .car-item.far:hover .car-cap,
+  .car-item.edge:hover .car-cap,
   .car-item.near:focus-visible .car-cap,
   .car-item.far:focus-visible .car-cap {
     opacity: 1;
@@ -292,8 +305,8 @@
     flex-direction: column;
     align-items: center;
     text-align: center;
-    gap: 8px;
-    max-width: min(100%, 700px);
+    gap: 7px;
+    max-width: min(100%, 720px);
   }
   .kicker {
     display: inline-flex;
@@ -312,7 +325,7 @@
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     max-width: 100%;
     animation: words-in 300ms var(--ease-in-place);
   }
@@ -323,12 +336,12 @@
     }
   }
   h2 {
-    font-size: clamp(26px, 3.2cqw, 40px);
+    font-size: clamp(26px, 3cqw, 38px);
     line-height: 1.06;
     overflow-wrap: anywhere;
   }
   .sub {
-    max-width: min(100%, 58ch);
+    max-width: min(100%, 60ch);
     font-size: 14.5px;
     color: var(--on-surface-variant);
   }
@@ -340,7 +353,7 @@
     gap: 5px;
   }
   .play-btn {
-    height: 50px;
+    height: 48px;
     padding: 0 26px;
     border-radius: var(--r-full);
     font-size: 15px;
@@ -358,8 +371,8 @@
     }
   }
   .sq-btn {
-    width: 50px;
-    height: 50px;
+    width: 48px;
+    height: 48px;
     border-radius: 16px;
     display: inline-grid;
     place-items: center;
@@ -367,8 +380,7 @@
     color: var(--on-surface);
     transition:
       background-color 180ms var(--ease-emph),
-      transform var(--d-fast) var(--spring-fast),
-      border-radius 180ms var(--ease-emph);
+      transform var(--d-fast) var(--spring-fast);
   }
   .sq-btn:hover {
     background: color-mix(in oklab, var(--on-surface) 15%, transparent);
@@ -378,6 +390,11 @@
     border-radius: 10px;
   }
 
+  @container page (max-width: 1240px) {
+    .car-item.edge {
+      display: none;
+    }
+  }
   @container page (max-width: 820px) {
     .car-item.far {
       display: none;

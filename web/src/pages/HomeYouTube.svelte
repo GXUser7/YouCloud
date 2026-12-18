@@ -48,7 +48,7 @@
   </div>
 {/snippet}
 
-<HomeHeader service="yt" note={home.ytNote} lib={home.lib} signedIn={home.signedIn} />
+<HomeHeader service="yt" note={home.ytNote} signedIn={home.signedIn} />
 {#if home.status === 'loading'}
   <Loading text={tr('Спрашиваю YouTube Music…')} />
 {:else if home.status === 'error'}
@@ -64,6 +64,7 @@
   {/if}
   {#if quick}
     <section class="section quick rise">{@render picks(quick, quickIndex, 12)}</section>
+    <LibraryShelves lib={home.lib} />
   {/if}
   {#each sections as section, i (section.title + i)}
     {#if section === quick || section === lead}
@@ -79,7 +80,7 @@
   {:else}
     <Problem empty title={tr('Пусто')} message={tr('YouTube Music ничего не предложил.')} onretry={home.retry} />
   {/each}
-  <LibraryShelves lib={home.lib} />
+  {#if !quick}<LibraryShelves lib={home.lib} />{/if}
 {/if}
 
 <style>
