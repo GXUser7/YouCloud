@@ -694,10 +694,12 @@ internal class DeliberateFling(
         }
         val distance = pageDistance
         if (distance == null) return performFling(kotlin.math.sign(initialVelocity) * onePageVelocity, onRemainingDistanceUpdated)
+        val stepDistance = distance()
+        if (stepDistance <= 0f) return performFling(kotlin.math.sign(initialVelocity) * onePageVelocity, onRemainingDistanceUpdated)
         // Its width on, from the finger's speed, then onto an item's start.
         var moved = 0f
         androidx.compose.animation.core.AnimationState(0f, initialVelocity)
-            .animateTo(kotlin.math.sign(initialVelocity) * distance(), spring(stiffness = Spring.StiffnessMediumLow)) {
+            .animateTo(kotlin.math.sign(initialVelocity) * stepDistance, spring(stiffness = Spring.StiffnessMediumLow)) {
                 val step = value - moved
                 val taken = scrollBy(step)
                 moved += taken
@@ -771,7 +773,13 @@ internal fun rememberDeliberateSnapFling(
         )
     }
     return rememberDeliberateFling(snap, state) {
-        state.layoutInfo.let { (it.viewportSize.width - it.beforeContentPadding - it.afterContentPadding).toFloat() }
+        val info = state.layoutInfo
+        val viewport = (info.viewportSize.width - info.beforeContentPadding - info.afterContentPadding).toFloat()
+        val itemWidth = info.visibleItemsInfo.firstOrNull()?.size?.toFloat() ?: 0f
+        // Wide items (such as 16:9 broadcasts/videos >= half the viewport): one card is one page.
+        // Adding a full viewport on top of the finger's drag skips cards and lands between them;
+        // returning 0f hands off to the snap fling for a clean one-item step.
+        if (itemWidth >= viewport * 0.5f) 0f else (viewport - itemWidth).coerceAtLeast(0f)
     }
 }
 

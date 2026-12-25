@@ -70,6 +70,9 @@ internal class PlaybackFades(
     }
     private var helper: ExoPlayer? = null
 
+    @Volatile
+    private var released = false
+
     /** Where the helper is heard: where the main player is (see [AudioOutputs.preferredDeviceId]). */
     var preferredAudioDevice: android.media.AudioDeviceInfo? = null
         set(value) {
@@ -118,14 +121,16 @@ internal class PlaybackFades(
     private var handbackSince = 0L
     private var learned = false
     private var mainSound: PlaybackParameters = PlaybackParameters.DEFAULT
+    private var mainSpeedModified = false
     private var steadySince = 0L
     private val apart = ArrayDeque<Long>()
     private var nudging = false
     private var swapSince = 0L
 
     private val endNudge = Runnable {
-        if (!nudging) return@Runnable
+        if (released || !nudging) return@Runnable
         nudging = false
+        mainSpeedModified = false
         main.playbackParameters = mainSound
         unsteady()
     }
@@ -138,6 +143,10 @@ internal class PlaybackFades(
 
     private val tick = object : Runnable {
         override fun run() {
+            if (released) {
+                ticking = false
+                return
+            }
             step()
             val busy = phase == Phase.Fading || phase == Phase.HandingBack || phase == Phase.Swapping
             // Nothing to watch for with neither a crossfade nor the timer set.
@@ -157,12 +166,13 @@ internal class PlaybackFades(
 
     /** Looks at the player again: playing, a setting or the timer changed. */
     fun ensureTicking() {
-        if (ticking) return
+        if (released || ticking) return
         ticking = true
         handler.post(tick)
     }
 
     private fun step() {
+        if (released) return
         val timerGain = timerGain() ?: return
         when (phase) {
             Phase.Idle, Phase.Armed -> {
@@ -245,6 +255,7 @@ internal class PlaybackFades(
             main.playWhenReady &&
             main.repeatMode != Player.REPEAT_MODE_ONE &&
             nextIndex != C.INDEX_UNSET &&
+            nextIndex in 0 until main.mediaItemCount &&
             nextIndex != main.currentMediaItemIndex
         if (!possible) {
             disarm()
@@ -305,7 +316,7 @@ internal class PlaybackFades(
         val id = incomingId
         if (id != null) {
             SessionBridge.crossfadeIncoming.value = SessionBridge.CrossfadeIncoming(id, player.duration.coerceAtLeast(0L)) {
-                helper?.currentPosition?.coerceAtLeast(0L) ?: 0L
+                if (released) 0L else runCatching { helper?.currentPosition?.coerceAtLeast(0L) ?: 0L }.getOrDefault(0L)
             }
         }
         Log.d(TAG, "Crossfading over $fade ms into ${player.currentMediaItem?.mediaMetadata?.title}")
@@ -316,6 +327,8 @@ internal class PlaybackFades(
         phase = Phase.HandingBack
         SessionBridge.crossfadeSettling.value = true
         main.volume = 0f
+        mainSound = main.playbackParameters
+        mainSpeedModified = false
         handbackSeeks = 0
         steadySince = 0L
         apart.clear()
@@ -323,7 +336,7 @@ internal class PlaybackFades(
         handbackSince = SystemClock.elapsedRealtime()
         // Not from here, in the middle of the player's own callback: its seek would be told late.
         handler.post {
-            if (phase != Phase.HandingBack) return@post
+            if (released || phase != Phase.HandingBack) return@post
             // The new track's own speed, as the service has just set it: what catching up departs from.
             mainSound = main.playbackParameters
             seekToHelper()
@@ -333,7 +346,7 @@ internal class PlaybackFades(
     private fun seekToHelper() {
         val player = helper ?: return
         ownSeeks++
-        main.seekTo(player.currentPosition + handbackLeadMs)
+        main.seekTo((player.currentPosition.coerceAtLeast(0L) + handbackLeadMs).coerceAtLeast(0L))
         handbackSeeks++
         unsteady()
     }
@@ -353,6 +366,7 @@ internal class PlaybackFades(
         val factor = if (diff < 0) 1f + NUDGE else 1f - NUDGE
         main.playbackParameters = PlaybackParameters(speed * factor, mainSound.pitch)
         nudging = true
+        mainSpeedModified = true
         unsteady()
         Log.d(TAG, "Crossfade hand-back nudged over $diff ms")
         handler.postDelayed(endNudge, (abs(diff) / (speed * NUDGE)).toLong().coerceAtLeast(1L))
@@ -382,7 +396,7 @@ internal class PlaybackFades(
         // Paused meanwhile: the main player simply stays where the helper got to.
         if (!main.playWhenReady) {
             ownSeeks++
-            main.seekTo(player.currentPosition)
+            main.seekTo(player.currentPosition.coerceAtLeast(0L))
             finish()
             return
         }
@@ -394,9 +408,12 @@ internal class PlaybackFades(
             if (now - handbackSince > HANDBACK_GIVE_UP_MS) {
                 Log.w(TAG, "Main player didn't catch up with the crossfade; taking over anyway")
                 stopNudge()
-                main.playbackParameters = mainSound
+                if (mainSpeedModified) {
+                    mainSpeedModified = false
+                    main.playbackParameters = mainSound
+                }
                 ownSeeks++
-                main.seekTo(player.currentPosition)
+                main.seekTo(player.currentPosition.coerceAtLeast(0L))
                 finish()
             }
             return
@@ -442,13 +459,14 @@ internal class PlaybackFades(
 
     /** The main player heard alone again, at full volume. */
     private fun finish() {
-        val wasHandingBack = phase == Phase.HandingBack || phase == Phase.Swapping
+        val restoreSpeed = mainSpeedModified
         stopNudge()
+        mainSpeedModified = false
         phase = Phase.Idle
         armedKey = null
         incomingId = null
         stopHelper()
-        if (wasHandingBack) main.playbackParameters = mainSound
+        if (restoreSpeed) main.playbackParameters = mainSound
         SessionBridge.crossfadeSettling.value = false
         SessionBridge.crossfadeIncoming.value = null
         timerGain()?.let { setVolume(main, it) }
@@ -464,18 +482,20 @@ internal class PlaybackFades(
     }
 
     /** The crossfade broken off: the listener skipped, sought, or the queue changed under it. */
-    private fun abort() {
+    private fun abort(restoreVolume: Boolean = true) {
         if (phase == Phase.Idle) return
         Log.d(TAG, "Crossfade broken off in $phase")
+        val restoreSpeed = mainSpeedModified
         stopNudge()
-        if (phase == Phase.HandingBack || phase == Phase.Swapping) main.playbackParameters = mainSound
+        mainSpeedModified = false
+        if (restoreSpeed) main.playbackParameters = mainSound
         phase = Phase.Idle
         armedKey = null
         incomingId = null
         stopHelper()
         SessionBridge.crossfadeSettling.value = false
         SessionBridge.crossfadeIncoming.value = null
-        main.volume = timerGain() ?: 1f
+        if (restoreVolume) main.volume = timerGain() ?: 1f
     }
 
     private fun stopHelper() {
@@ -487,19 +507,20 @@ internal class PlaybackFades(
 
     private fun stopForTimer() {
         Log.d(TAG, "Sleep timer ran out")
-        abort()
+        SleepTimer.cancel()
+        abort(restoreVolume = false)
         main.pause()
         main.volume = 1f
-        SleepTimer.cancel()
     }
 
     private fun onTimer(state: SleepTimer.State) {
+        if (released) return
         main.pauseAtEndOfMediaItems = state == SleepTimer.State.EndOfTrack
         timerExpiry?.let(handler::removeCallbacks)
         timerExpiry = null
         if (state is SleepTimer.State.At) {
             // Run out while paused, it only goes off: there is nothing playing to stop.
-            val expiry = Runnable { if (SleepTimer.state.value === state && !main.playWhenReady) SleepTimer.cancel() }
+            val expiry = Runnable { if (!released && SleepTimer.state.value === state && !main.playWhenReady) SleepTimer.cancel() }
             timerExpiry = expiry
             handler.postDelayed(expiry, (state.endsAt - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
         }
@@ -510,6 +531,7 @@ internal class PlaybackFades(
     }
 
     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+        if (released) return
         val byItself = reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO || reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT
         when (phase) {
             Phase.Fading -> if (byItself && mediaItem?.mediaId == incomingId) beginHandBack() else abort()
@@ -521,11 +543,13 @@ internal class PlaybackFades(
     }
 
     override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
+        if (released) return
         // The queue changed: what comes next may be another track now.
         if (phase == Phase.Armed) disarm()
     }
 
     override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
+        if (released) return
         if (reason != Player.DISCONTINUITY_REASON_SEEK) return
         if (ownSeeks > 0) {
             ownSeeks--
@@ -542,10 +566,12 @@ internal class PlaybackFades(
     }
 
     override fun onIsPlayingChanged(isPlaying: Boolean) {
+        if (released) return
         ensureTicking()
     }
 
     override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+        if (released) return
         // The two tracks of a crossfade pause and go on together — including during hand-back,
         // where the helper is the only audible player; paused while the two are level, main has it.
         if (phase == Phase.Fading || phase == Phase.HandingBack) helper?.playWhenReady = playWhenReady
@@ -585,14 +611,25 @@ internal class PlaybackFades(
         .apply {
             trackSelectionParameters = trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true).build()
             setPreferredAudioDevice(preferredAudioDevice)
-            // Its own session, with the equalizer put on it.
-            if (audioSessionId != C.AUDIO_SESSION_ID_UNSET) onHelperSession(audioSessionId)
+            // Its own session, with the equalizer put on it (never session 0 / unset).
+            if (audioSessionId > 0) onHelperSession(audioSessionId)
             addListener(object : Player.Listener {
                 override fun onAudioSessionIdChanged(audioSessionId: Int) {
-                    if (audioSessionId != C.AUDIO_SESSION_ID_UNSET) onHelperSession(audioSessionId)
+                    if (!released && audioSessionId > 0) onHelperSession(audioSessionId)
+                }
+
+                override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                    if (released) return
+                    Log.w(TAG, "Crossfade helper error (${error.errorCodeName}) in $phase; recovering to main", error)
+                    when (phase) {
+                        Phase.Armed -> disarm()
+                        Phase.Fading, Phase.HandingBack, Phase.Swapping -> abort()
+                        Phase.Idle -> Unit
+                    }
                 }
 
                 override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                    if (released) return
                     // If ACTION_AUDIO_BECOMING_NOISY reaches the helper before main, pause main
                     // immediately so the fade tick cannot re-enable the helper on the phone speaker.
                     if (!playWhenReady &&
@@ -606,13 +643,17 @@ internal class PlaybackFades(
         }
 
     fun release() {
+        released = true
+        ticking = false
         SessionBridge.crossfadeSettling.value = false
         SessionBridge.crossfadeIncoming.value = null
         handler.removeCallbacksAndMessages(null)
         scope.cancel()
         main.removeListener(this)
-        helper?.release()
+        val toRelease = helper
         helper = null
+        runCatching { toRelease?.release() }
+            .onFailure { Log.w(TAG, "Failed to release crossfade helper", it) }
     }
 
     private companion object {

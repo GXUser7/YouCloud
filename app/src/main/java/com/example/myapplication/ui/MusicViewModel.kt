@@ -63,6 +63,8 @@ import com.example.myapplication.data.SoundCloudTrack
 import com.example.myapplication.data.soundCloudPlaysWhole
 import com.example.myapplication.data.SoundCloudWebRequests
 import com.example.myapplication.data.SoundCloudPlaylist
+import com.example.myapplication.data.SoundCloudLikesAlbum
+import com.example.myapplication.data.isSoundCloudLiked
 import com.example.myapplication.data.SoundCloudMeResponse
 import com.example.myapplication.data.SoundCloudUser
 import com.example.myapplication.data.SharedLink
@@ -118,12 +120,25 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+import com.example.myapplication.data.ActionErrorClassifier
+import com.example.myapplication.data.ActionOutcome
+import com.example.myapplication.data.ActionQueueNotice
 import com.example.myapplication.data.CachedArtistPage
+import com.example.myapplication.data.CrossServiceRadioFilter
+import com.example.myapplication.data.FilePendingActionStore
 import com.example.myapplication.data.MultiServiceWaveMixer
 import com.example.myapplication.data.PageCache
+import com.example.myapplication.data.PendingAction
+import com.example.myapplication.data.PendingActionKind
+import com.example.myapplication.data.PendingActionQueue
+import com.example.myapplication.data.PendingActionService
+import com.example.myapplication.data.PlaybackSessionGate
+import com.example.myapplication.data.RadioHistorySnapshot
+import com.example.myapplication.data.SpotifyMetaStore
 import com.example.myapplication.data.WaveSource
 import com.example.myapplication.data.YandexMusicApi
 import com.example.myapplication.data.YandexMusicService
+import com.example.myapplication.data.buildRadioHistorySnapshot
 import com.example.myapplication.data.isSoundCloudTrack
 import com.example.myapplication.data.waveSourceOf
 import com.example.myapplication.data.waveTrackFingerprint
@@ -210,6 +225,26 @@ class MusicViewModel(
     val yandexToken = settingsRepository.yandexToken
 
     val playlists = playlistsRepository.playlists
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    val downloadedTracks: StateFlow<List<FavoriteTrack>> = combine(
+        favoritesRepository.favorites,
+        offlineMusicStore.downloadedTrackOrder
+    ) { favs, _ ->
+        offlineMusicStore.applyDownloadedOrder(
+            favs.filter { it.downloadState == DownloadState.DOWNLOADED }
+        )
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    val soundCloudLikesAlbum: StateFlow<SoundCloudLikesAlbum> = combine(
+        offlineMusicStore.soundCloudLikes,
+        settingsRepository.userId
+    ) { album, uid ->
+        if (uid.isNotBlank() && album.userId == uid) album else SoundCloudLikesAlbum(userId = uid)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SoundCloudLikesAlbum())
+
+    private var soundCloudLikesJob: Job? = null
 
     private val _selectedPlaylistId = MutableStateFlow<String?>(null)
     val selectedPlaylist = combine(playlistsRepository.playlists, _selectedPlaylistId) { list, id ->
@@ -312,6 +347,27 @@ class MusicViewModel(
     private var socialLive: AutoCloseable? = null
     private var inForeground = false
     private val mixesRepository = SoundCloudMixesRepository(service, context)
+
+    // Smart persistent pending-action queue for poor/offline internet (likes/unlikes, follows, dislikes, feedback).
+    private val pendingActionQueue = PendingActionQueue(
+        store = FilePendingActionStore(java.io.File(context.filesDir, "pending_action_queue.json")) {
+            Log.w("PendingActionQueue", it)
+        },
+        logger = { Log.d("PendingActionQueue", it) }
+    )
+    val pendingActionsCount: StateFlow<Int> = pendingActionQueue.pendingCount
+    val actionQueueNotice: StateFlow<ActionQueueNotice?> = pendingActionQueue.notice
+    val pendingActionsRetrying: StateFlow<Boolean> = pendingActionQueue.retrying
+    private var pendingQueueFlushJob: Job? = null
+    private var pendingQueueRetryTimerJob: Job? = null
+
+    fun dismissActionQueueNotice() = pendingActionQueue.dismissNotice()
+
+    fun retryPendingActionsNow() {
+        pendingActionQueue.resetBackoffForReconnect()
+        flushPendingActionQueue(forceAll = true)
+        syncFavorites()
+    }
 
     private val _tracks = MutableStateFlow<List<SoundCloudTrack>>(emptyList())
     val tracks = _tracks.asStateFlow()
@@ -471,6 +527,7 @@ class MusicViewModel(
         spotifyArtistJob?.cancel()
         spotifyAlbumJob?.cancel()
         spotifyRadioJob?.cancel()
+        sessionGate.cancelPendingAsyncStart()
         viewModelScope.launch { spotify.signOut() }
     }
 
@@ -974,6 +1031,8 @@ class MusicViewModel(
             }
             return
         }
+        // Cancel any slow pending wave/radio start so it won't blow away the queue the user is editing.
+        cancelPendingWaveStartOnly()
         viewModelScope.launch {
             var startDirectly = false
             var resolveAtIndex = -1
@@ -1070,6 +1129,7 @@ class MusicViewModel(
             }
             return
         }
+        cancelPendingWaveStartOnly()
         viewModelScope.launch {
             var startDirectly = false
             var resolveAtIndex = -1
@@ -1547,6 +1607,11 @@ class MusicViewModel(
                     // The same track as it is now: resolving it may have filled it in meanwhile.
                     val heard = _currentPlayingTrack.value?.takeIf { it.id == track.id } ?: track
                     listeningHistory.record(heard)
+                    // Keep active radio/wave dedup filters in sync with live listening history.
+                    yandexRadio?.crossFilter?.markListened(heard)
+                    trackRadio?.mixer?.markListened(heard)
+                    multiWave?.mixer?.markListened(heard)
+                    multiWave?.yandex?.crossFilter?.markListened(heard)
                 }
         }
 
@@ -2034,6 +2099,34 @@ class MusicViewModel(
                 Log.w("MusicViewModel", "SoundCloud library playlists failed", e)
             }
         }
+        refreshSoundCloudLikesAlbum()
+    }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    fun refreshSoundCloudLikesAlbum(forceRefresh: Boolean = false) {
+        val oauth = settingsRepository.oauthTokenValue()
+        val clientId = settingsRepository.clientId.value
+        val userId = settingsRepository.userIdValue()
+        if (oauth.isBlank() || clientId.isBlank() || userId.isBlank()) return
+        if (!forceRefresh && offlineMusicStore.soundCloudLikesFor(userId).isFreshFor(userId, PageCache.PLAYLIST_FRESH_MS)) return
+        soundCloudLikesJob?.cancel()
+        soundCloudLikesJob = viewModelScope.launch {
+            offlineMusicStore.refreshSoundCloudLikes(service, userId, clientId)
+                .onFailure { err ->
+                    if (err is CancellationException) throw err
+                    Log.w("MusicViewModel", "SoundCloud likes album refresh failed", err)
+                }
+        }
+    }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    fun openSoundCloudLikesAlbum() {
+        val userId = settingsRepository.userIdValue()
+        val cached = if (userId.isNotBlank()) offlineMusicStore.soundCloudLikesFor(userId) else soundCloudLikesAlbum.value
+        openYtSet(
+            set = cached.toSoundCloudPlaylist(title = tr("Лайки SoundCloud")),
+            forceRefresh = cached.isEmpty || !cached.isFreshFor(userId, PageCache.PLAYLIST_FRESH_MS)
+        )
     }
 
     fun loadMixes() {
@@ -2104,6 +2197,8 @@ class MusicViewModel(
         com.example.myapplication.data.YouTubeStreams.clearCache()
         resolvedUrls.clear()
         videoLookups.clear()
+        soundCloudLikesJob?.cancel()
+        offlineMusicStore.clearSoundCloudLikesCache()
         refreshMixesAndStations()
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { pageCache.clear() }
@@ -2178,6 +2273,7 @@ class MusicViewModel(
     }
 
     fun playMix(mix: SoundCloudMix) {
+        stopPendingWaveAndRadio()
         playbackStartJob?.cancel()
         ++playbackStartToken
         _isLoading.value = false
@@ -2494,6 +2590,7 @@ class MusicViewModel(
 
     fun playMixTrack(track: SoundCloudTrack) {
         if (together.relayPlay(track, _mixTracks.value)) return
+        stopPendingWaveAndRadio()
         playMixJob?.cancel()
         playbackStartJob?.cancel()
         val token = ++playbackStartToken
@@ -2648,6 +2745,7 @@ class MusicViewModel(
 
 
     fun playTrack(track: SoundCloudTrack) {
+        stopPendingWaveAndRadio()
         playMixJob?.cancel()
         playbackStartJob?.cancel()
         val token = ++playbackStartToken
@@ -2864,11 +2962,51 @@ class MusicViewModel(
     }
 
     /** Opens an album/playlist/mix set; serves cached tracks immediately without waiting on network. */
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     fun openYtSet(set: SoundCloudPlaylist, forceRefresh: Boolean = false) {
         ytSetJob?.cancel()
         _ytSetLoading.value = false
         _ytSetError.value = null
         pushScreen(AppScreen.YTM_SET_DETAIL)
+
+        if (set.isSoundCloudLiked) {
+            val userId = settingsRepository.userIdValue()
+            val cached = if (userId.isNotBlank()) offlineMusicStore.soundCloudLikesFor(userId) else SoundCloudLikesAlbum()
+            val title = set.title ?: tr("Лайки SoundCloud")
+            val initialSet = if (!cached.isEmpty) cached.toSoundCloudPlaylist(title = title) else set
+            _ytOpenedSet.value = initialSet
+            if (!forceRefresh && !cached.isEmpty && cached.isFreshFor(userId, PageCache.PLAYLIST_FRESH_MS)) {
+                return
+            }
+            val clientId = settingsRepository.clientId.value
+            val oauth = settingsRepository.oauthTokenValue()
+            if (userId.isBlank() || clientId.isBlank() || oauth.isBlank()) {
+                if (cached.isEmpty) _ytSetError.value = tr("Войдите в SoundCloud в настройках.")
+                return
+            }
+            if (cached.isEmpty || forceRefresh) _ytSetLoading.value = true
+            ytSetJob = viewModelScope.launch {
+                try {
+                    val refreshed = offlineMusicStore.refreshSoundCloudLikes(service, userId, clientId).getOrThrow()
+                    val playable = refreshed.tracks.filter(::isPlayableTrack)
+                    if (_ytOpenedSet.value?.isSoundCloudLiked == true) {
+                        _ytOpenedSet.value = refreshed.copy(tracks = playable).toSoundCloudPlaylist(title = title)
+                    }
+                    if (playable.isEmpty() && cached.isEmpty) {
+                        _ytSetError.value = tr("В этой подборке не нашлось треков.")
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e("MusicViewModel", "SoundCloud likes album failed", e)
+                    if (cached.isEmpty) _ytSetError.value = readableMessage(e)
+                } finally {
+                    if (_ytOpenedSet.value?.isSoundCloudLiked == true) _ytSetLoading.value = false
+                }
+            }
+            return
+        }
+
         val isSoundCloudSet = set.permalinkUrl?.startsWith("yandex:") != true &&
             set.permalinkUrl?.startsWith(YT_SET_REF) != true &&
             set.permalinkUrl?.startsWith("spotify:") != true
@@ -3159,6 +3297,7 @@ class MusicViewModel(
      * or, a Yandex track without Yandex Music here, by the address the host sent.
      */
     private fun followHost(track: SoundCloudTrack, url: String?, startMs: Long, playing: Boolean, next: List<Pair<SoundCloudTrack, String?>>) {
+        stopPendingWaveAndRadio()
         followHostJob?.cancel()
         followUpcomingJob?.cancel()
         followHostJob = viewModelScope.launch {
@@ -3396,12 +3535,22 @@ class MusicViewModel(
                 yandexPlaylist(yandexService.getPlaylistByUuid(link.uuid).result)
             )
             is SharedLink.YouTubeVideo -> {
-                val queue = ytMusic.radio(link.videoId)
+                val rawQueue = ytMusic.radio(link.videoId)
                 val id = com.example.myapplication.data.youTubeTrackId(link.videoId)
-                val track = queue.firstOrNull { it.id == id || it.youTubeVideoId == link.videoId || it.liveVideoId == link.videoId }
-                    ?: queue.firstOrNull()
+                val track = rawQueue.firstOrNull { it.id == id || it.youTubeVideoId == link.videoId || it.liveVideoId == link.videoId }
+                    ?: rawQueue.firstOrNull()
                     ?: throw IllegalStateException(tr("видео не найдено"))
-                playFromLink(track, queue, openPlayer = openPlayer)
+                val tail = rawQueue.filterNot { it.id == track.id }
+                val filteredTail = if (tail.isNotEmpty()) {
+                    val session = createTrackRadioSession(WaveSource.YOUTUBE, track)
+                    session.mixer.mix(
+                        byService = mapOf(WaveSource.YOUTUBE to tail),
+                        targetCount = tail.size
+                    ).ifEmpty { tail }
+                } else {
+                    emptyList()
+                }
+                playFromLink(track, listOf(track) + filteredTail, openPlayer = openPlayer)
             }
             is SharedLink.YouTubeSet -> {
                 val set = ytMusic.setFromLink(link.browseId, link.playlistId)
@@ -3570,32 +3719,35 @@ class MusicViewModel(
 
     fun playSpotifyRadio(track: SoundCloudTrack) {
         if (track.spotifyId == null) return
-        yandexWaveJob?.cancel()
-        spotifyRadioJob?.cancel()
-        trackRadioJob?.cancel()
-        pendingRadioSeedId = track.id
+        val gen = beginAsyncRadioStart(seedTrackId = track.id)
         val token = ++trackRadioToken
         val job = viewModelScope.launch {
             try {
-                val session = TrackRadioSession(WaveSource.SPOTIFY, track)
-                session.mixer.markQueued(listOf(track))
+                val session = createTrackRadioSession(WaveSource.SPOTIFY, track)
                 val related = spotify.related(track).filterNot { it.id == track.id }
+                if (!sessionGate.isGenerationActive(gen)) return@launch
                 val batch = session.mixer.mix(
                     byService = mapOf(WaveSource.SPOTIFY to related),
                     targetCount = WAVE_MIN_START_TRACKS + 6
                 )
+                if (!sessionGate.isGenerationActive(gen)) return@launch
                 if (batch.isEmpty()) throw IllegalStateException(tr("радио ничего не предложило"))
                 session.rememberSeeds(batch)
+                persistRadioHeard(session.mixer)
                 Log.d("MusicViewModel", "Spotify radio from ${track.spotifyId}: ${batch.size} tracks")
-                playQueueFrom(track, listOf(track) + batch, trackRadioSession = session)
+                playQueueFrom(track, listOf(track) + batch, trackRadioSession = session, expectedGeneration = gen)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Toast.makeText(context, spotifyMessage(e), Toast.LENGTH_SHORT).show()
+                if (sessionGate.isGenerationActive(gen)) {
+                    Toast.makeText(context, spotifyMessage(e), Toast.LENGTH_SHORT).show()
+                }
             } finally {
+                sessionGate.clearAttachedSeed(gen)
                 if (trackRadioToken == token) pendingRadioSeedId = null
             }
         }
+        sessionGate.registerRadioJob(gen, job, seedTrackId = track.id)
         trackRadioJob = job
         spotifyRadioJob = job
     }
@@ -3603,33 +3755,37 @@ class MusicViewModel(
     /** Plays YouTube Music's endless radio from [track]: the track, then what it would play after it. */
     fun playYtRadio(track: SoundCloudTrack) {
         val videoId = track.youTubeVideoId ?: return
-        yandexWaveJob?.cancel()
-        spotifyRadioJob?.cancel()
-        trackRadioJob?.cancel()
-        pendingRadioSeedId = track.id
+        val gen = beginAsyncRadioStart(seedTrackId = track.id)
         val token = ++trackRadioToken
-        trackRadioJob = viewModelScope.launch {
+        val job = viewModelScope.launch {
             try {
-                val session = TrackRadioSession(WaveSource.YOUTUBE, track)
-                session.mixer.markQueued(listOf(track))
+                val session = createTrackRadioSession(WaveSource.YOUTUBE, track)
                 val radio = ytMusic.radio(videoId).filter { it.id != track.id && it.youTubeVideoId != null }
+                if (!sessionGate.isGenerationActive(gen)) return@launch
                 val batch = session.mixer.mix(
                     byService = mapOf(WaveSource.YOUTUBE to radio),
                     targetCount = WAVE_MIN_START_TRACKS + 6
                 )
+                if (!sessionGate.isGenerationActive(gen)) return@launch
                 if (batch.isEmpty()) throw IllegalStateException(tr("радио ничего не предложило"))
                 session.rememberSeeds(batch)
+                persistRadioHeard(session.mixer)
                 Log.d("MusicViewModel", "YouTube Music radio from $videoId: ${batch.size} tracks")
-                playQueueFrom(track, listOf(track) + batch, trackRadioSession = session)
+                playQueueFrom(track, listOf(track) + batch, trackRadioSession = session, expectedGeneration = gen)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e("MusicViewModel", "YouTube Music radio for $videoId failed", e)
-                android.widget.Toast.makeText(context, tr("Не удалось загрузить радио: %s", readableMessage(e)), android.widget.Toast.LENGTH_SHORT).show()
+                if (sessionGate.isGenerationActive(gen)) {
+                    Log.e("MusicViewModel", "YouTube Music radio for $videoId failed", e)
+                    android.widget.Toast.makeText(context, tr("Не удалось загрузить радио: %s", readableMessage(e)), android.widget.Toast.LENGTH_SHORT).show()
+                }
             } finally {
+                sessionGate.clearAttachedSeed(gen)
                 if (trackRadioToken == token) pendingRadioSeedId = null
             }
         }
+        sessionGate.registerRadioJob(gen, job, seedTrackId = track.id)
+        trackRadioJob = job
     }
 
     /** Plays SoundCloud's endless radio from [track]: related tracks (or uploader tracks as fallback), refilling as it plays. */
@@ -3640,42 +3796,55 @@ class MusicViewModel(
             Toast.makeText(context, tr("Укажите SoundCloud client_id в настройках"), Toast.LENGTH_LONG).show()
             return
         }
-        yandexWaveJob?.cancel()
-        spotifyRadioJob?.cancel()
-        trackRadioJob?.cancel()
-        pendingRadioSeedId = track.id
+        val gen = beginAsyncRadioStart(seedTrackId = track.id)
         val token = ++trackRadioToken
-        trackRadioJob = viewModelScope.launch {
+        val job = viewModelScope.launch {
             try {
-                val session = TrackRadioSession(WaveSource.SOUNDCLOUD, track)
-                session.mixer.markQueued(listOf(track))
+                val session = createTrackRadioSession(WaveSource.SOUNDCLOUD, track)
                 val related = fetchSoundCloudRelated(track, clientId).filterNot { it.id == track.id }
+                if (!sessionGate.isGenerationActive(gen)) return@launch
                 val batch = session.mixer.mix(
                     byService = mapOf(WaveSource.SOUNDCLOUD to related),
                     targetCount = WAVE_MIN_START_TRACKS + 6
                 )
+                if (!sessionGate.isGenerationActive(gen)) return@launch
                 if (batch.isEmpty()) throw IllegalStateException(tr("радио ничего не предложило"))
                 session.rememberSeeds(batch)
+                persistRadioHeard(session.mixer)
                 Log.d("MusicViewModel", "SoundCloud radio from ${track.id}: ${batch.size} tracks")
-                playQueueFrom(track, listOf(track) + batch, trackRadioSession = session, keepMiniPlayer = keepMiniPlayer)
+                playQueueFrom(track, listOf(track) + batch, trackRadioSession = session, keepMiniPlayer = keepMiniPlayer, expectedGeneration = gen)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e("MusicViewModel", "SoundCloud radio from ${track.id} failed", e)
-                handleSoundCloudApiError(e)
-                Toast.makeText(context, tr("Не удалось запустить радио: %s", readableMessage(e)), Toast.LENGTH_SHORT).show()
+                if (sessionGate.isGenerationActive(gen)) {
+                    Log.e("MusicViewModel", "SoundCloud radio from ${track.id} failed", e)
+                    handleSoundCloudApiError(e)
+                    Toast.makeText(context, tr("Не удалось запустить радио: %s", readableMessage(e)), Toast.LENGTH_SHORT).show()
+                }
             } finally {
+                sessionGate.clearAttachedSeed(gen)
                 if (trackRadioToken == token) pendingRadioSeedId = null
             }
         }
+        sessionGate.registerRadioJob(gen, job, seedTrackId = track.id)
+        trackRadioJob = job
     }
 
-    /** A like mirrored to YouTube Music, when it's connected. Failing is not worth bothering anyone. */
-    private fun rateOnYouTube(videoId: String, like: Boolean) {
+    /** A like mirrored to YouTube Music, queued automatically on offline/transient failure. */
+    private fun rateOnYouTube(videoId: String, like: Boolean, label: String = "", trackId: Long = 0L, silent: Boolean = false) {
         if (settingsRepository.ytMusicAuth() == null) return
+        val action = PendingAction(
+            coalesceKey = PendingAction.trackLikeKey(PendingActionService.YOUTUBE, videoId),
+            service = PendingActionService.YOUTUBE,
+            kind = if (like) PendingActionKind.TRACK_LIKE else PendingActionKind.TRACK_UNLIKE,
+            targetId = videoId,
+            label = label,
+            trackId = trackId,
+            silent = silent
+        )
         viewModelScope.launch {
-            runCatching { ytMusic.rate(videoId, like) }
-                .onFailure { Log.w("MusicViewModel", "YouTube Music rating of $videoId failed", it) }
+            val outcome = pendingActionQueue.executeOrEnqueue(action, ::executePendingAction)
+            if (outcome is ActionOutcome.TransientFailure) scheduleNextPendingRetry()
         }
     }
 
@@ -4390,10 +4559,36 @@ class MusicViewModel(
         _artistShelves.value = emptyList()
     }
 
+    /** Resolves an artist's pending-queue target triple `(service, targetId, extra)` for follow/unfollow. */
+    private fun artistFollowTarget(artist: SoundCloudUser, follow: Boolean): Triple<PendingActionService, String, String?>? {
+        val ref = artist.permalinkUrl.orEmpty()
+        return when {
+            ref.startsWith(SPOTIFY_ARTIST) -> Triple(PendingActionService.SPOTIFY, ref, null)
+            ref.startsWith(YT_ARTIST_REF) -> Triple(
+                PendingActionService.YOUTUBE,
+                ref.removePrefix(YT_ARTIST_REF),
+                if (follow) ytFollowParams.first else ytFollowParams.second
+            )
+            ref.startsWith("yandex:artist:") -> Triple(PendingActionService.YANDEX, ref.removePrefix("yandex:artist:"), null)
+            else -> artist.id?.takeIf { it != 0L }?.let { Triple(PendingActionService.SOUNDCLOUD, it.toString(), null) }
+        }
+    }
+
     /** Asks whether the account follows [artist] (SoundCloud, Yandex), for the button on its page. */
     private fun checkArtistFollow(artist: SoundCloudUser) {
         artistFollowJob?.cancel()
         artistFollowJob = viewModelScope.launch {
+            // Honor any offline-queued follow/unfollow intent first so reopening the page reflects optimistic state.
+            val target = artistFollowTarget(artist, follow = true)
+            val pending = target?.let { (svc, id, _) ->
+                pendingActionQueue.pendingForKey(PendingAction.artistFollowKey(svc, id))
+            }
+            if (pending != null) {
+                if (sameArtist(_currentArtist.value, artist)) {
+                    _artistFollow.value = ArtistFollow(pending.kind == PendingActionKind.ARTIST_FOLLOW)
+                }
+                return@launch
+            }
             val following = try {
                 isFollowing(artist)
             } catch (e: CancellationException) {
@@ -4442,56 +4637,56 @@ class MusicViewModel(
         val state = _artistFollow.value ?: return
         if (state.busy) return
         val follow = !state.following
-        // Shown at once; put back if the service refuses.
+        val target = artistFollowTarget(artist, follow) ?: return
+        val (actionService, targetId, extra) = target
+        val name = artist.username?.takeIf { it.isNotBlank() } ?: tr("исполнителя")
+        val action = PendingAction(
+            coalesceKey = PendingAction.artistFollowKey(actionService, targetId),
+            service = actionService,
+            kind = if (follow) PendingActionKind.ARTIST_FOLLOW else PendingActionKind.ARTIST_UNFOLLOW,
+            targetId = targetId,
+            label = name,
+            extra = extra
+        )
+        // Optimistic update: preserved on transient/offline queue, reverted on permanent service rejection.
         _artistFollow.value = ArtistFollow(follow, busy = true)
         viewModelScope.launch {
-            val sent = try {
-                sendFollow(artist, follow)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.e("MusicViewModel", "Follow of ${artist.permalinkUrl} failed", e)
-                false
+            val outcome = pendingActionQueue.executeOrEnqueue(action) { act ->
+                executePendingAction(act, askForCaptcha = true)
+            }
+            if (outcome is ActionOutcome.TransientFailure) {
+                scheduleNextPendingRetry()
             }
             if (!sameArtist(_currentArtist.value, artist)) return@launch
-            _artistFollow.value = ArtistFollow(if (sent) follow else !follow)
-            val name = artist.username?.takeIf { it.isNotBlank() } ?: tr("исполнителя")
-            Toast.makeText(
-                context,
-                when {
-                    sent && follow -> tr("Вы подписались на %s", name)
-                    sent -> tr("Вы отписались от %s", name)
-                    follow -> tr("Не удалось подписаться")
-                    else -> tr("Не удалось отписаться")
-                },
-                Toast.LENGTH_SHORT
-            ).show()
+            when (outcome) {
+                ActionOutcome.Success -> {
+                    _artistFollow.value = ArtistFollow(follow)
+                    Toast.makeText(
+                        context,
+                        if (follow) tr("Вы подписались на %s", name) else tr("Вы отписались от %s", name),
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                is ActionOutcome.TransientFailure -> {
+                    // Keep optimistic local state; PendingActionQueue emitted QueuedForNetwork notice.
+                    _artistFollow.value = ArtistFollow(follow)
+                }
+                is ActionOutcome.PermanentFailure -> {
+                    // Service explicitly rejected the action: revert optimistic state; notice already emitted.
+                    _artistFollow.value = ArtistFollow(!follow)
+                }
+            }
         }
     }
 
-    private suspend fun sendFollow(artist: SoundCloudUser, follow: Boolean): Boolean {
-        val ref = artist.permalinkUrl.orEmpty()
-        when {
-            ref.startsWith(SPOTIFY_ARTIST) -> {
-                if (spotifyAccount.value == null) return false
-                spotify.save(ref, follow)
-                return true
-            }
-            ref.startsWith(YT_ARTIST_REF) -> {
-                // As the page's own button: YouTube Music's, with where the subscription is from.
-                ytMusic.subscribe(ref.removePrefix(YT_ARTIST_REF), follow, if (follow) ytFollowParams.first else ytFollowParams.second)
-                return true
-            }
-            ref.startsWith("yandex:artist:") -> {
-                val uid = getYandexUid() ?: return false
-                val id = ref.removePrefix("yandex:artist:")
-                if (follow) yandexService.likeArtist(uid, id) else yandexService.unlikeArtist(uid, id)
-                return true
-            }
+    private suspend fun sendSoundCloudFollow(userId: String, follow: Boolean, askForCaptcha: Boolean): ActionOutcome {
+        if (settingsRepository.oauthTokenValue().isBlank() || settingsRepository.clientId.value.isBlank()) {
+            return ActionOutcome.PermanentFailure(
+                reason = tr("%s отклонил действие: требуется повторный вход", "SoundCloud"),
+                httpCode = 401,
+                isAuthIssue = true
+            )
         }
-        val userId = artist.id?.takeIf { it != 0L } ?: return false
-        // From a soundcloud.com page, as the website's own button: likes taught that SoundCloud's
-        // bot protection lets nothing else through from a VPN address.
         suspend fun send() = SoundCloudWebRequests.send(
             context = context,
             method = if (follow) "POST" else "DELETE",
@@ -4501,9 +4696,17 @@ class MusicViewModel(
             oauthToken = settingsRepository.oauthTokenValue()
         )
         var result = send()
-        if (result?.status == 401 && renewSoundCloudSession(settingsRepository.oauthTokenValue())) result = send()
-        result?.captchaUrl?.takeIf { !it.contains("t=bv") }?.let { _antiBotCaptchaUrl.value = it }
-        return result?.isSuccessful == true
+        if (result?.status == 401 && renewSoundCloudSession(settingsRepository.oauthTokenValue())) {
+            result = send()
+        }
+        val outcome = ActionErrorClassifier.classifySoundCloudWebResult(result, allowNotFoundAsSuccess = !follow)
+        if (outcome is ActionOutcome.PermanentFailure) {
+            if (askForCaptcha && outcome.captchaUrl != null && !outcome.captchaUrl.contains("t=bv")) {
+                _antiBotCaptchaUrl.value = outcome.captchaUrl
+            }
+            if (outcome.isAuthIssue) recoverFromAuthFailure()
+        }
+        return outcome
     }
 
     fun selectArtistPlaylist(playlist: SoundCloudPlaylist, forceRefresh: Boolean = false) {
@@ -4644,6 +4847,8 @@ class MusicViewModel(
             social.reloadChatInbox()
         }
         syncFavorites()
+        pendingActionQueue.resetBackoffForReconnect()
+        flushPendingActionQueue(forceAll = true)
         if (System.currentTimeMillis() - lastLikeBlockAt >= LIKE_RETRY_AFTER_BLOCK_MS) {
             flushPendingSoundCloudLikes()
         }
@@ -4692,34 +4897,324 @@ class MusicViewModel(
 
     private suspend fun unlikeOnApiAndLocal(track: SoundCloudTrack) {
         favoritesRepository.remove(track.id)
-        
-        val isYandex = track.urn?.startsWith("yandex:track:") == true
-        val youTubeId = track.youTubeVideoId
-        if (track.spotifyId != null) {
-            saveOnSpotify(track, false)
-        } else if (youTubeId != null) {
-            rateOnYouTube(youTubeId, like = false)
-        } else if (isYandex) {
-            val token = settingsRepository.yandexTokenValue()
-            val uid = getYandexUid()
-            if (token.isNotBlank() && uid != null) {
-                val yandexTrackId = track.urn!!.substringAfter("yandex:track:")
-                try {
-                    yandexService.unlikeTrack(uid, yandexTrackId)
-                } catch (e: Exception) {
-                    Log.e("MusicViewModel", "Failed to auto-unlike track on Yandex on download failure", e)
+        settingsRepository.setSoundCloudLikePending(track.id, false)
+        dispatchTrackLikeAction(track, like = false, silent = true)
+    }
+
+    /** Routes any track like/unlike across SoundCloud, Yandex, YouTube, or Spotify through [pendingActionQueue]. */
+    private fun dispatchTrackLikeAction(
+        track: SoundCloudTrack,
+        like: Boolean,
+        askForCaptcha: Boolean = false,
+        silent: Boolean = false
+    ) {
+        val label = track.title.orEmpty()
+        val youTubeId = track.youTubeVideoId ?: track.liveVideoId
+        val action: PendingAction = when {
+            youTubeId != null -> {
+                if (settingsRepository.ytMusicAuth() == null) return
+                PendingAction(
+                    coalesceKey = PendingAction.trackLikeKey(PendingActionService.YOUTUBE, youTubeId),
+                    service = PendingActionService.YOUTUBE,
+                    kind = if (like) PendingActionKind.TRACK_LIKE else PendingActionKind.TRACK_UNLIKE,
+                    targetId = youTubeId,
+                    label = label,
+                    trackId = track.id,
+                    silent = silent
+                )
+            }
+            track.spotifyId != null -> {
+                if (spotifyAccount.value == null) return
+                val ref = track.urn ?: return
+                PendingAction(
+                    coalesceKey = PendingAction.trackLikeKey(PendingActionService.SPOTIFY, ref),
+                    service = PendingActionService.SPOTIFY,
+                    kind = if (like) PendingActionKind.TRACK_LIKE else PendingActionKind.TRACK_UNLIKE,
+                    targetId = ref,
+                    label = label,
+                    trackId = track.id,
+                    silent = silent
+                )
+            }
+            track.urn?.startsWith("yandex:track:") == true -> {
+                if (settingsRepository.yandexTokenValue().isBlank()) return
+                val yandexTrackId = track.urn.substringAfter("yandex:track:")
+                PendingAction(
+                    coalesceKey = PendingAction.trackLikeKey(PendingActionService.YANDEX, yandexTrackId),
+                    service = PendingActionService.YANDEX,
+                    kind = if (like) PendingActionKind.TRACK_LIKE else PendingActionKind.TRACK_UNLIKE,
+                    targetId = yandexTrackId,
+                    label = label,
+                    trackId = track.id,
+                    silent = silent
+                )
+            }
+            isSoundCloudTrack(track) -> {
+                if (settingsRepository.userIdValue().isBlank() || settingsRepository.oauthTokenValue().isBlank()) return
+                PendingAction(
+                    coalesceKey = PendingAction.trackLikeKey(PendingActionService.SOUNDCLOUD, track.id.toString()),
+                    service = PendingActionService.SOUNDCLOUD,
+                    kind = if (like) PendingActionKind.TRACK_LIKE else PendingActionKind.TRACK_UNLIKE,
+                    targetId = track.id.toString(),
+                    label = label,
+                    trackId = track.id,
+                    silent = silent
+                )
+            }
+            else -> return
+        }
+
+        viewModelScope.launch {
+            val outcome = pendingActionQueue.executeOrEnqueue(action) { act ->
+                executePendingAction(act, askForCaptcha = askForCaptcha)
+            }
+            when (outcome) {
+                ActionOutcome.Success -> {
+                    if (action.service == PendingActionService.SOUNDCLOUD && like) {
+                        flushPendingSoundCloudLikes()
+                    }
+                }
+                is ActionOutcome.TransientFailure -> scheduleNextPendingRetry()
+                is ActionOutcome.PermanentFailure -> Unit
+            }
+        }
+    }
+
+    /** Executes one [PendingAction] against its remote service and returns strict [ActionOutcome]. */
+    private suspend fun executePendingAction(
+        action: PendingAction,
+        askForCaptcha: Boolean = false
+    ): ActionOutcome {
+        val allowNotFound = action.kind == PendingActionKind.TRACK_UNLIKE ||
+            action.kind == PendingActionKind.ARTIST_UNFOLLOW
+        return try {
+            when (action.service) {
+                PendingActionService.SOUNDCLOUD -> when (action.kind) {
+                    PendingActionKind.TRACK_LIKE -> {
+                        val id = action.targetId.toLongOrNull()
+                            ?: return ActionOutcome.PermanentFailure(tr("%s отклонил действие", "SoundCloud"))
+                        likeOnSoundCloudOutcome(id, askForCaptcha = askForCaptcha)
+                    }
+                    PendingActionKind.TRACK_UNLIKE -> {
+                        val userIdValue = settingsRepository.userIdValue()
+                        val trackId = action.targetId.toLongOrNull()
+                        if (userIdValue.isBlank() || settingsRepository.oauthTokenValue().isBlank() || trackId == null) {
+                            return ActionOutcome.PermanentFailure(
+                                reason = tr("%s отклонил действие: требуется повторный вход", "SoundCloud"),
+                                httpCode = 401,
+                                isAuthIssue = true
+                            )
+                        }
+                        val response = service.unlikeTrack(userIdValue, trackId, settingsRepository.clientId.value)
+                        val body = if (!response.isSuccessful) runCatching { response.errorBody()?.string() }.getOrNull() else null
+                        val outcome = ActionErrorClassifier.classifyHttpStatus(
+                            status = response.code(),
+                            body = body,
+                            service = PendingActionService.SOUNDCLOUD,
+                            allowNotFoundAsSuccess = true
+                        )
+                        if (outcome is ActionOutcome.PermanentFailure && (outcome.httpCode == 401 || outcome.httpCode == 403)) {
+                            recoverFromAuthFailure()
+                        }
+                        outcome
+                    }
+                    PendingActionKind.ARTIST_FOLLOW -> sendSoundCloudFollow(action.targetId, follow = true, askForCaptcha = askForCaptcha)
+                    PendingActionKind.ARTIST_UNFOLLOW -> sendSoundCloudFollow(action.targetId, follow = false, askForCaptcha = askForCaptcha)
+                    else -> ActionOutcome.Success
+                }
+                PendingActionService.YANDEX -> {
+                    val token = settingsRepository.yandexTokenValue()
+                    if (token.isBlank()) {
+                        return ActionOutcome.PermanentFailure(
+                            reason = tr("%s отклонил действие: требуется повторный вход", tr("Яндекс Музыка")),
+                            httpCode = 401,
+                            isAuthIssue = true
+                        )
+                    }
+                    when (action.kind) {
+                        PendingActionKind.TRACK_LIKE -> {
+                            val uid = requireYandexUidForAction()
+                            yandexService.likeTrack(uid, action.targetId)
+                            ActionOutcome.Success
+                        }
+                        PendingActionKind.TRACK_UNLIKE -> {
+                            val uid = requireYandexUidForAction()
+                            yandexService.unlikeTrack(uid, action.targetId)
+                            ActionOutcome.Success
+                        }
+                        PendingActionKind.ARTIST_FOLLOW -> {
+                            val uid = requireYandexUidForAction()
+                            yandexService.likeArtist(uid, action.targetId)
+                            ActionOutcome.Success
+                        }
+                        PendingActionKind.ARTIST_UNFOLLOW -> {
+                            val uid = requireYandexUidForAction()
+                            yandexService.unlikeArtist(uid, action.targetId)
+                            ActionOutcome.Success
+                        }
+                        PendingActionKind.TRACK_DISLIKE -> {
+                            val uid = requireYandexUidForAction()
+                            yandexService.dislikeTrack(uid, action.targetId)
+                            ActionOutcome.Success
+                        }
+                        PendingActionKind.RADIO_FEEDBACK -> {
+                            val parts = action.extra.orEmpty().split('|')
+                            val sessionId = parts.getOrNull(0).orEmpty()
+                            val batchId = parts.getOrNull(1)?.takeIf { it.isNotBlank() }
+                            val eventType = parts.getOrNull(2).orEmpty()
+                            val playedSec = parts.getOrNull(3)?.toDoubleOrNull()
+                            val timestamp = parts.getOrNull(4)?.takeIf { it.isNotBlank() } ?: rotorNow()
+                            if (sessionId.isBlank() || eventType.isBlank()) {
+                                return ActionOutcome.PermanentFailure(tr("%s отклонил действие", tr("Яндекс Музыка")))
+                            }
+                            yandexService.rotorSessionFeedback(
+                                sessionId,
+                                YandexRotorFeedback(
+                                    event = YandexRotorEvent(
+                                        type = eventType,
+                                        timestamp = timestamp,
+                                        trackId = action.targetId.takeIf { it.isNotBlank() },
+                                        totalPlayedSeconds = playedSec
+                                    ),
+                                    batchId = batchId
+                                )
+                            )
+                            ActionOutcome.Success
+                        }
+                    }
+                }
+                PendingActionService.YOUTUBE -> {
+                    if (settingsRepository.ytMusicAuth() == null) {
+                        return ActionOutcome.PermanentFailure(
+                            reason = tr("%s отклонил действие: требуется повторный вход", "YouTube Music"),
+                            httpCode = 401,
+                            isAuthIssue = true
+                        )
+                    }
+                    when (action.kind) {
+                        PendingActionKind.TRACK_LIKE -> {
+                            ytMusic.rate(action.targetId, like = true)
+                            ActionOutcome.Success
+                        }
+                        PendingActionKind.TRACK_UNLIKE -> {
+                            ytMusic.rate(action.targetId, like = false)
+                            ActionOutcome.Success
+                        }
+                        PendingActionKind.ARTIST_FOLLOW -> {
+                            ytMusic.subscribe(action.targetId, subscribe = true, params = action.extra)
+                            ActionOutcome.Success
+                        }
+                        PendingActionKind.ARTIST_UNFOLLOW -> {
+                            ytMusic.subscribe(action.targetId, subscribe = false, params = action.extra)
+                            ActionOutcome.Success
+                        }
+                        PendingActionKind.TRACK_DISLIKE -> {
+                            ytMusic.dislike(action.targetId)
+                            ActionOutcome.Success
+                        }
+                        else -> ActionOutcome.Success
+                    }
+                }
+                PendingActionService.SPOTIFY -> {
+                    if (spotifyAccount.value == null) {
+                        return ActionOutcome.PermanentFailure(
+                            reason = tr("%s отклонил действие: требуется повторный вход", "Spotify"),
+                            httpCode = 401,
+                            isAuthIssue = true
+                        )
+                    }
+                    when (action.kind) {
+                        PendingActionKind.TRACK_LIKE -> {
+                            spotify.save(action.targetId, true)
+                            loadSpotifyHome()
+                            ActionOutcome.Success
+                        }
+                        PendingActionKind.TRACK_UNLIKE -> {
+                            spotify.save(action.targetId, false)
+                            loadSpotifyHome()
+                            ActionOutcome.Success
+                        }
+                        PendingActionKind.ARTIST_FOLLOW -> {
+                            spotify.save(action.targetId, true)
+                            ActionOutcome.Success
+                        }
+                        PendingActionKind.ARTIST_UNFOLLOW -> {
+                            spotify.save(action.targetId, false)
+                            ActionOutcome.Success
+                        }
+                        else -> ActionOutcome.Success
+                    }
+                }
+                PendingActionService.SUPABASE -> {
+                    syncFavorites()
+                    ActionOutcome.Success
                 }
             }
-        } else {
-            settingsRepository.setSoundCloudLikePending(track.id, false)
-            val userIdValue = settingsRepository.userIdValue()
-            if (userIdValue.isNotBlank() && settingsRepository.oauthTokenValue().isNotBlank()) {
-                try {
-                    service.unlikeTrack(userIdValue, track.id, settingsRepository.clientId.value)
-                } catch (e: Exception) {
-                    Log.e("MusicViewModel", "Failed to auto-unlike track on SoundCloud on download failure", e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            ActionErrorClassifier.classifyThrowable(
+                error = e,
+                service = action.service,
+                allowNotFoundAsSuccess = allowNotFound
+            )
+        }
+    }
+
+    /**
+     * Fetches Yandex UID while letting network/HTTP exceptions propagate so [ActionErrorClassifier]
+     * properly distinguishes offline errors (queued) from 401 auth rejections (not retried).
+     */
+    private suspend fun requireYandexUidForAction(): Long {
+        val storedUid = settingsRepository.yandexUid.value
+        if (storedUid != 0L) return storedUid
+        val response = yandexService.getAccountStatus()
+        val uid = response.result?.account?.uid
+            ?: throw IllegalStateException("Yandex account UID missing")
+        settingsRepository.saveYandexUid(uid)
+        return uid
+    }
+
+    private fun flushPendingActionQueue(forceAll: Boolean = false) {
+        if (pendingActionQueue.snapshot().isEmpty()) return
+        if (pendingQueueFlushJob?.isActive == true && !forceAll) return
+        val previousJob = pendingQueueFlushJob
+        pendingQueueFlushJob = viewModelScope.launch {
+            if (forceAll) previousJob?.join()
+            val report = pendingActionQueue.flush(
+                forceAll = forceAll,
+                onPermanentRejection = { action, _ ->
+                    // If a previously queued artist follow/unfollow was later rejected by the
+                    // service on reconnect, reconcile the button if that artist is still open.
+                    if (action.kind == PendingActionKind.ARTIST_FOLLOW || action.kind == PendingActionKind.ARTIST_UNFOLLOW) {
+                        val current = _currentArtist.value
+                        val currentTarget = current?.let { artistFollowTarget(it, follow = true) }
+                        if (currentTarget != null &&
+                            currentTarget.first == action.service &&
+                            currentTarget.second == action.targetId
+                        ) {
+                            _artistFollow.value = ArtistFollow(action.kind == PendingActionKind.ARTIST_UNFOLLOW)
+                        }
+                    }
                 }
+            ) { act ->
+                executePendingAction(act, askForCaptcha = false)
             }
+            if (report.remaining > 0 && report.nextRetryAtMs != null) {
+                scheduleNextPendingRetry(report.nextRetryAtMs)
+            }
+        }
+    }
+
+    private fun scheduleNextPendingRetry(nextAtMs: Long? = null) {
+        pendingQueueRetryTimerJob?.cancel()
+        val targetAt = nextAtMs
+            ?: pendingActionQueue.snapshot().minOfOrNull { it.nextAttemptAtMs }
+            ?: return
+        val waitMs = (targetAt - System.currentTimeMillis()).coerceIn(2_000L, PendingActionQueue.MAX_BACKOFF_MS)
+        pendingQueueRetryTimerJob = viewModelScope.launch {
+            delay(waitMs)
+            flushPendingActionQueue(forceAll = false)
         }
     }
 
@@ -4777,82 +5272,33 @@ class MusicViewModel(
                 }
                 favoritesRepository.remove(track.id)
                 settingsRepository.setSoundCloudLikePending(track.id, false)
-                val userIdValue = settingsRepository.userIdValue()
-                val youTubeId = track.youTubeVideoId ?: track.liveVideoId
-                if (youTubeId != null) {
-                    rateOnYouTube(youTubeId, like = false)
-                } else if (track.spotifyId != null) {
-                    saveOnSpotify(track, false)
-                } else if (track.urn?.startsWith("yandex:track:") == true) {
-                    val token = settingsRepository.yandexTokenValue()
-                    val uid = getYandexUid()
-                    if (token.isNotBlank() && uid != null) {
-                        val yandexTrackId = track.urn.substringAfter("yandex:track:")
-                        try {
-                            yandexService.unlikeTrack(uid, yandexTrackId)
-                        } catch (e: Exception) {
-                            Log.e("MusicViewModel", "Failed to unlike track on Yandex", e)
-                        }
-                    }
-                } else if (userIdValue.isNotBlank() && settingsRepository.oauthTokenValue().isNotBlank()) {
-                    try {
-                        val response = service.unlikeTrack(
-                            userIdValue,
-                            track.id,
-                            settingsRepository.clientId.value
-                        )
-                        if (!response.isSuccessful) {
-                            Log.e("MusicViewModel", "Unlike rejected by SoundCloud: ${response.code()}")
-                            if (response.code() == 401 || response.code() == 403) {
-                                recoverFromAuthFailure()
-                            }
-                        }
-                    } catch (e: Exception) {
-                        Log.e("MusicViewModel", "Failed to unlike track on SoundCloud", e)
-                    }
+                if (isSoundCloudTrack(track)) {
+                    val uid = settingsRepository.userIdValue()
+                    if (uid.isNotBlank()) offlineMusicStore.recordSoundCloudLikeChange(uid, track, liked = false)
                 }
+                dispatchTrackLikeAction(track, like = false)
                 return@launch
             }
 
             val fromServiceLikes = isOpenedFromServiceLikes(track)
             favoritesRepository.add(track, streamUrl = null)
+            if (isSoundCloudTrack(track)) {
+                val uid = settingsRepository.userIdValue()
+                if (uid.isNotBlank()) offlineMusicStore.recordSoundCloudLikeChange(uid, track, liked = true)
+            }
             // A broadcast is kept in favourites to come back to, and liked on YouTube; there is
             // nothing to download.
             track.liveVideoId?.let { liveId ->
-                rateOnYouTube(liveId, like = true)
+                rateOnYouTube(liveId, like = true, label = track.title.orEmpty(), trackId = track.id)
                 return@launch
             }
             favoritesRepository.updateDownloadState(track.id, DownloadState.DOWNLOADING)
 
-            val isYandex = track.urn?.startsWith("yandex:track:") == true
-            val youTubeId = track.youTubeVideoId
             if (track.spotifyId != null) {
                 // Deferred until performDownload confirms playable audio so unavailable Spotify
                 // tracks never pollute Spotify Likes and never need a destructive unlike.
-            } else if (youTubeId != null) {
-                if (!fromServiceLikes) rateOnYouTube(youTubeId, like = true)
-            } else if (isYandex) {
-                if (!fromServiceLikes) {
-                    val token = settingsRepository.yandexTokenValue()
-                    val uid = getYandexUid()
-                    if (token.isNotBlank() && uid != null) {
-                        val yandexTrackId = track.urn!!.substringAfter("yandex:track:")
-                        try {
-                            yandexService.likeTrack(uid, yandexTrackId)
-                        } catch (e: Exception) {
-                            Log.e("MusicViewModel", "Failed to like track on Yandex", e)
-                        }
-                    }
-                }
-            } else {
-                // Goes through a soundcloud.com page that may take seconds to load; the download
-                // doesn't wait for it.
-                viewModelScope.launch {
-                    if (likeOnSoundCloud(track.id, askForCaptcha = true)) {
-                        // The network lets likes through again; send whatever was held back.
-                        flushPendingSoundCloudLikes()
-                    }
-                }
+            } else if (!fromServiceLikes) {
+                dispatchTrackLikeAction(track, like = true, askForCaptcha = true)
             }
 
             downloadQueue.trySend(DownloadRequest(track, isRedownload = false, fromServiceLikes = fromServiceLikes))
@@ -4861,31 +5307,25 @@ class MusicViewModel(
 
     private fun saveOnSpotify(track: SoundCloudTrack, saved: Boolean) {
         if (spotifyAccount.value == null) return
-        val ref = track.urn ?: return
-        viewModelScope.launch {
-            try {
-                spotify.save(ref, saved)
-                loadSpotifyHome()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Toast.makeText(context, spotifyMessage(e), Toast.LENGTH_SHORT).show()
-            }
-        }
+        dispatchTrackLikeAction(track, like = saved)
     }
 
     /**
-     * Likes [trackId] on SoundCloud. A like that doesn't go through is kept and sent again later
-     * (see [flushPendingSoundCloudLikes]), so a track liked from a blocked network still ends up
-     * liked on the account.
-     *
-     * @param askForCaptcha show the captcha when the bot protection asks for one. Only for a like
-     *   the listener just made; a background retry shouldn't pop one up out of nowhere.
-     * @return whether SoundCloud accepted it.
+     * Likes [trackId] on SoundCloud and returns a strict [ActionOutcome]:
+     * - Transient/network failure (unreachable, status 0, 408/429/5xx) -> [ActionOutcome.TransientFailure]
+     *   (queued in [pendingActionQueue], never conflated with anti-bot rejection).
+     * - DataDome captcha/ban or 400/401/403/404/422 -> [ActionOutcome.PermanentFailure]
+     *   (never loops as a network retry; solvable captcha still prompts user when [askForCaptcha]).
      */
-    private suspend fun likeOnSoundCloud(trackId: Long, askForCaptcha: Boolean): Boolean {
+    private suspend fun likeOnSoundCloudOutcome(trackId: Long, askForCaptcha: Boolean): ActionOutcome {
         val userIdValue = settingsRepository.userIdValue()
-        if (userIdValue.isBlank() || settingsRepository.oauthTokenValue().isBlank()) return false
+        if (userIdValue.isBlank() || settingsRepository.oauthTokenValue().isBlank()) {
+            return ActionOutcome.PermanentFailure(
+                reason = tr("%s отклонил действие: требуется повторный вход", "SoundCloud"),
+                httpCode = 401,
+                isAuthIssue = true
+            )
+        }
 
         // Sent from a soundcloud.com page, as the website's like button sends it: from a VPN
         // address SoundCloud's bot protection refuses likes from anything but a browser.
@@ -4904,37 +5344,38 @@ class MusicViewModel(
             result = send()
         }
 
-        if (result?.isSuccessful == true) {
-            settingsRepository.setSoundCloudLikePending(trackId, false)
-            return true
-        }
-        settingsRepository.setSoundCloudLikePending(trackId, true)
-
-        val captchaUrl = result?.captchaUrl
-        when {
-            result == null -> Log.w("MusicViewModel", "Like of $trackId not sent: soundcloud.com unreachable")
-
-            captchaUrl != null -> {
-                // Not an auth problem: renewing the session can't help, and would end in asking
-                // the listener to sign in again for nothing.
-                lastLikeBlockAt = System.currentTimeMillis()
-                Log.w("MusicViewModel", "Like of $trackId blocked by SoundCloud's bot protection: $captchaUrl")
-                // `t=bv` is an outright ban, which no captcha lifts.
-                if (askForCaptcha && !captchaUrl.contains("t=bv")) {
-                    _antiBotCaptchaUrl.value = captchaUrl
-                } else if (askForCaptcha) {
-                    Toast.makeText(
-                        context,
-                        tr("SoundCloud блокирует лайки с этого адреса. Смените сервер VPN — лайк отправится позже."),
-                        Toast.LENGTH_LONG
-                    ).show()
+        val outcome = ActionErrorClassifier.classifySoundCloudWebResult(result)
+        when (outcome) {
+            ActionOutcome.Success -> {
+                settingsRepository.setSoundCloudLikePending(trackId, false)
+            }
+            is ActionOutcome.TransientFailure -> {
+                Log.w("MusicViewModel", "Like of $trackId deferred (transient): ${outcome.reason}")
+            }
+            is ActionOutcome.PermanentFailure -> {
+                val captchaUrl = outcome.captchaUrl
+                if (captchaUrl != null) {
+                    lastLikeBlockAt = System.currentTimeMillis()
+                    Log.w("MusicViewModel", "Like of $trackId blocked by SoundCloud's bot protection: $captchaUrl")
+                    if (!captchaUrl.contains("t=bv")) {
+                        // Remember solely for immediate resend once the listener solves the captcha.
+                        settingsRepository.setSoundCloudLikePending(trackId, true)
+                        if (askForCaptcha) _antiBotCaptchaUrl.value = captchaUrl
+                    } else {
+                        settingsRepository.setSoundCloudLikePending(trackId, false)
+                    }
+                } else {
+                    settingsRepository.setSoundCloudLikePending(trackId, false)
+                    if (outcome.isAuthIssue) recoverFromAuthFailure()
+                    Log.e("MusicViewModel", "Like of $trackId rejected by SoundCloud: ${result?.status} ${result?.body?.take(200)}")
                 }
             }
-
-            else -> Log.e("MusicViewModel", "Like of $trackId rejected by SoundCloud: ${result.status} ${result.body.take(200)}")
         }
-        return false
+        return outcome
     }
+
+    private suspend fun likeOnSoundCloud(trackId: Long, askForCaptcha: Boolean): Boolean =
+        likeOnSoundCloudOutcome(trackId, askForCaptcha) is ActionOutcome.Success
 
     /**
      * Sends the likes that didn't go through earlier, stopping at the first one that fails.
@@ -5067,6 +5508,9 @@ class MusicViewModel(
         SoundCloudWebRequests.acceptCaptchaCookie(cookie)
         _antiBotCaptchaUrl.value = null
         lastLikeBlockAt = 0L
+        if ((actionQueueNotice.value as? ActionQueueNotice.RejectedByService)?.isAntiBot == true) {
+            pendingActionQueue.dismissNotice()
+        }
         flushPendingSoundCloudLikes(askForCaptcha = true)
     }
 
@@ -5088,13 +5532,16 @@ class MusicViewModel(
             _errorMessage.value = tr("У этого любимого трека пока нет сохранённого потока.")
             return
         }
+        stopPendingWaveAndRadio()
         playMixJob?.cancel()
         playbackStartJob?.cancel()
         ++playbackStartToken
         _isLoading.value = false
 
-        val downloadedQueue = favoritesRepository.favorites.value
-            .filter { it.downloadState == DownloadState.DOWNLOADED && it.streamUrl != null }
+        val downloadedQueue = offlineMusicStore.applyDownloadedOrder(
+            favoritesRepository.favorites.value
+                .filter { it.downloadState == DownloadState.DOWNLOADED && it.streamUrl != null }
+        )
         if (downloadedQueue.isEmpty()) return
 
         val mappedTracks = downloadedQueue.map { it.toSoundCloudTrack() }
@@ -5149,11 +5596,13 @@ class MusicViewModel(
     fun livePositionMs(): Long = musicPlayer.livePositionMs()
 
     fun skipNext() {
+        cancelPendingWaveStartOnly()
         if (together.relay("next")) return
         musicPlayer.skipNext()
     }
 
     fun skipPrevious() {
+        cancelPendingWaveStartOnly()
         if (together.relay("prev")) return
         musicPlayer.skipPrevious()
     }
@@ -5162,6 +5611,7 @@ class MusicViewModel(
     fun hasNeighbourTrack(next: Boolean): Boolean = together.isGuest || musicPlayer.hasNeighbourTrack(next)
 
     fun skipToNeighbourTrack(next: Boolean) {
+        cancelPendingWaveStartOnly()
         if (together.relay(if (next) "next" else "prev")) return
         musicPlayer.skipToNeighbourTrack(next)
     }
@@ -5333,6 +5783,7 @@ class MusicViewModel(
                 favoritesRepository.updateDownloadState(track.id, DownloadState.NONE)
                 favoritesRepository.updateStreamUrl(track.id, "")
                 favoritesRepository.updateLocalArtwork(track.id, null)
+                offlineMusicStore.removeFromDownloadedOrder(track.id)
             } catch (e: Exception) {
                 _errorMessage.value = tr("Не удалось удалить локальную копию трека.")
             }
@@ -5395,6 +5846,8 @@ class MusicViewModel(
             settingsRepository.resetOauthToken()
             settingsRepository.resetUserId()
             soundCloudPlaylistsJob?.cancel()
+            soundCloudLikesJob?.cancel()
+            offlineMusicStore.clearSoundCloudLikesCache()
             _tracks.value = emptyList()
             _mixSection.value = null
             _stationSection.value = null
@@ -5406,6 +5859,8 @@ class MusicViewModel(
 
     override fun onCleared() {
         super.onCleared()
+        pendingQueueRetryTimerJob?.cancel()
+        pendingQueueFlushJob?.cancel()
         runCatching { context.getSystemService(android.net.ConnectivityManager::class.java)?.unregisterNetworkCallback(networkBack) }
         favoritesRepository.listener = null
         favoritesLive?.close()
@@ -5429,11 +5884,38 @@ class MusicViewModel(
     // there or on its way is left. Lazy: it is registered from init, above where it is declared.
     private val networkBack by lazy {
         object : android.net.ConnectivityManager.NetworkCallback() {
+            @Volatile
+            private var hadValidatedInternet = false
+
             override fun onAvailable(network: android.net.Network) {
+                hadValidatedInternet = true
                 YouTubeStreams.resetFastPathCooldown()
                 com.example.myapplication.data.RangedDownload.clearFailedHosts()
                 networkChanges.update { it + 1 }
-                viewModelScope.launch { reloadMissingHome() }
+                pendingActionQueue.resetBackoffForReconnect()
+                viewModelScope.launch {
+                    reloadMissingHome()
+                    flushPendingActionQueue(forceAll = true)
+                    syncFavorites()
+                }
+            }
+
+            override fun onLost(network: android.net.Network) {
+                hadValidatedInternet = false
+            }
+
+            override fun onCapabilitiesChanged(
+                network: android.net.Network,
+                networkCapabilities: android.net.NetworkCapabilities
+            ) {
+                val validated = networkCapabilities.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    networkCapabilities.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                val recovered = validated && !hadValidatedInternet
+                hadValidatedInternet = validated
+                if (recovered && pendingActionQueue.snapshot().isNotEmpty()) {
+                    pendingActionQueue.resetBackoffForReconnect()
+                    viewModelScope.launch { flushPendingActionQueue(forceAll = true) }
+                }
             }
         }
     }
@@ -5461,10 +5943,10 @@ class MusicViewModel(
         if (settingsRepository.yandexTokenValue().isNotBlank() && !_yandexPlaylistsLoading.value && _yandexPlaylists.value.isEmpty()) {
             loadYandexPlaylists()
         }
-        // If My Wave / Yandex radio ran dry while offline, top it up once the network is back.
-        if (yandexRadio != null) {
+        // If any active wave or radio ran dry while offline, top it up once the network is back.
+        if (isAnyRadioActive) {
             val idx = _activeQueue.value.indexOfFirst { it.id == musicPlayer.currentTrackId.value }
-            if (idx >= 0) refillYandexRadio(idx)
+            if (idx >= 0) refillActiveRadio(idx)
         }
     }
 
@@ -5577,6 +6059,48 @@ class MusicViewModel(
         playlistsRepository.createPlaylist(name)
     }
 
+    fun createPlaylistWithTracks(name: String, tracks: List<SoundCloudTrack>) {
+        val created = playlistsRepository.createPlaylist(name)
+        if (tracks.isNotEmpty()) {
+            val favTracks = tracks.map { favoritesRepository.get(it.id) ?: it.toFavoriteTrack() }
+            playlistsRepository.addTracksToPlaylist(created.id, favTracks)
+        }
+    }
+
+    fun renamePlaylist(playlistId: String, newName: String) {
+        playlistsRepository.renamePlaylist(playlistId, newName)
+    }
+
+    fun reorderPlaylistTracks(
+        playlistId: String,
+        selectedTrackIds: Set<Long>,
+        targetIndex: Int,
+        anchorIndex: Int? = null
+    ) {
+        playlistsRepository.moveTrackGroup(
+            playlistId = playlistId,
+            selectedTrackIds = selectedTrackIds,
+            targetIndex = targetIndex,
+            anchorIndex = anchorIndex
+        )
+    }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    fun reorderDownloadedTracks(
+        selectedTrackIds: Set<Long>,
+        targetIndex: Int,
+        anchorIndex: Int? = null
+    ) {
+        val current = downloadedTracks.value
+        if (current.size < 2) return
+        offlineMusicStore.moveDownloadedTrackGroup(
+            currentTracks = current,
+            selectedTrackIds = selectedTrackIds,
+            targetIndex = targetIndex,
+            anchorIndex = anchorIndex
+        )
+    }
+
     fun deletePlaylist(playlistId: String) {
         playlistsRepository.get(playlistId)?.let { playlist ->
             releaseDownloads(playlistId, playlist.tracks)
@@ -5588,11 +6112,27 @@ class MusicViewModel(
     }
 
     fun addTrackToPlaylist(playlistId: String, track: SoundCloudTrack) {
-        playlistsRepository.addTrackToPlaylist(playlistId, track.toFavoriteTrack())
+        val fav = favoritesRepository.get(track.id) ?: track.toFavoriteTrack()
+        val result = playlistsRepository.addTrackToPlaylist(playlistId, fav)
+        if (result.convertedAlbumToPlaylist) {
+            Toast.makeText(context, tr("Сохранено как обычный плейлист"), Toast.LENGTH_SHORT).show()
+        }
     }
 
     fun addFavoriteTrackToPlaylist(playlistId: String, track: FavoriteTrack) {
-        playlistsRepository.addTrackToPlaylist(playlistId, track)
+        val result = playlistsRepository.addTrackToPlaylist(playlistId, track)
+        if (result.convertedAlbumToPlaylist) {
+            Toast.makeText(context, tr("Сохранено как обычный плейлист"), Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun addTracksToPlaylist(playlistId: String, tracks: List<SoundCloudTrack>) {
+        if (tracks.isEmpty()) return
+        val favTracks = tracks.map { favoritesRepository.get(it.id) ?: it.toFavoriteTrack() }
+        val result = playlistsRepository.addTracksToPlaylist(playlistId, favTracks)
+        if (result.convertedAlbumToPlaylist) {
+            Toast.makeText(context, tr("Сохранено как обычный плейлист"), Toast.LENGTH_SHORT).show()
+        }
     }
 
     fun removeTrackFromPlaylist(playlistId: String, trackId: Long) {
@@ -6539,8 +7079,10 @@ class MusicViewModel(
         radio: YandexRadio? = null,
         trackRadioSession: TrackRadioSession? = null,
         multiWaveSession: MultiWaveSession? = null,
-        keepMiniPlayer: Boolean = false
+        keepMiniPlayer: Boolean = false,
+        expectedGeneration: Long? = null
     ) {
+        if (expectedGeneration != null && !sessionGate.isGenerationActive(expectedGeneration)) return
         val startingRadio = radio != null || trackRadioSession != null || multiWaveSession != null
         if (musicPlayer.currentTrackId.value != track.id) {
             playQueuedTrackInternal(
@@ -6549,13 +7091,16 @@ class MusicViewModel(
                 keepMiniPlayer = keepMiniPlayer,
                 radio = radio,
                 trackRadioSession = trackRadioSession,
-                multiWaveSession = multiWaveSession
+                multiWaveSession = multiWaveSession,
+                expectedGeneration = expectedGeneration
             )
             return
         }
         viewModelScope.launch {
+            if (expectedGeneration != null && !sessionGate.isGenerationActive(expectedGeneration)) return@launch
             var keptIndex = -1
             val kept = queueMutex.withLock {
+                if (expectedGeneration != null && !sessionGate.isGenerationActive(expectedGeneration)) return@withLock false
                 val stubs = queue.map { t -> t.toQueueTrack(localStreamUrl(t.id) ?: resolvedUrls[t.id] ?: placeholderStreamUrl(t)) }
                 val index = queue.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
                 if (musicPlayer.reorderQueueKeepingCurrent(stubs, index)) {
@@ -6570,6 +7115,7 @@ class MusicViewModel(
                     false
                 }
             }
+            if (expectedGeneration != null && !sessionGate.isGenerationActive(expectedGeneration)) return@launch
             if (kept) {
                 if (startingRadio && keptIndex >= 0) refillActiveRadio(keptIndex)
             } else {
@@ -6578,7 +7124,8 @@ class MusicViewModel(
                     customQueue = queue,
                     radio = radio,
                     trackRadioSession = trackRadioSession,
-                    multiWaveSession = multiWaveSession
+                    multiWaveSession = multiWaveSession,
+                    expectedGeneration = expectedGeneration
                 )
             }
         }
@@ -6619,7 +7166,8 @@ class MusicViewModel(
         keepMiniPlayer: Boolean = false,
         radio: YandexRadio? = null,
         trackRadioSession: TrackRadioSession? = null,
-        multiWaveSession: MultiWaveSession? = null
+        multiWaveSession: MultiWaveSession? = null,
+        expectedGeneration: Long? = null
     ) {
         if (together.isGuest) {
             if (fromQueueManager) {
@@ -6629,15 +7177,26 @@ class MusicViewModel(
             }
             return
         }
+        val startingRadio = radio != null || trackRadioSession != null || multiWaveSession != null
+        if (expectedGeneration != null && !sessionGate.isGenerationActive(expectedGeneration)) return
+        // Stop-cock: any manual playback cancels pending wave/radio loads synchronously BEFORE
+        // any early return or async resolve, so slow internet wave responses can never hijack playback.
+        if (!startingRadio) {
+            if (fromQueueManager) {
+                cancelPendingWaveStartOnly()
+            } else {
+                stopPendingWaveAndRadio()
+            }
+        }
         // Picked inside the active queue: jump directly where it stands without rebuilding the
         // timeline, dropping prefetched streams, reloading Cast, or losing a radio/wave tail.
         if (fromQueueManager && musicPlayer.playQueuedItem(track.id)) return
-        val startingRadio = radio != null || trackRadioSession != null || multiWaveSession != null
         playMixJob?.cancel()
         playbackStartJob?.cancel()
         val token = ++playbackStartToken
         _isLoading.value = false
         playbackStartJob = viewModelScope.launch {
+            if (expectedGeneration != null && !sessionGate.isGenerationActive(expectedGeneration)) return@launch
             _errorMessage.value = null
             val isYandexTrack = track.urn?.startsWith("yandex:track:") == true
             // Without a list of its own, a track plays among the search results of its service.
@@ -6709,7 +7268,10 @@ class MusicViewModel(
                 } else ""
 
                 ensureActive()
+                if (expectedGeneration != null && !sessionGate.isGenerationActive(expectedGeneration)) return@launch
+                var committed = false
                 queueMutex.withLock {
+                    if (expectedGeneration != null && !sessionGate.isGenerationActive(expectedGeneration)) return@withLock
                     if (!isFromQueueManager) {
                         originalQueue = playableTracks
                         pinnedQueueIds.clear()
@@ -6725,7 +7287,10 @@ class MusicViewModel(
                     if (startTrack != null && preResolvedUrl.isNotEmpty()) {
                         resolvedUrls[startTrack.id] = preResolvedUrl
                     }
+                    committed = true
                 }
+                if (!committed) return@launch
+                if (expectedGeneration != null && !sessionGate.isGenerationActive(expectedGeneration)) return@launch
 
                 val stubs = queueToPlay.map { t ->
                     val localUrl = localStreamUrl(t.id)
@@ -7375,9 +7940,10 @@ class MusicViewModel(
         var sessionId: String,
         val seeds: List<String>,
         val wave: Boolean = false,
-        // What was heard before this radio (the wave's earlier sessions): never given again while
-        // fresh tracks exist, and told to Rotor as heard.
-        heardBefore: List<String> = emptyList()
+        // What was heard before this radio (ListeningHistory + PlayLog + earlier wave/radio heard):
+        // never given again while fresh tracks exist, and told to Rotor as heard.
+        heardBefore: List<String> = emptyList(),
+        val crossFilter: CrossServiceRadioFilter = CrossServiceRadioFilter()
     ) {
         val batchOf = HashMap<Long, String>()
         val filter = YandexRotorFilter(heardBefore, RADIO_QUEUE_SENT)
@@ -7392,14 +7958,14 @@ class MusicViewModel(
 
     /**
      * Endless track radio for SoundCloud, Spotify or YouTube Music: keeps a rotating pool of
-     * seeds (preferring tracks finished or liked in this radio), deduplicates across refills,
-     * and suppresses disliked artists for the rest of the session.
+     * seeds (preferring tracks finished or liked in this radio), deduplicates against
+     * ListeningHistory/PlayLog and across refills, and suppresses disliked artists.
      */
     private class TrackRadioSession(
         val source: WaveSource,
-        seedTrack: SoundCloudTrack
+        seedTrack: SoundCloudTrack,
+        val mixer: MultiServiceWaveMixer
     ) {
-        val mixer = MultiServiceWaveMixer()
         val seedPool = ArrayDeque<SoundCloudTrack>().apply { add(seedTrack) }
         var tailId: Long? = null
         var refilling = false
@@ -7458,11 +8024,129 @@ class MusicViewModel(
         val waveSources: List<WaveSource> = emptyList()
     )
 
+    private val sessionGate = PlaybackSessionGate()
     private var yandexWaveJob: Job? = null
     private var yandexWaveToken = 0L
     private var trackRadioJob: Job? = null
     private var trackRadioToken = 0L
     private var pendingRadioSeedId: Long? = null
+
+    /**
+     * Stop-cock for manual playback starts: synchronously cancels any in-flight wave, radio,
+     * refill, or auto-continue job, bumps the monotonic generation counter, and clears loading UI
+     * so slow-internet wave/radio responses can never overwrite the user's chosen track.
+     */
+    private fun stopPendingWaveAndRadio(keepAttachedSeedId: Long? = null): Long {
+        val gen = sessionGate.beginManualPlayback(keepAttachedRadioForSeedId = keepAttachedSeedId)
+        yandexWaveJob?.cancel()
+        yandexWaveJob = null
+        ++yandexWaveToken
+        if (keepAttachedSeedId == null || !sessionGate.isAttachedSeed(keepAttachedSeedId)) {
+            trackRadioJob?.cancel()
+            trackRadioJob = null
+            spotifyRadioJob?.cancel()
+            spotifyRadioJob = null
+            pendingRadioSeedId = null
+            ++trackRadioToken
+        }
+        continuing?.cancel()
+        continuing = null
+        _yandexWaveStarting.value = false
+        _waveRefilling.value = false
+        return gen
+    }
+
+    /** Cancels only pending (still-loading) wave/radio starts without killing an already-active radio. */
+    private fun cancelPendingWaveStartOnly() {
+        val before = sessionGate.currentGeneration
+        val after = sessionGate.cancelPendingAsyncStart()
+        if (after != before || _yandexWaveStarting.value || yandexWaveJob?.isActive == true) {
+            yandexWaveJob?.cancel()
+            yandexWaveJob = null
+            ++yandexWaveToken
+            trackRadioJob?.cancel()
+            trackRadioJob = null
+            spotifyRadioJob?.cancel()
+            spotifyRadioJob = null
+            pendingRadioSeedId = null
+            ++trackRadioToken
+            _yandexWaveStarting.value = false
+        }
+    }
+
+    /** Starts a fresh async wave or radio generation, cancelling any earlier async wave/radio job. */
+    private fun beginAsyncRadioStart(seedTrackId: Long? = null): Long {
+        val gen = sessionGate.beginAsyncRadioStart(seedTrackId = seedTrackId)
+        yandexWaveJob?.cancel()
+        yandexWaveJob = null
+        trackRadioJob?.cancel()
+        trackRadioJob = null
+        spotifyRadioJob?.cancel()
+        spotifyRadioJob = null
+        continuing?.cancel()
+        continuing = null
+        pendingRadioSeedId = seedTrackId
+        if (seedTrackId != null) _yandexWaveStarting.value = false
+        return gen
+    }
+
+    /** Loads cross-service already-listened history (ListeningHistory + PlayLog + persisted wave/radio memory). */
+    private suspend fun loadRadioHistorySnapshot(): RadioHistorySnapshot {
+        val hist = listeningHistory.awaitTracks()
+        val playEntries = withContext(Dispatchers.IO) {
+            runCatching { PlayLog.read(context) }.getOrDefault(emptyList())
+        }.takeLast(1500).map { Triple(it.id, it.title, it.artist) }
+        return buildRadioHistorySnapshot(
+            listeningHistory = hist,
+            playLogEntries = playEntries,
+            yandexWaveHeard = settingsRepository.yandexWaveHeard(),
+            multiWaveHeardIds = settingsRepository.multiWaveHeardIds(),
+            multiWaveHeardFingerprints = settingsRepository.multiWaveHeardFingerprints(),
+            isrcLookup = { track -> track.spotifyId?.let { SpotifyMetaStore.get(context, it)?.isrc } }
+        )
+    }
+
+    private fun crossFilterFrom(snapshot: RadioHistorySnapshot): CrossServiceRadioFilter =
+        CrossServiceRadioFilter(
+            initialHistoryIds = snapshot.heardIds,
+            initialHistoryFingerprints = snapshot.heardFingerprints,
+            initialRecentIds = snapshot.recentIds,
+            initialRecentFingerprints = snapshot.recentFingerprints
+        )
+
+    private suspend fun createTrackRadioSession(
+        source: WaveSource,
+        seedTrack: SoundCloudTrack,
+        extraQueued: List<SoundCloudTrack> = emptyList()
+    ): TrackRadioSession {
+        val snapshot = loadRadioHistorySnapshot()
+        val tasteProfile = loadWaveTasteProfile()
+        val mixer = MultiServiceWaveMixer(
+            initialSeenIds = snapshot.heardIds,
+            initialSeenFingerprints = snapshot.heardFingerprints,
+            initialTasteProfile = tasteProfile,
+            initialSeenIsrcs = snapshot.heardIsrcs,
+            initialRecentIds = snapshot.recentIds,
+            initialRecentFingerprints = snapshot.recentFingerprints,
+            isrcResolver = { track -> track.spotifyId?.let { SpotifyMetaStore.get(context, it)?.isrc } }
+        )
+        mixer.markQueued(listOf(seedTrack) + extraQueued)
+        return TrackRadioSession(source, seedTrack, mixer)
+    }
+
+    private fun persistRadioHeard(mixer: MultiServiceWaveMixer) {
+        settingsRepository.setMultiWaveHeardIds(mixer.seenIdsSnapshot())
+        settingsRepository.setMultiWaveHeardFingerprints(mixer.seenFingerprintsSnapshot())
+    }
+
+    private fun persistYandexHeardTracks(tracks: List<SoundCloudTrack>) {
+        if (tracks.isEmpty()) return
+        val ids = tracks.mapNotNull { it.urn?.takeIf { u -> u.startsWith("yandex:track:") }?.removePrefix("yandex:track:") }
+        if (ids.isEmpty()) return
+        val fresh = ids.map { it.substringBefore(':') }.toSet()
+        val kept = settingsRepository.yandexWaveHeard().filterNot { it.substringBefore(':') in fresh }
+        settingsRepository.setYandexWaveHeard((kept + ids).takeLast(WAVE_HEARD_KEPT))
+    }
 
     private var yandexRadio: YandexRadio? = null
     private var trackRadio: TrackRadioSession? = null
@@ -7535,6 +8219,7 @@ class MusicViewModel(
         }
         if (isAnyRadioActive) return
         val newTail = restored.lastOrNull()?.id ?: return
+        val historySnapshot = loadRadioHistorySnapshot()
         when (snapshot.kind) {
             ActiveRadioKind.YANDEX_WAVE, ActiveRadioKind.YANDEX_TRACK -> {
                 val isWave = snapshot.kind == ActiveRadioKind.YANDEX_WAVE
@@ -7543,13 +8228,19 @@ class MusicViewModel(
                 }
                 val sessionId = snapshot.yandexSessionId ?: settingsRepository.yandexWaveSession().orEmpty()
                 if (seeds.isEmpty()) return
-                val heardBefore = if (isWave) settingsRepository.yandexWaveHeard() else emptyList()
-                val radio = YandexRadio(sessionId, seeds, wave = isWave, heardBefore = heardBefore).apply {
+                val radio = YandexRadio(
+                    sessionId = sessionId,
+                    seeds = seeds,
+                    wave = isWave,
+                    heardBefore = historySnapshot.yandexHeardIds,
+                    crossFilter = crossFilterFrom(historySnapshot)
+                ).apply {
                     restored.forEach { t ->
                         t.urn?.takeIf { it.startsWith("yandex:track:") }
                             ?.removePrefix("yandex:track:")
                             ?.let(filter::markGiven)
                     }
+                    crossFilter.markSessionGiven(restored)
                     tailId = newTail
                 }
                 yandexRadio = radio
@@ -7558,7 +8249,7 @@ class MusicViewModel(
                 val sources = snapshot.waveSources.ifEmpty { effectiveWaveSources() }
                 if (sources.isEmpty()) return
                 val tasteProfile = loadWaveTasteProfile()
-                val mixer = createMultiWaveMixer(snapshot.wavePicks[WaveTuning.MODE], tasteProfile).apply { markQueued(restored) }
+                val mixer = createMultiWaveMixer(snapshot.wavePicks[WaveTuning.MODE], tasteProfile, historySnapshot).apply { markQueued(restored) }
                 val session = MultiWaveSession(
                     picks = snapshot.wavePicks,
                     sources = sources,
@@ -7568,12 +8259,19 @@ class MusicViewModel(
                     val ySession = snapshot.yandexSessionId
                     if (!ySession.isNullOrBlank()) {
                         val ySeeds = snapshot.yandexSeeds.ifEmpty { listOf(YANDEX_WAVE_SEED) + snapshot.wavePicks.values }
-                        yandex = YandexRadio(ySession, ySeeds, wave = true, heardBefore = settingsRepository.yandexWaveHeard()).apply {
+                        yandex = YandexRadio(
+                            sessionId = ySession,
+                            seeds = ySeeds,
+                            wave = true,
+                            heardBefore = historySnapshot.yandexHeardIds,
+                            crossFilter = crossFilterFrom(historySnapshot)
+                        ).apply {
                             restored.forEach { t ->
                                 t.urn?.takeIf { it.startsWith("yandex:track:") }
                                     ?.removePrefix("yandex:track:")
                                     ?.let(filter::markGiven)
                             }
+                            crossFilter.markSessionGiven(restored)
                         }
                     }
                     tailId = newTail
@@ -7587,8 +8285,7 @@ class MusicViewModel(
                     else -> WaveSource.YOUTUBE
                 }
                 val seed = restored.firstOrNull() ?: return
-                val session = TrackRadioSession(source, seed).apply {
-                    mixer.markQueued(restored)
+                val session = createTrackRadioSession(source, seed, extraQueued = restored.drop(1)).apply {
                     rememberSeeds(restored)
                     tailId = newTail
                 }
@@ -7631,11 +8328,22 @@ class MusicViewModel(
     }
 
     private fun clearYandexRadio(keepSeedId: Long? = null) {
+        sessionGate.cancelRefillAndContinue()
         continuing?.cancel()
-        if (keepSeedId == null || pendingRadioSeedId != keepSeedId) {
+        continuing = null
+        val keepAttached = keepSeedId != null && (pendingRadioSeedId == keepSeedId || sessionGate.isAttachedSeed(keepSeedId))
+        if (!keepAttached) {
+            yandexWaveJob?.cancel()
+            yandexWaveJob = null
+            ++yandexWaveToken
             trackRadioJob?.cancel()
+            trackRadioJob = null
             spotifyRadioJob?.cancel()
+            spotifyRadioJob = null
             pendingRadioSeedId = null
+            ++trackRadioToken
+            sessionGate.cancelPendingAsyncStart()
+            _yandexWaveStarting.value = false
         }
         yandexRadio = null
         trackRadio = null
@@ -7745,39 +8453,61 @@ class MusicViewModel(
         val urn = track.urn?.takeIf { it.startsWith("yandex:track:") } ?: return
         val trackId = urn.removePrefix("yandex:track:")
         val seed = "track:" + trackId.substringBefore(':')
-        yandexWaveJob?.cancel()
-        spotifyRadioJob?.cancel()
-        trackRadioJob?.cancel()
-        pendingRadioSeedId = track.id
+        val gen = beginAsyncRadioStart(seedTrackId = track.id)
         val token = ++trackRadioToken
-        trackRadioJob = viewModelScope.launch {
+        val job = viewModelScope.launch {
             try {
-                // The seed goes in as heard: it plays first, and the radio shouldn't offer it again.
+                val historySnapshot = loadRadioHistorySnapshot()
+                if (!sessionGate.isGenerationActive(gen)) return@launch
+                val heardBefore = historySnapshot.yandexHeardIds
+                val sentQueue = (heardBefore.filterNot { it.substringBefore(':') == trackId.substringBefore(':') } + trackId)
+                    .takeLast(RADIO_QUEUE_SENT)
+                // Both the seed and already-listened history go to Rotor so listened tracks don't repeat.
                 val session = yandexService.rotorSessionNew(
-                    YandexRotorSessionRequest(seeds = listOf(seed), queue = listOf(trackId))
+                    YandexRotorSessionRequest(seeds = listOf(seed), queue = sentQueue)
                 ).result
+                if (!sessionGate.isGenerationActive(gen)) return@launch
                 val sessionId = session?.radioSessionId ?: throw IllegalStateException(tr("радио не запустилось"))
-                val radio = YandexRadio(sessionId, listOf(seed)).apply { filter.markGiven(trackId) }
+                val radio = YandexRadio(
+                    sessionId = sessionId,
+                    seeds = listOf(seed),
+                    wave = false,
+                    heardBefore = heardBefore,
+                    crossFilter = crossFilterFrom(historySnapshot)
+                ).apply {
+                    filter.markGiven(trackId)
+                    crossFilter.markSessionGiven(listOf(track))
+                }
                 val (rawBatch, firstBatchId) = fetchYandexRadioBatch(
                     radio = radio,
                     targetCount = WAVE_MIN_START_TRACKS,
                     initialAnswer = session,
-                    sessionAlreadyFresh = true
+                    sessionAlreadyFresh = true,
+                    generation = gen
                 )
+                if (!sessionGate.isGenerationActive(gen)) return@launch
                 val batch = rawBatch.filterNot { it.id == track.id }
                 if (batch.isEmpty()) throw IllegalStateException(tr("радио ничего не предложило"))
-                Log.d("MusicViewModel", "Yandex radio from $seed: session ${radio.sessionId}, ${batch.size} tracks")
-                playQueueFrom(track, listOf(track) + batch, radio = radio, keepMiniPlayer = keepMiniPlayer)
-                sendRadioFeedback(radio, YandexRotorEvent(type = "radioStarted", timestamp = rotorNow()), firstBatchId ?: session.batchId)
+                persistYandexHeardTracks(batch)
+                Log.d("MusicViewModel", "Yandex radio from $seed: session ${radio.sessionId}, ${batch.size} tracks (${heardBefore.size} heard filtered)")
+                playQueueFrom(track, listOf(track) + batch, radio = radio, keepMiniPlayer = keepMiniPlayer, expectedGeneration = gen)
+                if (sessionGate.isGenerationActive(gen)) {
+                    sendRadioFeedback(radio, YandexRotorEvent(type = "radioStarted", timestamp = rotorNow()), firstBatchId ?: session.batchId)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e("MusicViewModel", "Yandex radio from $seed failed", e)
-                android.widget.Toast.makeText(context, tr("Не удалось запустить радио: %s", yandexErrorMessage(e)), android.widget.Toast.LENGTH_SHORT).show()
+                if (sessionGate.isGenerationActive(gen)) {
+                    Log.e("MusicViewModel", "Yandex radio from $seed failed", e)
+                    android.widget.Toast.makeText(context, tr("Не удалось запустить радио: %s", yandexErrorMessage(e)), android.widget.Toast.LENGTH_SHORT).show()
+                }
             } finally {
+                sessionGate.clearAttachedSeed(gen)
                 if (trackRadioToken == token) pendingRadioSeedId = null
             }
         }
+        sessionGate.registerRadioJob(gen, job, seedTrackId = track.id)
+        trackRadioJob = job
     }
 
     /**
@@ -7840,25 +8570,34 @@ class MusicViewModel(
                     batch
                 )
             }
-            viewModelScope.launch {
-                try {
-                    val uid = getYandexUid() ?: return@launch
-                    yandexService.dislikeTrack(uid, yandexId)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.w("MusicViewModel", "Yandex dislike failed", e)
+            if (settingsRepository.yandexTokenValue().isNotBlank()) {
+                val action = PendingAction(
+                    coalesceKey = PendingAction.trackDislikeKey(PendingActionService.YANDEX, yandexId),
+                    service = PendingActionService.YANDEX,
+                    kind = PendingActionKind.TRACK_DISLIKE,
+                    targetId = yandexId,
+                    label = track.title.orEmpty(),
+                    trackId = track.id
+                )
+                viewModelScope.launch {
+                    val outcome = pendingActionQueue.executeOrEnqueue(action, ::executePendingAction)
+                    if (outcome is ActionOutcome.TransientFailure) scheduleNextPendingRetry()
                 }
             }
         }
         val videoId = track.youTubeVideoId
         if (videoId != null && settingsRepository.ytMusicAuth() != null) {
+            val action = PendingAction(
+                coalesceKey = PendingAction.trackDislikeKey(PendingActionService.YOUTUBE, videoId),
+                service = PendingActionService.YOUTUBE,
+                kind = PendingActionKind.TRACK_DISLIKE,
+                targetId = videoId,
+                label = track.title.orEmpty(),
+                trackId = track.id
+            )
             viewModelScope.launch {
-                runCatching { ytMusic.dislike(videoId) }
-                    .onFailure {
-                        if (it is CancellationException) throw it
-                        Log.w("MusicViewModel", "YouTube Music dislike of $videoId failed", it)
-                    }
+                val outcome = pendingActionQueue.executeOrEnqueue(action, ::executePendingAction)
+                if (outcome is ActionOutcome.TransientFailure) scheduleNextPendingRetry()
             }
         }
         val sessionMixer = multiWave?.mixer ?: trackRadio?.mixer
@@ -7938,6 +8677,7 @@ class MusicViewModel(
             android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show()
             return
         }
+        if (_yandexWaveStarting.value) return
         if (_yandexWaveOn.value && (yandexRadio != null || multiWave != null)) {
             if (!musicPlayer.isPlaying.value) musicPlayer.togglePlayPause()
         } else {
@@ -7945,8 +8685,12 @@ class MusicViewModel(
         }
     }
 
-    /** "Моя волна": played, or paused and played on where it is when it is the one playing. */
+    /** "Моя волна": played, cancelled if still starting, or paused/resumed when already active. */
     fun toggleYandexWave() {
+        if (_yandexWaveStarting.value) {
+            cancelPendingWaveStartOnly()
+            return
+        }
         if (_yandexWaveOn.value && (yandexRadio != null || multiWave != null)) {
             musicPlayer.togglePlayPause()
         } else {
@@ -7991,14 +8735,16 @@ class MusicViewModel(
 
     private fun playYandexWaveDirect(usePicks: Boolean = true) {
         val seeds = if (usePicks) listOf(YANDEX_WAVE_SEED) + _yandexWavePicks.value.values else listOf(YANDEX_WAVE_SEED)
-        yandexWaveJob?.cancel()
+        val gen = beginAsyncRadioStart()
         _yandexWaveStarting.value = true
         val token = ++yandexWaveToken
-        yandexWaveJob = viewModelScope.launch {
+        val job = viewModelScope.launch {
             try {
-                // Everything the wave has given before is heard: told to Rotor, and kept out here
-                // while fresh tracks exist.
-                val heard = settingsRepository.yandexWaveHeard()
+                // Everything listened to before (ListeningHistory + PlayLog + wave memory) is heard:
+                // told to Rotor, and kept out here while fresh tracks exist.
+                val historySnapshot = loadRadioHistorySnapshot()
+                if (!sessionGate.isGenerationActive(gen)) return@launch
+                val heard = historySnapshot.yandexHeardIds
                 val sent = heard.takeLast(RADIO_QUEUE_SENT)
                 // The last session goes on, as the Yandex app's wave does; a new one if Rotor has
                 // let it go.
@@ -8009,6 +8755,7 @@ class MusicViewModel(
                         .getOrNull()
                         ?.takeUnless { it.unknownSession == true || it.terminated == true || it.sequence.isNullOrEmpty() }
                 }
+                if (!sessionGate.isGenerationActive(gen)) return@launch
                 val resumed = answer != null
                 if (answer == null) {
                     answer = try {
@@ -8023,32 +8770,48 @@ class MusicViewModel(
                     }
                     sessionId = answer?.radioSessionId
                 }
+                if (!sessionGate.isGenerationActive(gen)) return@launch
                 val session = answer ?: throw IllegalStateException(tr("волна не запустилась"))
                 val id = sessionId ?: throw IllegalStateException(tr("волна не запустилась"))
-                settingsRepository.setYandexWaveSession(id)
-                val radio = YandexRadio(id, seeds, wave = true, heardBefore = heard)
+                val radio = YandexRadio(
+                    sessionId = id,
+                    seeds = seeds,
+                    wave = true,
+                    heardBefore = heard,
+                    crossFilter = crossFilterFrom(historySnapshot)
+                )
                 val (batch, firstBatchId) = fetchYandexRadioBatch(
                     radio = radio,
                     targetCount = WAVE_MIN_START_TRACKS,
                     initialAnswer = session,
-                    sessionAlreadyFresh = !resumed
+                    sessionAlreadyFresh = !resumed,
+                    generation = gen
                 )
+                if (!sessionGate.isGenerationActive(gen)) return@launch
                 if (batch.isEmpty()) throw IllegalStateException(tr("волна ничего нового не предложила"))
+                settingsRepository.setYandexWaveSession(radio.sessionId)
+                persistYandexHeardTracks(batch)
                 Log.d(
                     "MusicViewModel",
                     "Yandex wave: session ${radio.sessionId} (${if (resumed) "resumed" else "new"}), ${batch.size} tracks, ${heard.size} heard before"
                 )
-                playQueuedTrackInternal(batch.first(), batch, radio = radio)
-                sendRadioFeedback(radio, YandexRotorEvent(type = "radioStarted", timestamp = rotorNow()), firstBatchId ?: session.batchId)
+                playQueuedTrackInternal(batch.first(), batch, radio = radio, expectedGeneration = gen)
+                if (sessionGate.isGenerationActive(gen)) {
+                    sendRadioFeedback(radio, YandexRotorEvent(type = "radioStarted", timestamp = rotorNow()), firstBatchId ?: session.batchId)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e("MusicViewModel", "Yandex wave $seeds failed", e)
-                android.widget.Toast.makeText(context, tr("Не удалось запустить волну: %s", yandexErrorMessage(e)), android.widget.Toast.LENGTH_LONG).show()
+                if (sessionGate.isGenerationActive(gen)) {
+                    Log.e("MusicViewModel", "Yandex wave $seeds failed", e)
+                    android.widget.Toast.makeText(context, tr("Не удалось запустить волну: %s", yandexErrorMessage(e)), android.widget.Toast.LENGTH_LONG).show()
+                }
             } finally {
-                if (yandexWaveToken == token) _yandexWaveStarting.value = false
+                if (yandexWaveToken == token && sessionGate.isGenerationActive(gen)) _yandexWaveStarting.value = false
             }
         }
+        sessionGate.registerWaveJob(gen, job)
+        yandexWaveJob = job
     }
 
     private suspend fun loadWaveTasteProfile(): WaveTasteProfile {
@@ -8058,24 +8821,25 @@ class MusicViewModel(
             WavePlaySample(id = p.id, artist = p.artist, atMs = p.at, playedMs = p.ms)
         }
         val favs = favoritesRepository.favorites.value.map { it.toSoundCloudTrack() }
-        val hist = history.value.take(100)
+        val hist = listeningHistory.awaitTracks().take(100)
         return buildWaveTasteProfile(plays = plays, favorites = favs, recentHistory = hist)
     }
 
     private fun createMultiWaveMixer(
         mode: String?,
-        tasteProfile: WaveTasteProfile = WaveTasteProfile.EMPTY
+        tasteProfile: WaveTasteProfile = WaveTasteProfile.EMPTY,
+        historySnapshot: RadioHistorySnapshot? = null
     ): MultiServiceWaveMixer {
-        val mixer = MultiServiceWaveMixer(
-            initialSeenIds = settingsRepository.multiWaveHeardIds(),
-            initialSeenFingerprints = settingsRepository.multiWaveHeardFingerprints(),
-            initialTasteProfile = tasteProfile
+        val isFavoriteMode = mode == "settingDiversity:favorite"
+        return MultiServiceWaveMixer(
+            initialSeenIds = if (!isFavoriteMode && historySnapshot != null) historySnapshot.heardIds else settingsRepository.multiWaveHeardIds(),
+            initialSeenFingerprints = if (!isFavoriteMode && historySnapshot != null) historySnapshot.heardFingerprints else settingsRepository.multiWaveHeardFingerprints(),
+            initialTasteProfile = tasteProfile,
+            initialSeenIsrcs = if (!isFavoriteMode && historySnapshot != null) historySnapshot.heardIsrcs else emptyList(),
+            initialRecentIds = if (!isFavoriteMode && historySnapshot != null) historySnapshot.recentIds else emptySet(),
+            initialRecentFingerprints = if (!isFavoriteMode && historySnapshot != null) historySnapshot.recentFingerprints else emptySet(),
+            isrcResolver = { track -> track.spotifyId?.let { SpotifyMetaStore.get(context, it)?.isrc } }
         )
-        if (mode != "settingDiversity:favorite") {
-            // Avoid immediately re-playing tracks the user just listened to before starting the wave.
-            mixer.markQueued(history.value.take(40))
-        }
-        return mixer
     }
 
     private fun persistMultiWaveHistory(mixer: MultiServiceWaveMixer) {
@@ -8131,56 +8895,70 @@ class MusicViewModel(
     }
 
     private fun playMultiServiceWave(sources: List<WaveSource>) {
-        yandexWaveJob?.cancel()
-        spotifyRadioJob?.cancel()
-        trackRadioJob?.cancel()
+        val gen = beginAsyncRadioStart()
         _yandexWaveStarting.value = true
         val picks = emptyMap<String, String>()
         val token = ++yandexWaveToken
-        yandexWaveJob = viewModelScope.launch {
+        val job = viewModelScope.launch {
             try {
+                val historySnapshot = loadRadioHistorySnapshot()
                 val tasteProfile = loadWaveTasteProfile()
+                if (!sessionGate.isGenerationActive(gen)) return@launch
                 val session = MultiWaveSession(
                     picks = picks,
                     sources = sources,
-                    mixer = createMultiWaveMixer(picks[WaveTuning.MODE], tasteProfile)
+                    mixer = createMultiWaveMixer(picks[WaveTuning.MODE], tasteProfile, historySnapshot)
                 )
                 // Pick one coherent PlayLog-weighted vibe anchor so every selected service converges.
                 session.mixer.pickTasteAnchor(userTastePool(session))?.let { anchor ->
                     session.mixer.setSessionAnchor(anchor, sources)
                 }
                 val target = maxOf(WAVE_MIN_START_TRACKS + 4, sources.size * 3)
-                val (batch, firstYandexBatchId) = fetchMultiServiceWaveBatch(session, targetCount = target)
+                val (batch, firstYandexBatchId) = fetchMultiServiceWaveBatch(
+                    session = session,
+                    targetCount = target,
+                    generation = gen,
+                    historySnapshot = historySnapshot
+                )
+                if (!sessionGate.isGenerationActive(gen)) return@launch
                 if (batch.isEmpty()) {
                     throw IllegalStateException(tr("Не удалось собрать волну из подключённых сервисов"))
                 }
+                persistMultiWaveHistory(session.mixer)
+                persistYandexHeardTracks(batch)
                 Log.d(
                     "MusicViewModel",
                     "Multi-service wave v2 (${sources.joinToString()}): ${batch.size} tracks"
                 )
-                playQueuedTrackInternal(batch.first(), batch, multiWaveSession = session)
+                playQueuedTrackInternal(batch.first(), batch, multiWaveSession = session, expectedGeneration = gen)
                 val yr = session.yandex
-                if (yr != null && firstYandexBatchId != null) {
+                if (yr != null && firstYandexBatchId != null && sessionGate.isGenerationActive(gen)) {
                     sendRadioFeedback(yr, YandexRotorEvent(type = "radioStarted", timestamp = rotorNow()), firstYandexBatchId)
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e("MusicViewModel", "Multi-service wave ($sources) failed", e)
-                Toast.makeText(
-                    context,
-                    tr("Не удалось запустить волну: %s", readableMessage(e)),
-                    Toast.LENGTH_LONG
-                ).show()
+                if (sessionGate.isGenerationActive(gen)) {
+                    Log.e("MusicViewModel", "Multi-service wave ($sources) failed", e)
+                    Toast.makeText(
+                        context,
+                        tr("Не удалось запустить волну: %s", readableMessage(e)),
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
             } finally {
-                if (yandexWaveToken == token) _yandexWaveStarting.value = false
+                if (yandexWaveToken == token && sessionGate.isGenerationActive(gen)) _yandexWaveStarting.value = false
             }
         }
+        sessionGate.registerWaveJob(gen, job)
+        yandexWaveJob = job
     }
 
     private suspend fun fetchMultiServiceWaveBatch(
         session: MultiWaveSession,
-        targetCount: Int
+        targetCount: Int,
+        generation: Long? = null,
+        historySnapshot: RadioHistorySnapshot? = null
     ): Pair<List<SoundCloudTrack>, String?> = coroutineScope {
         val mode = session.picks[WaveTuning.MODE]
         val perServiceTarget = maxOf(5, targetCount / session.sources.size.coerceAtLeast(1) + 3)
@@ -8192,7 +8970,7 @@ class MusicViewModel(
                     runCatching {
                         when (source) {
                             WaveSource.YANDEX -> {
-                                val (tracks, batchId) = fetchYandexWaveCandidates(session, perServiceTarget)
+                                val (tracks, batchId) = fetchYandexWaveCandidates(session, perServiceTarget, generation, historySnapshot)
                                 if (firstYandexBatchId == null && batchId != null) firstYandexBatchId = batchId
                                 tracks
                             }
@@ -8213,6 +8991,9 @@ class MusicViewModel(
             val list = deferred.await()
             if (list.isNotEmpty()) byService[source] = list
         }
+        if (generation != null && !sessionGate.isGenerationActive(generation)) {
+            return@coroutineScope emptyList<SoundCloudTrack>() to null
+        }
         val comfortFavorites = HashSet<Long>(favoritesRepository.favorites.value.size + 64).apply {
             favoritesRepository.favorites.value.mapTo(this) { it.id }
             session.scLikedCache?.mapTo(this) { it.id }
@@ -8225,7 +9006,6 @@ class MusicViewModel(
             comfortFavoriteIds = comfortFavorites
         )
         session.rememberSeeds(mixed)
-        persistMultiWaveHistory(session.mixer)
         Log.i(
             "MusicViewModel",
             "Multi-wave v2 batch raw={${byService.entries.joinToString { "${it.key}=${it.value.size}" }}} " +
@@ -8237,15 +9017,18 @@ class MusicViewModel(
 
     private suspend fun fetchYandexWaveCandidates(
         session: MultiWaveSession,
-        targetCount: Int
+        targetCount: Int,
+        generation: Long? = null,
+        historySnapshot: RadioHistorySnapshot? = null
     ): Pair<List<SoundCloudTrack>, String?> {
         if (settingsRepository.yandexTokenValue().isBlank()) return emptyList<SoundCloudTrack>() to null
         val existing = session.yandex
         if (existing != null) {
-            return fetchYandexRadioBatch(existing, targetCount = targetCount)
+            return fetchYandexRadioBatch(existing, targetCount = targetCount, generation = generation)
         }
         val seeds = listOf(YANDEX_WAVE_SEED) + session.picks.values
-        val heard = settingsRepository.yandexWaveHeard()
+        val snapshot = historySnapshot ?: loadRadioHistorySnapshot()
+        val heard = snapshot.yandexHeardIds
         val sent = heard.takeLast(RADIO_QUEUE_SENT)
         var sessionId = settingsRepository.yandexWaveSession()
         var answer = sessionId?.let { last ->
@@ -8266,16 +9049,24 @@ class MusicViewModel(
             }
             sessionId = answer?.radioSessionId
         }
+        if (generation != null && !sessionGate.isGenerationActive(generation)) return emptyList<SoundCloudTrack>() to null
         val rotorSession = answer ?: return emptyList<SoundCloudTrack>() to null
         val id = sessionId ?: return emptyList<SoundCloudTrack>() to null
         settingsRepository.setYandexWaveSession(id)
-        val radio = YandexRadio(id, seeds, wave = true, heardBefore = heard)
+        val radio = YandexRadio(
+            sessionId = id,
+            seeds = seeds,
+            wave = true,
+            heardBefore = heard,
+            crossFilter = crossFilterFrom(snapshot)
+        )
         session.yandex = radio
         return fetchYandexRadioBatch(
             radio = radio,
             targetCount = targetCount,
             initialAnswer = rotorSession,
-            sessionAlreadyFresh = !resumed
+            sessionAlreadyFresh = !resumed,
+            generation = generation
         )
     }
 
@@ -8524,24 +9315,28 @@ class MusicViewModel(
     }
 
     /**
-     * A batch's tracks accepted by [radio]'s filter, each tagged with [batchId]. The wave's tracks
-     * are kept as heard for future starts.
+     * A batch's tracks accepted by both [radio.crossFilter] (cross-service ListeningHistory +
+     * PlayLog fingerprints) and [radio.filter] (Yandex Rotor IDs), each tagged with [batchId].
      */
     private fun acceptRadioBatch(
         radio: YandexRadio,
         batchId: String?,
         sequence: List<YandexRotorItem>?,
-        allowHeardBefore: Boolean = false
+        allowHeardBefore: Boolean = false,
+        allowRecentHistory: Boolean = false
     ): List<SoundCloudTrack> {
-        val accepted = radio.filter.accept(sequence, allowHeardBefore = allowHeardBefore)
+        val eligible = sequence.orEmpty().filter { item ->
+            val yt = item.track?.takeIf { it.available != false } ?: return@filter false
+            radio.crossFilter.wouldAccept(
+                track = yt.toSoundCloudTrack(),
+                allowHeardBefore = allowHeardBefore,
+                allowRecentHistory = allowRecentHistory
+            )
+        }
+        val accepted = radio.filter.accept(eligible, allowHeardBefore = allowHeardBefore)
+        radio.crossFilter.markSessionGiven(accepted)
         if (batchId != null) {
             accepted.forEach { track -> radio.batchOf[track.id] = batchId }
-        }
-        if (radio.wave && accepted.isNotEmpty()) {
-            val ids = accepted.mapNotNull { it.urn?.removePrefix("yandex:track:") }
-            val fresh = ids.map { it.substringBefore(':') }.toSet()
-            val kept = settingsRepository.yandexWaveHeard().filterNot { it.substringBefore(':') in fresh }
-            settingsRepository.setYandexWaveHeard((kept + ids).takeLast(WAVE_HEARD_KEPT))
         }
         return accepted
     }
@@ -8565,16 +9360,17 @@ class MusicViewModel(
     }
 
     /**
-     * Collects up to [targetCount] playable tracks from Rotor, requesting additional batches and
-     * recreating a stale/empty session if needed. On narrow filters (e.g. "Любимое" or
-     * "Грустное + Популярное"), falls back to tracks from previous wave sessions (`heardBefore`)
-     * before ever letting the queue shrink to 0–1 tracks or stall.
+     * Collects up to [targetCount] fresh unheard playable tracks from Rotor, requesting additional
+     * batches and recreating stale sessions if needed. Falls back to older already-listened tracks
+     * ONLY when the entire candidate pool is exhausted ([collected.isEmpty()]), never silently
+     * mixing recently played tracks in alongside fresh recommendations.
      */
     private suspend fun fetchYandexRadioBatch(
         radio: YandexRadio,
         targetCount: Int,
         initialAnswer: YandexRotorSession? = null,
-        sessionAlreadyFresh: Boolean = false
+        sessionAlreadyFresh: Boolean = false,
+        generation: Long? = null
     ): Pair<List<SoundCloudTrack>, String?> {
         val collected = ArrayList<SoundCloudTrack>(targetCount + 4)
         var firstBatchId: String? = null
@@ -8601,6 +9397,9 @@ class MusicViewModel(
 
         var rounds = 0
         while (collected.size < targetCount && rounds < WAVE_FETCH_ROUNDS) {
+            if (generation != null && !sessionGate.isGenerationActive(generation)) {
+                return emptyList<SoundCloudTrack>() to null
+            }
             rounds++
             val stale = current != null && (current.unknownSession == true || current.terminated == true || current.sequence.isNullOrEmpty())
             val next = if (stale || (emptyStreak >= 1 && !recreated)) {
@@ -8629,9 +9428,11 @@ class MusicViewModel(
             if (added == 0) emptyStreak++ else emptyStreak = 0
         }
 
-        if (collected.size < targetCount && rawAnswers.isNotEmpty()) {
+        // Graceful fallback ONLY when 100% of candidate rounds yielded zero fresh unheard tracks.
+        if (collected.isEmpty() && rawAnswers.isNotEmpty()) {
+            // Tier 1: allow older history tracks, still protecting recently played & current session.
             for ((batchId, seq) in rawAnswers) {
-                val added = acceptRadioBatch(radio, batchId, seq, allowHeardBefore = true)
+                val added = acceptRadioBatch(radio, batchId, seq, allowHeardBefore = true, allowRecentHistory = false)
                 if (added.isNotEmpty()) {
                     if (firstBatchId == null) firstBatchId = batchId
                     collected += added
@@ -8640,9 +9441,22 @@ class MusicViewModel(
             }
         }
         if (collected.isEmpty() && rawAnswers.isNotEmpty()) {
-            radio.filter.relaxSessionHistory()
+            // Tier 2: allow any prior history, still never repeating tracks in this session.
             for ((batchId, seq) in rawAnswers) {
-                val added = acceptRadioBatch(radio, batchId, seq, allowHeardBefore = true)
+                val added = acceptRadioBatch(radio, batchId, seq, allowHeardBefore = true, allowRecentHistory = true)
+                if (added.isNotEmpty()) {
+                    if (firstBatchId == null) firstBatchId = batchId
+                    collected += added
+                    if (collected.size >= targetCount) break
+                }
+            }
+        }
+        if (collected.isEmpty() && rawAnswers.isNotEmpty()) {
+            // Tier 3: last-resort wrap after cycling an entire tiny pool, keeping last 10 blocked.
+            radio.filter.relaxSessionHistory()
+            radio.crossFilter.relaxSessionHistory()
+            for ((batchId, seq) in rawAnswers) {
+                val added = acceptRadioBatch(radio, batchId, seq, allowHeardBefore = true, allowRecentHistory = true)
                 if (added.isNotEmpty()) {
                     if (firstBatchId == null) firstBatchId = batchId
                     collected += added
@@ -8715,14 +9529,16 @@ class MusicViewModel(
             return
         }
         if (radio.refilling || (!force && queue.size - 1 - index >= RADIO_AHEAD)) return
+        val gen = sessionGate.currentGeneration
         radio.refilling = true
         _waveRefilling.value = true
-        viewModelScope.launch {
+        val job = viewModelScope.launch {
             try {
-                val (more, _) = fetchYandexRadioBatch(radio, targetCount = RADIO_AHEAD)
-                if (more.isEmpty() || yandexRadio !== radio) return@launch
+                val (more, _) = fetchYandexRadioBatch(radio, targetCount = RADIO_AHEAD, generation = gen)
+                if (more.isEmpty() || yandexRadio !== radio || !sessionGate.isGenerationActive(gen)) return@launch
+                persistYandexHeardTracks(more)
                 appendRadioTracks(
-                    isStillActive = { yandexRadio === radio },
+                    isStillActive = { yandexRadio === radio && sessionGate.isGenerationActive(gen) },
                     tailIdProvider = { radio.tailId },
                     more = more,
                     label = "Yandex radio"
@@ -8735,9 +9551,10 @@ class MusicViewModel(
                 Log.w("MusicViewModel", "Yandex radio couldn't get more tracks", e)
             } finally {
                 radio.refilling = false
-                _waveRefilling.value = false
+                if (sessionGate.isGenerationActive(gen)) _waveRefilling.value = false
             }
         }
+        sessionGate.registerRefillJob(gen, job)
     }
 
     private fun refillTrackRadio(index: Int, force: Boolean = false) {
@@ -8749,30 +9566,40 @@ class MusicViewModel(
             return
         }
         if (session.refilling || (!force && queue.size - 1 - index >= RADIO_AHEAD)) return
+        val gen = sessionGate.currentGeneration
         session.refilling = true
         _waveRefilling.value = true
-        viewModelScope.launch {
+        val job = viewModelScope.launch {
             try {
-                val seed = session.mixer.pickSeed(session.source, session.seedPool.toList()) ?: return@launch
-                val candidates = when (session.source) {
-                    WaveSource.SOUNDCLOUD -> {
-                        val clientId = settingsRepository.clientId.value
-                        if (clientId.isBlank()) emptyList() else fetchSoundCloudRelated(seed, clientId)
+                val seeds = session.mixer.pickSeeds(session.source, session.seedPool.toList(), count = 2)
+                if (seeds.isEmpty()) return@launch
+                val candidateLists = ArrayList<List<SoundCloudTrack>>(seeds.size)
+                for (seed in seeds) {
+                    if (!sessionGate.isGenerationActive(gen)) return@launch
+                    val fetched = when (session.source) {
+                        WaveSource.SOUNDCLOUD -> {
+                            val clientId = settingsRepository.clientId.value
+                            if (clientId.isBlank()) emptyList() else fetchSoundCloudRelated(seed, clientId)
+                        }
+                        WaveSource.SPOTIFY -> spotify.related(seed).filter { it.spotifyId != null }
+                        WaveSource.YOUTUBE -> seed.youTubeVideoId?.let { vid ->
+                            ytMusic.radio(vid).filter { it.youTubeVideoId != null }
+                        }.orEmpty()
+                        WaveSource.YANDEX -> emptyList()
                     }
-                    WaveSource.SPOTIFY -> spotify.related(seed).filter { it.spotifyId != null }
-                    WaveSource.YOUTUBE -> seed.youTubeVideoId?.let { vid ->
-                        ytMusic.radio(vid).filter { it.youTubeVideoId != null }
-                    }.orEmpty()
-                    WaveSource.YANDEX -> emptyList()
+                    if (fetched.isNotEmpty()) candidateLists += fetched
                 }
+                val candidates = interleaveByRank(candidateLists)
+                if (!sessionGate.isGenerationActive(gen)) return@launch
                 val more = session.mixer.mix(
                     byService = mapOf(session.source to candidates),
                     targetCount = RADIO_AHEAD + 5
                 )
-                if (more.isEmpty() || trackRadio !== session) return@launch
+                if (more.isEmpty() || trackRadio !== session || !sessionGate.isGenerationActive(gen)) return@launch
                 session.rememberSeeds(more)
+                persistRadioHeard(session.mixer)
                 appendRadioTracks(
-                    isStillActive = { trackRadio === session },
+                    isStillActive = { trackRadio === session && sessionGate.isGenerationActive(gen) },
                     tailIdProvider = { session.tailId },
                     more = more,
                     label = "${session.source} radio"
@@ -8785,9 +9612,10 @@ class MusicViewModel(
                 Log.w("MusicViewModel", "${session.source} radio couldn't get more tracks", e)
             } finally {
                 session.refilling = false
-                _waveRefilling.value = false
+                if (sessionGate.isGenerationActive(gen)) _waveRefilling.value = false
             }
         }
+        sessionGate.registerRefillJob(gen, job)
     }
 
     private fun refillMultiServiceWave(index: Int, force: Boolean = false) {
@@ -8799,15 +9627,18 @@ class MusicViewModel(
             return
         }
         if (session.refilling || (!force && queue.size - 1 - index >= RADIO_AHEAD)) return
+        val gen = sessionGate.currentGeneration
         session.refilling = true
         _waveRefilling.value = true
-        viewModelScope.launch {
+        val job = viewModelScope.launch {
             try {
                 val target = maxOf(RADIO_AHEAD + 4, session.sources.size * 2)
-                val (more, _) = fetchMultiServiceWaveBatch(session, targetCount = target)
-                if (more.isEmpty() || multiWave !== session) return@launch
+                val (more, _) = fetchMultiServiceWaveBatch(session, targetCount = target, generation = gen)
+                if (more.isEmpty() || multiWave !== session || !sessionGate.isGenerationActive(gen)) return@launch
+                persistMultiWaveHistory(session.mixer)
+                persistYandexHeardTracks(more)
                 appendRadioTracks(
-                    isStillActive = { multiWave === session },
+                    isStillActive = { multiWave === session && sessionGate.isGenerationActive(gen) },
                     tailIdProvider = { session.tailId },
                     more = more,
                     label = "Multi-service wave"
@@ -8820,9 +9651,10 @@ class MusicViewModel(
                 Log.w("MusicViewModel", "Multi-service wave couldn't get more tracks", e)
             } finally {
                 session.refilling = false
-                _waveRefilling.value = false
+                if (sessionGate.isGenerationActive(gen)) _waveRefilling.value = false
             }
         }
+        sessionGate.registerRefillJob(gen, job)
     }
 
     private fun handleMultiWaveSkipTail(
@@ -8974,14 +9806,30 @@ class MusicViewModel(
     }
 
     private fun sendRadioFeedback(radio: YandexRadio, event: YandexRotorEvent, batchId: String?) {
+        val trackTarget = event.trackId.orEmpty()
+        val extra = listOf(
+            radio.sessionId,
+            batchId.orEmpty(),
+            event.type,
+            event.totalPlayedSeconds?.toString().orEmpty(),
+            event.timestamp
+        ).joinToString("|")
+        val action = PendingAction(
+            coalesceKey = PendingAction.radioFeedbackKey(
+                service = PendingActionService.YANDEX,
+                sessionId = radio.sessionId,
+                targetId = trackTarget,
+                eventType = event.type
+            ),
+            service = PendingActionService.YANDEX,
+            kind = PendingActionKind.RADIO_FEEDBACK,
+            targetId = trackTarget,
+            extra = extra,
+            silent = true
+        )
         viewModelScope.launch {
-            try {
-                yandexService.rotorSessionFeedback(radio.sessionId, YandexRotorFeedback(event, batchId))
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w("MusicViewModel", "Yandex radio feedback ${event.type} failed", e)
-            }
+            val outcome = pendingActionQueue.executeOrEnqueue(action, ::executePendingAction)
+            if (outcome is ActionOutcome.TransientFailure) scheduleNextPendingRetry()
         }
     }
 
@@ -9043,28 +9891,32 @@ class MusicViewModel(
 
     private fun continueAfter(track: SoundCloudTrack) {
         if (continuing?.isActive == true) return
-        continuing = viewModelScope.launch {
+        val gen = sessionGate.currentGeneration
+        val job = viewModelScope.launch {
             try {
                 val urn = track.urn.orEmpty()
                 val youTubeId = track.youTubeVideoId
                 when {
-                    urn.startsWith("yandex:track:") -> continueWithYandexRadio(track, urn.removePrefix("yandex:track:"))
+                    urn.startsWith("yandex:track:") -> continueWithYandexRadio(track, urn.removePrefix("yandex:track:"), gen)
                     youTubeId != null -> continueWithTrackRadio(
                         track = track,
                         source = WaveSource.YOUTUBE,
-                        related = ytMusic.radio(youTubeId).filter { it.youTubeVideoId != null }
+                        related = ytMusic.radio(youTubeId).filter { it.youTubeVideoId != null },
+                        generation = gen
                     )
                     track.spotifyId != null -> continueWithTrackRadio(
                         track = track,
                         source = WaveSource.SPOTIFY,
-                        related = spotify.related(track).filter { it.spotifyId != null }
+                        related = spotify.related(track).filter { it.spotifyId != null },
+                        generation = gen
                     )
                     isSoundCloudTrack(track) -> {
                         val clientId = settingsRepository.clientId.value.takeIf { it.isNotBlank() } ?: return@launch
                         continueWithTrackRadio(
                             track = track,
                             source = WaveSource.SOUNDCLOUD,
-                            related = fetchSoundCloudRelated(track, clientId)
+                            related = fetchSoundCloudRelated(track, clientId),
+                            generation = gen
                         )
                     }
                 }
@@ -9074,23 +9926,28 @@ class MusicViewModel(
                 Log.w("MusicViewModel", "Couldn't go on after ${track.urn}", e)
             }
         }
+        sessionGate.registerContinueJob(gen, job)
+        continuing = job
     }
 
     /** Spotify / YouTube / SoundCloud radio after a queue ends: switches into the locked radio player. */
     private suspend fun continueWithTrackRadio(
         track: SoundCloudTrack,
         source: WaveSource,
-        related: List<SoundCloudTrack>
+        related: List<SoundCloudTrack>,
+        generation: Long
     ) {
-        val session = TrackRadioSession(source, track)
-        session.mixer.markQueued(_activeQueue.value)
+        if (!sessionGate.isGenerationActive(generation)) return
+        val session = createTrackRadioSession(source, track, extraQueued = _activeQueue.value)
+        if (!sessionGate.isGenerationActive(generation)) return
         val fresh = session.mixer.mix(
             byService = mapOf(source to related),
             targetCount = AUTO_CONTINUE_TRACKS
         )
-        val added = appendAfter(track, fresh)
-        if (added.isEmpty()) return
+        val added = appendAfter(track, fresh, generation)
+        if (added.isEmpty() || !sessionGate.isGenerationActive(generation)) return
         session.rememberSeeds(added)
+        persistRadioHeard(session.mixer)
         session.tailId = added.last().id
         yandexRadio = null
         trackRadio = session
@@ -9099,21 +9956,45 @@ class MusicViewModel(
     }
 
     /** Yandex's radio from [track], its tracks after it: from then on the queue is the radio's. */
-    private suspend fun continueWithYandexRadio(track: SoundCloudTrack, trackId: String) {
+    private suspend fun continueWithYandexRadio(track: SoundCloudTrack, trackId: String, generation: Long) {
+        if (!sessionGate.isGenerationActive(generation)) return
+        val historySnapshot = loadRadioHistorySnapshot()
+        if (!sessionGate.isGenerationActive(generation)) return
         val seed = "track:" + trackId.substringBefore(':')
+        val currentQueue = _activeQueue.value
+        val currentYandexIds = currentQueue.mapNotNull {
+            it.urn?.takeIf { u -> u.startsWith("yandex:track:") }?.removePrefix("yandex:track:")
+        }
+        val heardBefore = historySnapshot.yandexHeardIds
+        val sentQueue = (heardBefore + currentYandexIds + trackId)
+            .distinctBy { it.substringBefore(':') }
+            .takeLast(RADIO_QUEUE_SENT)
         val session = yandexService.rotorSessionNew(
-            YandexRotorSessionRequest(seeds = listOf(seed), queue = listOf(trackId))
+            YandexRotorSessionRequest(seeds = listOf(seed), queue = sentQueue)
         ).result ?: return
+        if (!sessionGate.isGenerationActive(generation)) return
         val sessionId = session.radioSessionId ?: return
-        val radio = YandexRadio(sessionId, listOf(seed)).apply { filter.markGiven(trackId) }
+        val radio = YandexRadio(
+            sessionId = sessionId,
+            seeds = listOf(seed),
+            wave = false,
+            heardBefore = heardBefore,
+            crossFilter = crossFilterFrom(historySnapshot)
+        ).apply {
+            filter.markGiven(trackId)
+            currentYandexIds.forEach(filter::markGiven)
+            crossFilter.markSessionGiven(currentQueue + track)
+        }
         val (batch, firstBatchId) = fetchYandexRadioBatch(
             radio = radio,
             targetCount = RADIO_AHEAD,
             initialAnswer = session,
-            sessionAlreadyFresh = true
+            sessionAlreadyFresh = true,
+            generation = generation
         )
-        val added = appendAfter(track, batch)
-        if (added.isEmpty()) return
+        val added = appendAfter(track, batch, generation)
+        if (added.isEmpty() || !sessionGate.isGenerationActive(generation)) return
+        persistYandexHeardTracks(added)
         radio.tailId = added.last().id
         yandexRadio = radio
         trackRadio = null
@@ -9126,10 +10007,18 @@ class MusicViewModel(
      * Adds [more] after [last], when it is still the queue's last track (the listener may have put
      * on something else meanwhile); what is queued already isn't added twice. What was added.
      */
-    private suspend fun appendAfter(last: SoundCloudTrack, more: List<SoundCloudTrack>): List<SoundCloudTrack> = queueMutex.withLock {
+    private suspend fun appendAfter(
+        last: SoundCloudTrack,
+        more: List<SoundCloudTrack>,
+        generation: Long
+    ): List<SoundCloudTrack> = queueMutex.withLock {
+        if (!sessionGate.isGenerationActive(generation)) return@withLock emptyList()
         val current = _activeQueue.value
         if (current.lastOrNull()?.id != last.id) return@withLock emptyList()
-        val fresh = more.filter { track -> track.id != last.id && current.none { it.id == track.id } }
+        val existingFps = current.mapTo(HashSet()) { waveTrackFingerprint(it) }
+        val fresh = more.filter { track ->
+            track.id != last.id && current.none { it.id == track.id } && waveTrackFingerprint(track) !in existingFps
+        }
             .distinctBy { it.id }
             .take(AUTO_CONTINUE_TRACKS)
         if (fresh.isEmpty()) return@withLock emptyList()
@@ -9148,6 +10037,9 @@ class MusicViewModel(
         followYandexRadio()
         followSessionButtons()
         followQueueEnd()
+        if (pendingActionQueue.snapshot().isNotEmpty()) {
+            flushPendingActionQueue(forceAll = false)
+        }
         viewModelScope.launch {
             musicPlayer.currentTrackId.collect { id ->
                 _trackFx.value = id?.let(settingsRepository::trackFx) ?: com.example.myapplication.data.TrackFx()

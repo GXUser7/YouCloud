@@ -119,8 +119,14 @@ class MusicPlayer(context: Context) {
     }
 
     /** Where the shown track is in the queue: the incoming one's place while a crossfade brings it in. */
-    private fun shownIndex(player: Player): Int =
-        if (incoming() != null && player.nextMediaItemIndex != androidx.media3.common.C.INDEX_UNSET) player.nextMediaItemIndex else player.currentMediaItemIndex
+    private fun shownIndex(player: Player): Int {
+        val next = player.nextMediaItemIndex
+        return if (incoming() != null && next != androidx.media3.common.C.INDEX_UNSET && next in 0 until player.mediaItemCount) {
+            next
+        } else {
+            player.currentMediaItemIndex
+        }
+    }
 
     /** Playing, as the listener hears it: a crossfade settling plays on through the other player. */
     private fun heardPlaying(player: Player) =
@@ -294,7 +300,7 @@ class MusicPlayer(context: Context) {
         // The host's queue, not this one's to put right.
         expect(emptyList())
         val current = player.currentMediaItemIndex
-        if (current > 0) player.removeMediaItems(0, current)
+        if (current in 1..player.mediaItemCount) player.removeMediaItems(0, current)
         val queued = (1 until player.mediaItemCount).map { player.getMediaItemAt(it).mediaId }
         val wanted = next.map { it.id.toString() }
         val same = queued.zip(wanted).takeWhile { (a, b) -> a == b }.size
@@ -307,16 +313,20 @@ class MusicPlayer(context: Context) {
 
     /** The ids of the next [count] tracks, as the player will come to them. */
     fun upcomingIds(count: Int): List<Long> {
+        if (count <= 0) return emptyList()
         val player = controller ?: return emptyList()
         val timeline = player.currentTimeline
-        if (timeline.isEmpty) return emptyList()
+        val itemCount = player.mediaItemCount
+        if (timeline.isEmpty || itemCount == 0) return emptyList()
         // Repeating one track, "next" is still the next one.
         val repeat = if (player.repeatMode == Player.REPEAT_MODE_ONE) Player.REPEAT_MODE_OFF else player.repeatMode
         val ids = ArrayList<Long>(count)
-        var index = player.currentMediaItemIndex
+        val start = player.currentMediaItemIndex
+        if (start !in 0 until timeline.windowCount) return emptyList()
+        var index = start
         repeat(count) {
             index = timeline.getNextWindowIndex(index, repeat, player.shuffleModeEnabled)
-            if (index == androidx.media3.common.C.INDEX_UNSET || index == player.currentMediaItemIndex) return ids
+            if (index == androidx.media3.common.C.INDEX_UNSET || index == start || index !in 0 until itemCount) return ids
             player.getMediaItemAt(index).mediaId.toLongOrNull()?.let(ids::add)
         }
         return ids
@@ -343,13 +353,19 @@ class MusicPlayer(context: Context) {
     /** To [positionMs] in the shown track: the one coming in, while a crossfade brings it in. */
     fun seekTo(positionMs: Long) {
         val player = controller ?: return
-        if (incoming() != null) player.seekTo(shownIndex(player), positionMs) else player.seekTo(positionMs)
-        _positionMs.value = positionMs
+        val safePos = positionMs.coerceAtLeast(0L)
+        if (incoming() != null) {
+            val shown = shownIndex(player)
+            if (shown in 0 until player.mediaItemCount) player.seekTo(shown, safePos) else player.seekTo(safePos)
+        } else {
+            player.seekTo(safePos)
+        }
+        _positionMs.value = safePos
     }
 
     /** To [positionMs] in the track the player is on, whatever is shown: listening together keeps to it. */
     fun seekPlayerTo(positionMs: Long) {
-        controller?.seekTo(positionMs)
+        controller?.seekTo(positionMs.coerceAtLeast(0L))
     }
 
     /**
@@ -357,7 +373,7 @@ class MusicPlayer(context: Context) {
      * second, too coarse to keep a music video's lips on the words. Main thread only.
      */
     fun livePositionMs(): Long =
-        SessionBridge.crossfadeIncoming.value?.position?.invoke()
+        SessionBridge.crossfadeIncoming.value?.position?.invoke()?.coerceAtLeast(0L)
             ?: controller?.currentPosition?.coerceAtLeast(0L)
             ?: _positionMs.value
 
@@ -381,13 +397,26 @@ class MusicPlayer(context: Context) {
      */
     private fun seekPastIncoming(player: Player, next: Boolean): Boolean {
         if (incoming() == null) return false
+        val timeline = player.currentTimeline
+        val count = player.mediaItemCount
+        if (timeline.isEmpty || count == 0) return false
         val shown = shownIndex(player)
+        if (shown !in 0 until count || shown !in 0 until timeline.windowCount) return false
         if (next) {
             val repeat = if (player.repeatMode == Player.REPEAT_MODE_ONE) Player.REPEAT_MODE_OFF else player.repeatMode
-            val after = player.currentTimeline.getNextWindowIndex(shown, repeat, player.shuffleModeEnabled)
-            if (after != androidx.media3.common.C.INDEX_UNSET) player.seekTo(after, 0L) else player.seekTo(shown, 0L)
+            val after = timeline.getNextWindowIndex(shown, repeat, player.shuffleModeEnabled)
+            if (after != androidx.media3.common.C.INDEX_UNSET && after in 0 until count) {
+                player.seekTo(after, 0L)
+            } else {
+                player.seekTo(shown, 0L)
+            }
         } else {
-            if (livePositionMs() > 5_000) player.seekTo(shown, 0L) else player.seekTo(player.currentMediaItemIndex, 0L)
+            val current = player.currentMediaItemIndex
+            if (livePositionMs() > 5_000 || current !in 0 until count) {
+                player.seekTo(shown, 0L)
+            } else {
+                player.seekTo(current, 0L)
+            }
         }
         return true
     }
@@ -474,10 +503,9 @@ class MusicPlayer(context: Context) {
 
     fun moveMediaItem(fromIndex: Int, toIndex: Int) {
         val player = controller
-        val count = if (player != null) effectiveCount(player) else expected.size
         if (player != null && fromIndex != toIndex &&
-            fromIndex in 0 until count &&
-            toIndex in 0 until count
+            fromIndex in 0 until player.mediaItemCount &&
+            toIndex in 0 until player.mediaItemCount
         ) {
             player.moveMediaItem(fromIndex, toIndex)
         }
@@ -490,7 +518,7 @@ class MusicPlayer(context: Context) {
     /** Inserts [track] at [index] without disturbing the currently playing item. */
     fun insertMediaItem(index: Int, track: QueueTrack): Boolean {
         val player = controller ?: return false
-        val safeIndex = index.coerceIn(0, effectiveCount(player))
+        val safeIndex = index.coerceIn(0, player.mediaItemCount)
         expected = expected.toMutableList().apply {
             add(index.coerceIn(0, size), track)
         }
@@ -504,7 +532,7 @@ class MusicPlayer(context: Context) {
     fun insertMediaItems(index: Int, tracks: List<QueueTrack>): Boolean {
         if (tracks.isEmpty()) return true
         val player = controller ?: return false
-        val safeIndex = index.coerceIn(0, effectiveCount(player))
+        val safeIndex = index.coerceIn(0, player.mediaItemCount)
         expected = expected.toMutableList().apply {
             addAll(index.coerceIn(0, size), tracks)
         }
@@ -539,7 +567,12 @@ class MusicPlayer(context: Context) {
             expected = expected.toMutableList().apply { removeAt(index) }
             mendings = 0
         }
-        if (count == 1) {
+        val playerCount = player.mediaItemCount
+        if (index !in 0 until playerCount) {
+            syncState()
+            return true
+        }
+        if (playerCount == 1) {
             mending?.cancel()
             expected = emptyList()
             player.stop()
@@ -550,7 +583,7 @@ class MusicPlayer(context: Context) {
         val currentIdx = player.currentMediaItemIndex
         val wasPlaying = player.playWhenReady
         when {
-            index == currentIdx && index == count - 1 -> {
+            index == currentIdx && index == playerCount - 1 -> {
                 val targetIdx = if (player.repeatMode == Player.REPEAT_MODE_ALL) 0 else (index - 1).coerceAtLeast(0)
                 player.removeMediaItem(index)
                 if (player.mediaItemCount > 0) {
@@ -586,7 +619,11 @@ class MusicPlayer(context: Context) {
             expected = expected.toMutableList().apply { subList(from, expTo).clear() }
             mendings = 0
         }
-        player.removeMediaItems(from, to)
+        val playerFrom = from.coerceIn(0, player.mediaItemCount)
+        val playerTo = to.coerceIn(playerFrom, player.mediaItemCount)
+        if (playerFrom < playerTo) {
+            player.removeMediaItems(playerFrom, playerTo)
+        }
         syncState()
         return true
     }
@@ -681,7 +718,7 @@ class MusicPlayer(context: Context) {
         }
         _isPlaying.value = heardPlaying(player)
         val incoming = SessionBridge.crossfadeIncoming.value
-        _positionMs.value = incoming?.position?.invoke() ?: player.currentPosition.coerceAtLeast(0L)
+        _positionMs.value = incoming?.position?.invoke()?.coerceAtLeast(0L) ?: player.currentPosition.coerceAtLeast(0L)
         _durationMs.value = incoming?.durationMs ?: player.duration.coerceAtLeast(0L)
         _currentTrack.value =
             player.currentMediaItem?.mediaMetadata?.title?.toString()

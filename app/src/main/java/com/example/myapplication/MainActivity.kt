@@ -51,6 +51,8 @@ class MainActivity : ComponentActivity() {
     @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Persist uncaught crash stacktraces across restarts so "Отправить журнал" always carries them.
+        com.example.myapplication.data.DiagnosticsReport.installCrashHandler(applicationContext)
         // Compose hands the screen to the system's content capture (Android System Intelligence):
         // while a list scrolled it walked every node on screen ten times a second, 4 to 10 ms of
         // the main thread each time — a frame dropped every tenth of a second. Nothing of the

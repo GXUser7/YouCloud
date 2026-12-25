@@ -7,6 +7,16 @@ import okhttp3.Request
 import java.net.URI
 import java.util.concurrent.TimeUnit
 
+/** Internal reference for the signed-in user's SoundCloud Likes album ("Лайки SoundCloud"). */
+const val SOUNDCLOUD_LIKED = "soundcloud:liked"
+
+/** Stable sentinel ID for SoundCloud Likes (Yandex Likes uses -100L). */
+const val SOUNDCLOUD_LIKED_PLAYLIST_ID = -200L
+
+/** True when [this] represents the signed-in user's personal SoundCloud Likes collection. */
+val SoundCloudPlaylist.isSoundCloudLiked: Boolean
+    get() = permalinkUrl == SOUNDCLOUD_LIKED || id == SOUNDCLOUD_LIKED_PLAYLIST_ID
+
 /**
  * What a link from one of the three services points at, as YouCloud opens it: a track plays, an
  * album or playlist opens as a set, an artist or channel opens its page.
@@ -64,6 +74,7 @@ object SharedLinks {
     /** True if [url] points at an account-private section (e.g. YouTube Liked Music or SoundCloud /you). */
     fun isPersonalUrl(url: String?): Boolean {
         val raw = url?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        if (raw == SOUNDCLOUD_LIKED || raw == SPOTIFY_LIKED || raw == "yandex:liked") return true
         val parsed = parse(raw)
         if (parsed is SharedLink.YouTubeSet) {
             return isPersonalYouTubeSet(parsed.browseId, parsed.playlistId)
@@ -114,6 +125,7 @@ object SharedLinks {
      */
     fun linkOfRef(ref: String?): String? {
         ref ?: return null
+        if (ref == SOUNDCLOUD_LIKED || ref == SPOTIFY_LIKED || ref == "yandex:liked") return null
         YouTubeMusicClient.parseSetRef(ref)?.let { (browseId, playlistId) ->
             if (isPersonalYouTubeSet(browseId, playlistId)) return null
             return when {
@@ -140,6 +152,73 @@ object SharedLinks {
         if (ref.startsWith("yandex:artist:")) return "https://music.yandex.ru/artist/${ref.removePrefix("yandex:artist:")}"
         return ref.takeIf { it.startsWith("https://soundcloud.com/") }
     }
+
+    /**
+     * Original service album link for a library [Playlist] ONLY when it is still a saved album
+     * with no foreign tracks added. Returns `null` for regular user playlists and for saved albums
+     * converted into regular playlists after adding a foreign track.
+     */
+    fun linkOf(playlist: Playlist): String? {
+        if (!playlist.canShareOriginalAlbumLink) return null
+        return linkOfRef(playlist.sourceKey)
+    }
+
+    /** Shareable service link for a saved [FavoriteTrack], or null for local files and live streams. */
+    fun linkOf(track: FavoriteTrack): String? {
+        val urn = track.urn
+        if (urn.startsWith("local:") || urn.startsWith("youtube:live:")) return null
+        urn.spotifyIdFor(SPOTIFY_TRACK)?.let { return "https://open.spotify.com/track/$it" }
+        if (urn.startsWith(YT_TRACK_URN)) {
+            val videoId = urn.removePrefix(YT_TRACK_URN)
+            if (videoId.isNotBlank()) return "https://music.youtube.com/watch?v=$videoId"
+        }
+        if (urn.startsWith("yandex:track:")) {
+            val ids = urn.removePrefix("yandex:track:").split(':')
+            val trackId = ids.getOrNull(0)?.takeIf { it.isNotBlank() } ?: return null
+            val albumId = ids.getOrNull(1)?.takeIf { it.isNotBlank() }
+            return if (albumId != null) {
+                "https://music.yandex.ru/album/$albumId/track/$trackId"
+            } else {
+                "https://music.yandex.ru/track/$trackId"
+            }
+        }
+        return track.permalinkUrl
+            ?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+            ?.takeUnless { isPersonalUrl(it) }
+    }
+
+    /**
+     * Plain-text playlist export for a regular/converted local playlist (title + numbered tracks
+     * with per-track service links when available). Returns null if the playlist has no tracks.
+     */
+    fun formatLocalPlaylistShareText(playlist: Playlist): String? {
+        val tracks = playlist.tracks.orEmpty()
+        if (tracks.isEmpty()) return null
+        return buildString {
+            append(playlist.name.trim().ifBlank { "Playlist" })
+            tracks.forEachIndexed { index, track ->
+                append('\n')
+                append(index + 1).append(". ")
+                val artist = track.displayArtist.takeIf { it.isNotBlank() && it != "Unknown Artist" }
+                if (artist != null) {
+                    append(artist).append(" — ")
+                }
+                append(track.title)
+                linkOf(track)?.let { url ->
+                    append('\n').append(url)
+                }
+            }
+        }
+    }
+
+    /**
+     * What "Share" sends for any library [Playlist]:
+     * - For an unmodified-membership saved album: its original service album URL.
+     * - For a regular playlist (or a saved album converted after adding a foreign track):
+     *   a formatted playlist share text (never the original album URL).
+     */
+    fun shareTextOf(playlist: Playlist): String? =
+        linkOf(playlist) ?: formatLocalPlaylistShareText(playlist)
 
     /** Which service [link] is a page of, as the app names them ("youtube", "yandex", "soundcloud"). */
     fun serviceOf(link: String?): String? = when {

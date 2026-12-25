@@ -3,6 +3,7 @@ package com.example.myapplication.data
 import android.content.Context
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -22,15 +23,20 @@ class ListeningHistory(context: Context, scope: CoroutineScope) {
     private val preferences = context.getSharedPreferences("listening_history", Context.MODE_PRIVATE)
     private val gson = Gson()
     private val listType = object : TypeToken<List<SoundCloudTrack>>() {}.type
+    private val loaded = CompletableDeferred<Unit>()
 
     private val _tracks = MutableStateFlow<List<SoundCloudTrack>>(emptyList())
     val tracks = _tracks.asStateFlow()
 
     init {
         scope.launch(Dispatchers.IO) {
-            val saved = read()
-            // Anything heard while it was read stays in front of it.
+            val saved = try {
+                read()
+            } finally {
+                // Anything heard while it was read stays in front of it.
+            }
             _tracks.update { heard -> (heard + saved).distinctBy { it.id }.take(LIMIT) }
+            loaded.complete(Unit)
             // Written as it changes; changes that come faster than a write are written once.
             var written = saved
             _tracks.collect { now ->
@@ -40,6 +46,12 @@ class ListeningHistory(context: Context, scope: CoroutineScope) {
                 }
             }
         }
+    }
+
+    /** Suspends until persisted history has finished its initial disk read, then returns it. */
+    suspend fun awaitTracks(): List<SoundCloudTrack> {
+        loaded.await()
+        return _tracks.value
     }
 
     fun record(track: SoundCloudTrack) {

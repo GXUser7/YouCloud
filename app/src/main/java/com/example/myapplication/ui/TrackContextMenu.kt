@@ -57,6 +57,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RemoveCircleOutline
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Smartphone
+import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.Waves
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -127,8 +128,14 @@ import kotlinx.coroutines.launch
 internal data class TrackMenuExtra(
     /** Remote artwork URL when [SoundCloudTrack.artworkUrl] points to a local `file://` cache path. */
     val remoteArtworkUrl: String? = null,
-    /** Downloads screen: start batch multi-selection with this track. */
+    /** Start batch multi-selection with this track (Downloads, Search, Albums, Mixes, Artist pages). */
     val onSelectForMultiPick: (() -> Unit)? = null,
+    /** Optional custom title for multi-selection row (defaults to "Выбрать треки"). */
+    val selectLabel: String? = null,
+    /** Optional custom subtitle for multi-selection row. */
+    val selectSubtitle: String? = null,
+    /** Downloaded / Playlists / Saved albums: enter queue-style drag-to-reorder mode. */
+    val onEnterReorderMode: (() -> Unit)? = null,
     /** Downloads screen: trigger the existing confirmed deletion dialog instead of deleting immediately. */
     val onRequestDeleteDownload: (() -> Unit)? = null,
     /** User playlist / saved album: label and action to remove this track from the collection. */
@@ -323,7 +330,12 @@ internal fun TrackContextMenuSheet(
     val sharePayload = remember(shareTrack, isLive) { if (isLive) null else ChatSharePayload.fromTrack(shareTrack) }
     val shareUrl = remember(shareTrack) { trackShareUrl(shareTrack) }
     val artists = remember(track) { navigableArtistsOf(track) }
-    val userPlaylists = remember(playlists) { playlists.filterNot { it.isLikedAlbum } }
+    // Include both user playlists and saved albums (saved albums are editable; adding a foreign
+    // track converts a saved album into a regular editable playlist in the repository).
+    val userPlaylists = remember(playlists) {
+        val (own, savedAlbums) = playlists.partition { !it.isLikedAlbum }
+        own + savedAlbums
+    }
 
     val social = remember { Social.get(context) }
     val session by social.session.collectAsState()
@@ -589,6 +601,12 @@ internal fun TrackContextMenuSheet(
                     }
                     itemsIndexed(userPlaylists, key = { _, pl -> "ctx-pl-${pl.id}" }) { _, playlist ->
                         val alreadyIn = playlist.tracks.any { it.id == track.id }
+                        val countText = menuTrackCountText(playlist.tracks.size)
+                        val rowSubtitle = if (playlist.isLikedAlbum) {
+                            "${tr("Альбом")} · $countText"
+                        } else {
+                            countText
+                        }
                         ContextMenuDivider()
                         ContextMenuRow(
                             leading = {
@@ -599,11 +617,17 @@ internal fun TrackContextMenuSheet(
                                         shape = RoundedCornerShape(14.dp)
                                     )
                                 } else {
-                                    ContextMenuIconPuck(Icons.AutoMirrored.Rounded.QueueMusic)
+                                    ContextMenuIconPuck(
+                                        if (playlist.isLikedAlbum) {
+                                            Icons.Rounded.Album
+                                        } else {
+                                            Icons.AutoMirrored.Rounded.QueueMusic
+                                        }
+                                    )
                                 }
                             },
                             title = playlist.name,
-                            subtitle = menuTrackCountText(playlist.tracks.size),
+                            subtitle = rowSubtitle,
                             trailing = if (alreadyIn) {
                                 {
                                     Icon(
@@ -804,9 +828,10 @@ internal fun TrackContextMenuSheet(
             val showDeleteDownloadRow = onDeleteDownload != null && (isDownloaded || (isLocal && extra.onRequestDeleteDownload != null))
             val showShareLinkRow = shareUrl != null
             val showSelectRow = extra.onSelectForMultiPick != null
+            val showReorderRow = extra.onEnterReorderMode != null
             val showRemoveRow = extra.onRemoveFromCollection != null || extra.onRemoveFromQueue != null
 
-            if (showDownloadRow || showRedownloadRow || showDeleteDownloadRow || showShareLinkRow || showSelectRow || showRemoveRow) {
+            if (showDownloadRow || showRedownloadRow || showDeleteDownloadRow || showShareLinkRow || showSelectRow || showReorderRow || showRemoveRow) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -927,11 +952,26 @@ internal fun TrackContextMenuSheet(
                         needsDivider = true
                         ContextMenuRow(
                             leading = { ContextMenuIconPuck(Icons.Rounded.Checklist) },
-                            title = tr("Выбрать"),
-                            subtitle = tr("Выделить несколько треков"),
+                            title = extra.selectLabel ?: tr("Выбрать треки"),
+                            subtitle = extra.selectSubtitle ?: tr("Выделить несколько треков"),
                             onClick = {
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                 onSelect()
+                                dismissSheet()
+                            }
+                        )
+                    }
+
+                    extra.onEnterReorderMode?.let { onReorder ->
+                        if (needsDivider) ContextMenuDivider()
+                        needsDivider = true
+                        ContextMenuRow(
+                            leading = { ContextMenuIconPuck(Icons.Rounded.SwapVert) },
+                            title = tr("Изменить порядок"),
+                            subtitle = tr("Перетаскивать треки по одному или группой"),
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onReorder()
                                 dismissSheet()
                             }
                         )

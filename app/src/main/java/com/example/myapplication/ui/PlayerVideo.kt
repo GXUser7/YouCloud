@@ -124,10 +124,23 @@ val LocalGlowSpace = androidx.compose.runtime.staticCompositionLocalOf<GlowSpace
 /** The player's frame: what [LocalGlowSpace] places glow in. */
 fun Modifier.glowSpace(space: GlowSpace): Modifier = onPlaced { space.coordinates = it }
 
-/** Where this is in [space], or on the screen where there is none. */
-private fun LayoutCoordinates.positionIn(space: GlowSpace?): Offset {
-    val frame = space?.coordinates?.takeIf { it.isAttached } ?: return positionInRoot()
-    return frame.localPositionOf(this, Offset.Zero)
+/** Where this is in [space], or on the screen where there is none; null if detached. */
+private fun LayoutCoordinates.positionIn(space: GlowSpace?): Offset? {
+    if (!isAttached) return null
+    val frame = space?.coordinates?.takeIf { it.isAttached } ?: return runCatching { positionInRoot() }.getOrNull()
+    return runCatching { frame.localPositionOf(this, Offset.Zero) }
+        .getOrElse { runCatching { positionInRoot() }.getOrNull() }
+}
+
+private fun GlowSource.activeFrameLayer(): GraphicsLayer? =
+    frameLayer?.takeIf { !it.isReleased }
+
+internal fun safeVideoIntSize(width: Int, height: Int, pixelWidthHeightRatio: Float): IntSize? {
+    if (width <= 0 || height <= 0) return null
+    val ratio = if (pixelWidthHeightRatio.isFinite() && pixelWidthHeightRatio > 0f) pixelWidthHeightRatio else 1f
+    val scaledWidth = (width * ratio).roundToInt()
+    if (scaledWidth <= 0) return null
+    return IntSize(scaledWidth, height)
 }
 
 /**
@@ -167,8 +180,12 @@ fun Modifier.glowSource(glow: CoverGlow, space: GlowSpace?): Modifier = this
         glow.frameSize = it.size
     }
     .drawWithContent {
-        glow.frameLayer.record { this@drawWithContent.drawContent() }
-        drawLayer(glow.frameLayer)
+        if (glow.frameLayer.isReleased) {
+            drawContent()
+        } else {
+            glow.frameLayer.record { this@drawWithContent.drawContent() }
+            drawLayer(glow.frameLayer)
+        }
     }
 
 /** A muted player for [video], and what the screen needs to know about its picture. */
@@ -207,6 +224,30 @@ class PlayerVideoState internal constructor(video: TrackVideo, internal val play
     override var frameLayer: GraphicsLayer? = null
     override var frameOrigin: Offset? by mutableStateOf(null)
     override var frameSize: IntSize? by mutableStateOf(null)
+
+    @Volatile
+    internal var released: Boolean = false
+
+    private var attachedView: java.lang.ref.WeakReference<TextureView>? = null
+
+    internal fun attachTextureView(view: TextureView) {
+        if (released) return
+        attachedView = java.lang.ref.WeakReference(view)
+        runCatching { player.setVideoTextureView(view) }
+            .onFailure { Log.w(TAG, "Failed to attach TextureView", it) }
+    }
+
+    internal fun detachTextureView(view: TextureView) {
+        if (released) return
+        val current = attachedView?.get()
+        if (current != null && current !== view) return
+        attachedView = null
+        // Pause before clearing the surface so hardware codecs stop queueing buffers before swap/teardown.
+        runCatching {
+            player.playWhenReady = false
+            player.clearVideoTextureView(view)
+        }.onFailure { Log.w(TAG, "Failed to detach TextureView", it) }
+    }
 
     /**
      * Taller than wide: Yandex's videoshots. Played behind the whole player rather than in the
@@ -260,7 +301,7 @@ fun rememberPlayerVideoState(video: TrackVideo?, isPlaying: Boolean, trackPositi
                 .apply { if ("m3u8" in video.url || "hls_playlist" in video.url) setMimeType(androidx.media3.common.MimeTypes.APPLICATION_M3U8) }
                 .build()
         )
-        if (!video.loop) player.seekTo(video.videoPositionFor(trackPosition()))
+        if (!video.loop) player.seekTo(video.videoPositionFor(trackPosition()).coerceAtLeast(0L))
         player.prepare()
         PlayerVideoState(video, player)
     }
@@ -271,21 +312,24 @@ fun rememberPlayerVideoState(video: TrackVideo?, isPlaying: Boolean, trackPositi
     DisposableEffect(state) {
         val listener = object : Player.Listener {
             override fun onVideoSizeChanged(videoSize: VideoSize) {
-                if (videoSize.width > 0 && videoSize.height > 0) {
-                    state.size = IntSize((videoSize.width * videoSize.pixelWidthHeightRatio).roundToInt(), videoSize.height)
+                safeVideoIntSize(videoSize.width, videoSize.height, videoSize.pixelWidthHeightRatio)?.let {
+                    state.size = it
                 }
             }
 
             override fun onRenderedFirstFrame() {
+                if (state.released) return
                 state.firstFrame = true
                 state.rendering = true
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
+                if (state.released) return
                 state.rendering = playbackState != Player.STATE_ENDED && state.firstFrame
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                if (state.released) return
                 Log.w(TAG, "${state.video.url}: ${error.errorCodeName}", error)
                 state.rendering = false
                 // A phone that said it decodes VP9 and doesn't: the video is looked up again in
@@ -307,9 +351,15 @@ fun rememberPlayerVideoState(video: TrackVideo?, isPlaying: Boolean, trackPositi
         }
         state.player.setVideoFrameMetadataListener(frames)
         onDispose {
-            state.player.clearVideoFrameMetadataListener(frames)
-            state.player.removeListener(listener)
-            state.player.release()
+            state.released = true
+            state.rendering = false
+            state.frameLayer = null
+            runCatching {
+                state.player.playWhenReady = false
+                state.player.clearVideoFrameMetadataListener(frames)
+                state.player.removeListener(listener)
+                state.player.release()
+            }.onFailure { Log.w(TAG, "Failed to release video player cleanly", it) }
         }
     }
 
@@ -341,7 +391,7 @@ fun rememberPlayerVideoState(video: TrackVideo?, isPlaying: Boolean, trackPositi
         var measuredLoads = 0
         // Ahead of the track, the picture waits for it rather than going back and loading again.
         var holdUntil = 0L
-        while (isActive) {
+        while (isActive && !state.released) {
             val now = SystemClock.elapsedRealtime()
             player.playWhenReady = playing && now >= holdUntil
             if (!state.video.loop) {
@@ -354,8 +404,8 @@ fun rememberPlayerVideoState(video: TrackVideo?, isPlaying: Boolean, trackPositi
                     lead = if (measuredLoads++ == 0) took else (lead + took) / 2
                     seekPending = false
                 }
-                val target = state.video.videoPositionFor(position())
-                val drift = target - player.currentPosition
+                val target = state.video.videoPositionFor(position()).coerceAtLeast(0L)
+                val drift = target - player.currentPosition.coerceAtLeast(0L)
                 if (!state.caughtUp && !loading && now >= holdUntil && abs(drift) < CAUGHT_UP_MS) state.caughtUp = true
                 val wanted = when {
                     // Still loading where it was last sent. Seeking again would only start the
@@ -370,7 +420,7 @@ fun rememberPlayerVideoState(video: TrackVideo?, isPlaying: Boolean, trackPositi
                     abs(drift) > SEEK_DRIFT_MS && now - lastSeekAt > SEEK_COOLDOWN_MS -> {
                         val ahead = if (playing) lead else 0L
                         Log.d(TAG, "drift $drift ms: seeking $ahead ms ahead")
-                        player.seekTo(target + ahead)
+                        player.seekTo((target + ahead).coerceAtLeast(0L))
                         lastSeekAt = now
                         seekPending = true
                         1f
@@ -413,7 +463,6 @@ private fun frameCounts(player: ExoPlayer): String {
  */
 @Composable
 fun VideoSurface(state: PlayerVideoState, modifier: Modifier = Modifier, fit: Boolean = false) {
-    val layer = state.frameLayer
     val space = LocalGlowSpace.current
     BoxWithConstraints(
         modifier = modifier
@@ -423,6 +472,7 @@ fun VideoSurface(state: PlayerVideoState, modifier: Modifier = Modifier, fit: Bo
                 state.frameSize = it.size
             }
             .drawWithContent {
+                val layer = state.activeFrameLayer()
                 if (layer == null) {
                     drawContent()
                 } else {
@@ -434,7 +484,7 @@ fun VideoSurface(state: PlayerVideoState, modifier: Modifier = Modifier, fit: Bo
     ) {
         val size = state.size
         val density = LocalDensity.current
-        val viewModifier = if (size == IntSize.Zero || !constraints.hasBoundedWidth || !constraints.hasBoundedHeight) {
+        val viewModifier = if (size.width <= 0 || size.height <= 0 || !constraints.hasBoundedWidth || !constraints.hasBoundedHeight) {
             Modifier.fillMaxSize()
         } else {
             val widthScale = constraints.maxWidth.toFloat() / size.width
@@ -447,8 +497,8 @@ fun VideoSurface(state: PlayerVideoState, modifier: Modifier = Modifier, fit: Bo
         // bound to the one before, and draw nowhere.
         key(state) {
             AndroidView(
-                factory = { context -> TextureView(context).also(state.player::setVideoTextureView) },
-                onRelease = state.player::clearVideoTextureView,
+                factory = { context -> TextureView(context).also(state::attachTextureView) },
+                onRelease = state::detachTextureView,
                 modifier = viewModifier
             )
         }
@@ -515,7 +565,7 @@ fun AmbientVideo(
             modifier = Modifier
                 .matchParentSize()
                 .ambientGlow(BackdropSpread) { size ->
-                    val layer = state.frameLayer ?: return@ambientGlow false
+                    val layer = state.activeFrameLayer() ?: return@ambientGlow false
                     show(layer, Offset(0f, topPx), Rect(0f, topPx, size.width, size.height - bottomPx))
                 }
         )
@@ -581,7 +631,7 @@ fun VideoBackdrop(
                     compositingStrategy = CompositingStrategy.ModulateAlpha
                 }
                 .ambientGlow(BackdropSpread) {
-                    val layer = state.frameLayer ?: return@ambientGlow false
+                    val layer = state.activeFrameLayer() ?: return@ambientGlow false
                     if (!hold.follow(state, held())) return@ambientGlow false
                     val origin = hold.origin ?: return@ambientGlow false
                     val frame = hold.size ?: return@ambientGlow false
@@ -603,7 +653,7 @@ fun VideoBackdrop(
                     modifier = Modifier
                         .matchParentSize()
                         .blurredDrawing(glow.blur, alpha = glow.opacity) {
-                            val layer = state.frameLayer ?: return@blurredDrawing
+                            val layer = state.activeFrameLayer() ?: return@blurredDrawing
                             if (!hold.follow(state, held())) return@blurredDrawing
                             val origin = hold.origin ?: return@blurredDrawing
                             val frame = hold.size ?: return@blurredDrawing
@@ -687,9 +737,9 @@ fun FullScreenVideo(
             modifier = Modifier
                 .matchParentSize()
                 .ambientGlow(SidesSpread) { size ->
-                    val layer = state.frameLayer ?: return@ambientGlow false
+                    val layer = state.activeFrameLayer() ?: return@ambientGlow false
                     // The layer is the whole screen, with the picture whole in its middle.
-                    val video = state.size.takeIf { it != IntSize.Zero } ?: return@ambientGlow false
+                    val video = state.size.takeIf { it.width > 0 && it.height > 0 } ?: return@ambientGlow false
                     val fit = min(size.width / video.width, size.height / video.height)
                     val picture = Size(video.width * fit, video.height * fit)
                     val at = Offset((size.width - picture.width) / 2, (size.height - picture.height) / 2)
@@ -701,7 +751,7 @@ fun FullScreenVideo(
                 modifier = Modifier
                     .matchParentSize()
                     .blurredDrawing(step.blur, alpha = step.opacity) { size ->
-                        val layer = state.frameLayer ?: return@blurredDrawing
+                        val layer = state.activeFrameLayer() ?: return@blurredDrawing
                         // The layer is the whole screen with the picture in its middle.
                         scale(step.scale, step.scale, pivot = Offset(size.width / 2, size.height / 2)) {
                             drawLayer(layer)
@@ -740,6 +790,10 @@ private fun Modifier.blurredDrawing(
 ): Modifier = this
     // Laid out small, and scaled up to the box's size as it is drawn.
     .layout { measurable, constraints ->
+        if (!constraints.hasBoundedWidth || !constraints.hasBoundedHeight) {
+            val placeable = measurable.measure(constraints)
+            return@layout layout(placeable.width, placeable.height) { placeable.place(0, 0) }
+        }
         val shrink = shrinkFor(blur)
         val placeable = measurable.measure(
             Constraints.fixed(
@@ -755,7 +809,7 @@ private fun Modifier.blurredDrawing(
         scaleY = shrink
         transformOrigin = TransformOrigin(0f, 0f)
         val radius = blur.toPx() / shrink
-        renderEffect = BlurEffect(radius, radius, tileMode)
+        renderEffect = if (radius.isFinite() && radius > 0.05f) BlurEffect(radius, radius, tileMode) else null
         this.alpha = alpha
         clip = tileMode == TileMode.Clamp
     }
@@ -812,7 +866,7 @@ private class LightBlurNode(var radius: () -> Dp, var unbounded: Boolean) :
     override fun ContentDrawScope.draw() {
         val px = radius().toPx()
         val layer = layer
-        if (px <= 0f || layer == null) {
+        if (!px.isFinite() || px < 0.05f || layer == null || size.width <= 0f || size.height <= 0f) {
             if (unbounded) drawContent() else clipRect { this@draw.drawContent() }
             return
         }
@@ -884,9 +938,9 @@ fun BoxScope.FrostedVideoGlass(state: GlowSource, tint: Color) {
     Box(
         modifier = Modifier
             .matchParentSize()
-            .onGloballyPositioned { origin = it.positionIn(space) }
+            .onGloballyPositioned { it.positionIn(space)?.let { pos -> origin = pos } }
             .blurredDrawing(32.dp, tileMode = TileMode.Clamp) {
-                val layer = state.frameLayer ?: return@blurredDrawing
+                val layer = state.activeFrameLayer() ?: return@blurredDrawing
                 val at = state.frameOrigin ?: return@blurredDrawing
                 translate(at.x - origin.x, at.y - origin.y) { drawLayer(layer) }
             }
@@ -922,7 +976,7 @@ fun FrostedVideoBackdrop(
     Box(
         modifier = modifier
             .clipToBounds()
-            .onGloballyPositioned { origin.value = it.positionIn(space) }
+            .onGloballyPositioned { it.positionIn(space)?.let { pos -> origin.value = pos } }
             .drawWithCache {
                 val blurPx = blur.toPx()
                 val shrink = shrinkFor(blur)
@@ -930,8 +984,13 @@ fun FrostedVideoBackdrop(
                     kotlin.math.ceil(size.width / shrink).toInt().coerceAtLeast(1),
                     kotlin.math.ceil(size.height / shrink).toInt().coerceAtLeast(1)
                 )
+                val blurRadius = blurPx / shrink
                 val blurred = obtainGraphicsLayer().apply {
-                    renderEffect = BlurEffect(blurPx / shrink, blurPx / shrink, TileMode.Clamp)
+                    renderEffect = if (blurRadius.isFinite() && blurRadius > 0.05f) {
+                        BlurEffect(blurRadius, blurRadius, TileMode.Clamp)
+                    } else {
+                        null
+                    }
                     clip = true
                 }
                 val masked = obtainGraphicsLayer().apply {
@@ -945,8 +1004,8 @@ fun FrostedVideoBackdrop(
                 )
                 onDrawBehind {
                     val a = alpha().coerceIn(0f, 1f)
-                    if (a <= 0f) return@onDrawBehind
-                    val srcLayer = state.frameLayer ?: return@onDrawBehind
+                    if (a <= 0f || size.width <= 0f || size.height <= 0f) return@onDrawBehind
+                    val srcLayer = state.activeFrameLayer() ?: return@onDrawBehind
                     val srcAt = state.frameOrigin ?: return@onDrawBehind
                     val at = origin.value
                     blurred.record(small) {

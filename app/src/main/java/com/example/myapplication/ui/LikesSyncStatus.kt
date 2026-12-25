@@ -1,5 +1,6 @@
 package com.example.myapplication.ui
 
+/** Legacy pull-sync state (buttons removed from Settings; only [LikesPushState] remains active in Settings). */
 enum class SyncState {
     IDLE,
     FETCHING_LIKES,
@@ -8,11 +9,13 @@ enum class SyncState {
     FAILED
 }
 
+/** Legacy pull-sync source (buttons removed from Settings; kept for MusicViewModel compatibility). */
 enum class LikesSyncSource {
     SOUNDCLOUD,
     YANDEX
 }
 
+/** Legacy pull-sync status (buttons removed from Settings; only [LikesPushStatus] remains active in Settings). */
 data class LikesSyncStatus(
     val state: SyncState = SyncState.IDLE,
     val currentTrackIndex: Int = 0,

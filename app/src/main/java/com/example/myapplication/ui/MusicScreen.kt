@@ -67,6 +67,7 @@ import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.foundation.text.appendInlineContent
@@ -146,11 +147,15 @@ import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.ui.input.pointer.PointerEventPass
+import com.example.myapplication.data.ActionQueueNotice
 import com.example.myapplication.data.LyricLine
 import com.example.myapplication.data.YtAuth
 import com.example.myapplication.data.YtShelf
 import com.example.myapplication.data.SPOTIFY_LIKED
 import com.example.myapplication.data.SPOTIFY_PLAYLIST
+import com.example.myapplication.data.SOUNDCLOUD_LIKED_PLAYLIST_ID
+import com.example.myapplication.data.SoundCloudLikesAlbum
+import com.example.myapplication.data.isSoundCloudLiked
 import com.example.myapplication.data.spotifyId
 import com.example.myapplication.data.social.ShowcaseSlot
 import com.example.myapplication.data.isYtLikedMusic
@@ -222,7 +227,6 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.CleaningServices
-import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
@@ -659,8 +663,12 @@ fun MusicScreen(viewModel: MusicViewModel) {
         if (screen != AppScreen.HOME || selectedMix != null || selectedTrack != null) accountMenu.close()
     }
 
-    val downloadedTracks = remember(favorites) { favorites.filter { it.downloadState == DownloadState.DOWNLOADED } }
+    val downloadedTracks by viewModel.downloadedTracks.collectAsState()
     val downloadedIds = remember(downloadedTracks) { downloadedTracks.mapTo(HashSet()) { it.id } }
+    val soundCloudLikesAlbum by viewModel.soundCloudLikesAlbum.collectAsState()
+    val pendingActionsCount by viewModel.pendingActionsCount.collectAsState()
+    val actionQueueNotice by viewModel.actionQueueNotice.collectAsState()
+    val pendingActionsRetrying by viewModel.pendingActionsRetrying.collectAsState()
     val history by viewModel.history.collectAsState()
 
     // Checks the SoundCloud session whenever the app comes back, so a token that lapsed in the
@@ -785,8 +793,26 @@ fun MusicScreen(viewModel: MusicViewModel) {
                 }
             )
         }
+        val playlistBatchPicker = remember(playlists) {
+            PlaylistBatchPicker(
+                playlists = playlists,
+                onAddTracks = { target, tracksToAdd ->
+                    viewModel.addTracksToPlaylist(target.id, tracksToAdd)
+                },
+                onCreateAndAdd = { name, tracksToAdd ->
+                    viewModel.createPlaylistWithTracks(name, tracksToAdd)
+                }
+            )
+        }
+        var artistMultiSelectActive by remember { mutableStateOf(false) }
+        LaunchedEffect(screen) {
+            if (screen != AppScreen.ARTIST_DETAIL) artistMultiSelectActive = false
+        }
         androidx.compose.runtime.CompositionLocalProvider(
             LocalAlbumLibrary provides albumLibrary,
+            LocalPlaylistBatchPicker provides playlistBatchPicker,
+            LocalPlayerOpen provides (selectedTrack != null),
+            LocalMiniPlayerShown provides (currentTrackTitle != null),
             LocalOpenTrackMenu provides { track, extra -> trackMenuRequest = TrackMenuRequest(track, extra) },
             LocalFrostSources provides emptyList(),
             LocalNowPlaying provides NowPlaying(isPlaying, playingFrom, currentTrackId),
@@ -865,6 +891,7 @@ fun MusicScreen(viewModel: MusicViewModel) {
                             downloadedCount = downloadedTracks.size,
                             downloadedFolderArtworkUri = downloadedFolderArtworkUri,
                             history = history,
+                            soundCloudLikesAlbum = soundCloudLikesAlbum,
                             playlists = playlists,
                             yandexPlaylists = yandexPlaylists,
                             yandexShelves = yandexShelves,
@@ -923,6 +950,10 @@ fun MusicScreen(viewModel: MusicViewModel) {
                             onOpenHistory = {
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                 viewModel.openHistory()
+                            },
+                            onOpenSoundCloudLikes = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                viewModel.openSoundCloudLikesAlbum()
                             },
                             onOpenSettings = {
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -1086,6 +1117,7 @@ fun MusicScreen(viewModel: MusicViewModel) {
                 SearchScreen(
                     dockHidden = searchDockHidden,
                     title = showcasePick?.pickTitle ?: tr("Поиск"),
+                    allowMultiSelect = showcasePick == null,
                     query = searchQuery,
                     tracks = tracks,
                     favorites = favorites,
@@ -1242,6 +1274,13 @@ fun MusicScreen(viewModel: MusicViewModel) {
                             tracks.forEach(viewModel::deleteDownloadedTrack)
                         },
                         onImportTracks = viewModel::importLocalTracks,
+                        onReorderGroup = { req ->
+                            viewModel.reorderDownloadedTracks(
+                                selectedTrackIds = req.selectedIds,
+                                targetIndex = req.candidateIndex,
+                                anchorIndex = downloadedTracks.indexOfFirst { it.id == req.anchorTrackId }.takeIf { it >= 0 }
+                            )
+                        },
                         onShuffle = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             viewModel.playDownloadsShuffled()
@@ -1251,23 +1290,14 @@ fun MusicScreen(viewModel: MusicViewModel) {
                     )
 
                     AppScreen.SETTINGS -> {
-                        val soundcloudLikesSyncStatus by viewModel.soundcloudLikesSyncStatus.collectAsState()
-                        val yandexLikesSyncStatus by viewModel.yandexLikesSyncStatus.collectAsState()
                         val likesPushStatus by viewModel.likesPushStatus.collectAsState()
                         SettingsScreen(
                             onOpenTogether = { showTogether = true },
                             onOpenStats = { showStats = true },
                             settingsRepository = viewModel.settingsRepo,
-                            soundcloudLikesSyncStatus = soundcloudLikesSyncStatus,
                             likesPushStatus = likesPushStatus,
                             pushLikesToSoundCloud = viewModel::pushLikesToSoundCloud,
                             resetLikesPushStatus = viewModel::resetLikesPushStatus,
-                            yandexLikesSyncStatus = yandexLikesSyncStatus,
-                            startSoundCloudLikesSync = viewModel::startSoundCloudLikesSync,
-                            startYandexLikesSync = viewModel::startYandexLikesSync,
-                            stopLikesSync = viewModel::stopLikesSync,
-                            resetSoundCloudLikesSyncStatus = viewModel::resetSoundCloudLikesSyncStatus,
-                            resetYandexLikesSyncStatus = viewModel::resetYandexLikesSyncStatus,
                             onBack = {
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                 viewModel.closeSettings()
@@ -1336,6 +1366,17 @@ fun MusicScreen(viewModel: MusicViewModel) {
                                 onRemoveTrack = { track ->
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                     viewModel.removeTrackFromPlaylist(playlist.id, track.id)
+                                },
+                                onRenamePlaylist = { newName ->
+                                    viewModel.renamePlaylist(playlist.id, newName)
+                                },
+                                onReorderGroup = { req ->
+                                    viewModel.reorderPlaylistTracks(
+                                        playlistId = playlist.id,
+                                        selectedTrackIds = req.selectedIds,
+                                        targetIndex = req.candidateIndex,
+                                        anchorIndex = playlist.tracks.indexOfFirst { it.id == req.anchorTrackId }.takeIf { it >= 0 }
+                                    )
                                 },
                                 onChangeArtwork = { uri ->
                                     viewModel.updatePlaylistArtwork(playlist.id, uri)
@@ -1531,7 +1572,8 @@ fun MusicScreen(viewModel: MusicViewModel) {
                                 onShuffle = {
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                     viewModel.playShuffled(currentArtistTracks)
-                                }
+                                },
+                                onMultiSelectActiveChange = { active -> artistMultiSelectActive = active }
                             )
                         }
                         if (shownArtist == null && artistLoading) {
@@ -1643,14 +1685,14 @@ fun MusicScreen(viewModel: MusicViewModel) {
             val collectionShown = selectedMix != null || when (screen) {
                 AppScreen.PLAYLIST_DETAIL, AppScreen.YANDEX_PLAYLIST_DETAIL, AppScreen.YTM_SET_DETAIL,
                 AppScreen.DOWNLOADS, AppScreen.HISTORY -> true
-                AppScreen.ARTIST_DETAIL -> artistAlbumOpen != null
+                AppScreen.ARTIST_DETAIL -> artistAlbumOpen != null || artistMultiSelectActive
                 AppScreen.SEARCH -> searchOpenedPlaylist != null
                 else -> false
             }
             val miniPlayerLift by animateDpAsState(
                 targetValue = when {
                     collectionShown -> HomeToolbarClearance
-                    screen == AppScreen.HOME -> HomeToolbarClearance
+                    screen == AppScreen.HOME -> homeToolbarHeight() + 12.dp
                     searchTabsShown -> searchDockHeight(listOf(soundCloudConnected, hasYandexToken, ytMusicAccount != null, spotifyAccount != null).count { it } > 1) - 4.dp
                     screen == AppScreen.FRIENDS && selectedMix == null -> searchDockHeight(tabs = true) - 4.dp
                     screen == AppScreen.CHATS && selectedMix == null -> searchDockHeight(tabs = false) - 4.dp
@@ -1858,6 +1900,63 @@ fun MusicScreen(viewModel: MusicViewModel) {
                     )
                     }
                 }
+            }
+
+            // Smart offline action queue notice: Exception-Based banner floating above BOTH
+            // bottom chrome/MiniPlayer and the full-screen player under the thumb.
+            val pendingNoticeUi = remember(actionQueueNotice, pendingActionsCount, pendingActionsRetrying) {
+                when (val notice = actionQueueNotice) {
+                    is ActionQueueNotice.QueuedForNetwork -> PendingNoticeUiState(
+                        id = notice.id,
+                        kind = PendingNoticeKind.QUEUED_FOR_NETWORK,
+                        title = notice.message,
+                        detail = notice.detail,
+                        queuedCount = maxOf(notice.pendingCount, pendingActionsCount),
+                        retrying = pendingActionsRetrying
+                    )
+                    is ActionQueueNotice.RejectedByService -> PendingNoticeUiState(
+                        id = notice.id,
+                        kind = PendingNoticeKind.REJECTED_BY_SERVICE,
+                        title = notice.message,
+                        detail = notice.detail,
+                        queuedCount = 0,
+                        retrying = false
+                    )
+                    null -> null
+                }
+            }
+            val noticeOverOpaquePlayer = selectedTrack != null && !playerPulled
+            val noticeBottomLift by animateDpAsState(
+                targetValue = when {
+                    noticeOverOpaquePlayer -> 16.dp
+                    currentTrackTitle != null && !accountMenu.open -> miniPlayerLift + MiniPlayerHeight + 24.dp
+                    else -> miniPlayerLift + 16.dp
+                },
+                animationSpec = spring(dampingRatio = Spring.DampingRatioLowBouncy, stiffness = Spring.StiffnessMediumLow),
+                label = "pendingNoticeLift"
+            )
+            androidx.compose.runtime.CompositionLocalProvider(
+                LocalFrostSources provides if (noticeOverOpaquePlayer) emptyList() else listOf(screensFrost),
+                LocalGlass provides !noticeOverOpaquePlayer
+            ) {
+                PendingQueueNoticeBanner(
+                    notice = pendingNoticeUi,
+                    onRetryNow = viewModel::retryPendingActionsNow,
+                    onDismiss = viewModel::dismissActionQueueNotice,
+                    modifier = Modifier
+                        .align(if (sideways) Alignment.BottomEnd else Alignment.BottomCenter)
+                        .then(
+                            if (sideways) {
+                                Modifier
+                                    .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.End))
+                                    .width(LandscapePaneWidth)
+                            } else {
+                                Modifier
+                            }
+                        )
+                        .navigationBarsPadding()
+                        .padding(start = 16.dp, end = 16.dp, bottom = noticeBottomLift)
+                )
             }
         }
     }
@@ -2452,6 +2551,7 @@ private fun HomeScreen(
     downloadedCount: Int,
     downloadedFolderArtworkUri: String?,
     history: List<SoundCloudTrack>,
+    soundCloudLikesAlbum: SoundCloudLikesAlbum = SoundCloudLikesAlbum(),
     playlists: List<Playlist>,
     yandexPlaylists: List<SoundCloudPlaylist>,
     yandexShelves: List<YtShelf>,
@@ -2471,6 +2571,7 @@ private fun HomeScreen(
     onOpenSearch: (spotifySelected: Boolean) -> Unit,
     onOpenDownloads: () -> Unit,
     onOpenHistory: () -> Unit,
+    onOpenSoundCloudLikes: () -> Unit = {},
     onOpenSettings: () -> Unit,
     onOpenProfile: () -> Unit,
     onOpenFriends: (requests: Boolean) -> Unit,
@@ -2509,6 +2610,13 @@ private fun HomeScreen(
     // A shelf opened whole over its feed: by its service and its key, so that it shows what the
     // shelf holds now, not what it held when it was opened.
     var opened by remember { mutableStateOf<Pair<HomeService, String>?>(null) }
+    // Sideways «Моя форма» stays pure and clean; long-pressing the shape opens its frosted
+    // tuning card centered over home (just like the original MyWavePage).
+    var waveTuningOpen by remember { mutableStateOf(false) }
+    val homeLandscape = isLandscape()
+    LaunchedEffect(homeLandscape) {
+        if (!homeLandscape) waveTuningOpen = false
+    }
 
     val mixes = mixSection?.mixes.orEmpty()
     val stations = stationSection?.mixes.orEmpty()
@@ -2700,6 +2808,7 @@ private fun HomeScreen(
         downloadedCount,
         downloadedFolderArtworkUri,
         history,
+        soundCloudLikesAlbum,
         playlists,
         dlLead,
         soundCloudConnected,
@@ -2747,28 +2856,32 @@ private fun HomeScreen(
                     key = "device",
                     title = tr("На устройстве"),
                     kind = kind("device"),
-                    items = listOf(
-                        HeroItem(
-                            key = "downloads",
-                            title = tr("Скачанное"),
-                            subtitle = plural(downloadedCount, tr("трек"), tr("трека"), tr("треков")),
-                            artworkUrl = downloadedFolderArtworkUri,
-                            icon = Icons.Default.Download,
-                            source = "downloads",
-                            onClick = onOpenDownloads
-                        ),
-                        // What was listened to: its latest covers together, as a folder of them.
-                        HeroItem(
-                            key = "history",
-                            title = tr("История"),
-                            subtitle = if (history.isEmpty()) tr("Пока пусто") else plural(history.size, tr("трек"), tr("трека"), tr("треков")),
-                            artworkUrl = null,
-                            collage = recentCovers(history),
-                            icon = Icons.Default.History,
-                            source = "history",
-                            onClick = onOpenHistory
+                    items = buildList {
+                        add(
+                            HeroItem(
+                                key = "downloads",
+                                title = tr("Скачанное"),
+                                subtitle = plural(downloadedCount, tr("трек"), tr("трека"), tr("треков")),
+                                artworkUrl = downloadedFolderArtworkUri,
+                                icon = Icons.Default.Download,
+                                source = "downloads",
+                                onClick = onOpenDownloads
+                            )
                         )
-                    )
+                        // What was listened to: its latest covers together, as a folder of them.
+                        add(
+                            HeroItem(
+                                key = "history",
+                                title = tr("История"),
+                                subtitle = if (history.isEmpty()) tr("Пока пусто") else plural(history.size, tr("трек"), tr("трека"), tr("треков")),
+                                artworkUrl = null,
+                                collage = recentCovers(history),
+                                icon = Icons.Default.History,
+                                source = "history",
+                                onClick = onOpenHistory
+                            )
+                        )
+                    }
                 )
             )
             if (albums.isNotEmpty()) add(HomeShelf("albums", tr("Альбомы"), kind("albums"), albums.map(::item)))
@@ -2789,23 +2902,45 @@ private fun HomeScreen(
                 )
             )
             // Read-only playlists from each connected account, kept below local music.
-            if (soundCloudConnected && soundCloudPlaylists.isNotEmpty()) {
+            // SoundCloud Likes sits first in "Плейлисты SoundCloud", matching "Мне нравится"
+            // in Yandex, "Понравившиеся" in YouTube Music, and "Любимые треки" in Spotify.
+            if (soundCloudConnected || !soundCloudLikesAlbum.isEmpty) {
                 add(
                     HomeShelf(
                         key = "acc-soundcloud",
                         title = tr("Плейлисты SoundCloud"),
                         kind = ShelfKind.Squares,
-                        items = soundCloudPlaylists.map { set ->
-                            HeroItem(
-                                key = "dl-sc-${set.id}",
-                                title = set.title ?: tr("Без названия"),
-                                subtitle = set.trackCount.takeIf { it > 0 }?.let { plural(it, tr("трек"), tr("трека"), tr("треков")) }
-                                    ?: set.user?.username,
-                                artworkUrl = artworkUrlForSize(set.displayArtworkUrl, 210.dp),
-                                icon = Icons.AutoMirrored.Filled.QueueMusic,
-                                source = "set-${set.id}",
-                                onClick = { onOpenYtSet(set) }
+                        items = buildList {
+                            add(
+                                HeroItem(
+                                    key = "dl-sc-likes",
+                                    title = tr("Лайки SoundCloud"),
+                                    subtitle = if (soundCloudLikesAlbum.isEmpty) {
+                                        tr("Нажми, чтобы загрузить")
+                                    } else {
+                                        plural(soundCloudLikesAlbum.count, tr("трек"), tr("трека"), tr("треков"))
+                                    },
+                                    artworkUrl = soundCloudLikesAlbum.artworkUrl,
+                                    collage = soundCloudLikesAlbum.collageArtworkUrls,
+                                    icon = Icons.Rounded.Favorite,
+                                    source = "set-$SOUNDCLOUD_LIKED_PLAYLIST_ID",
+                                    onClick = onOpenSoundCloudLikes
+                                )
                             )
+                            soundCloudPlaylists.forEach { set ->
+                                add(
+                                    HeroItem(
+                                        key = "dl-sc-${set.id}",
+                                        title = set.title ?: tr("Без названия"),
+                                        subtitle = set.trackCount.takeIf { it > 0 }?.let { plural(it, tr("трек"), tr("трека"), tr("треков")) }
+                                            ?: set.user?.username,
+                                        artworkUrl = artworkUrlForSize(set.displayArtworkUrl, 210.dp),
+                                        icon = Icons.AutoMirrored.Filled.QueueMusic,
+                                        source = "set-${set.id}",
+                                        onClick = { onOpenYtSet(set) }
+                                    )
+                                )
+                            }
                         }
                     )
                 )
@@ -2930,12 +3065,16 @@ private fun HomeScreen(
         }
         UpdateBanner(
             updates = updates,
+            onOpenBackupSettings = onOpenSettings,
             modifier = Modifier.padding(start = 16.dp, top = 8.dp, end = 16.dp)
         )
     }
     val landscape = isLandscape()
+    val toolbarHeight = homeToolbarHeight()
+    val toolbarClearance = toolbarHeight + 12.dp
+    val homeFeedBottomRoom = toolbarClearance + MiniPlayerHeight + 12.dp + 16.dp
     // What floats over the foot of the feed: the toolbar, and the mini player on it while it shows.
-    val chrome = if (miniPlayerShown) FeedBottomRoom else HomeToolbarClearance + 20.dp
+    val chrome = if (miniPlayerShown) homeFeedBottomRoom else toolbarClearance + 20.dp
 
     // Under a shelf opened whole: dimmed as it comes, there again at once while it is pulled
     // away, and once it has settled not drawn at all, nor moving by itself.
@@ -3018,7 +3157,9 @@ private fun HomeScreen(
                     listState = feedStates.getValue(shown),
                     header = header,
                     chrome = chrome,
-                    notices = notices,
+                    feedBottomRoom = homeFeedBottomRoom,
+                    notices = if (header) notices else ({}),
+                    onOpenWaveTuning = { waveTuningOpen = true },
                     onOpenShelf = { shelf ->
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         opened = shown to shelf.key
@@ -3028,10 +3169,17 @@ private fun HomeScreen(
                 }
             }
             if (landscape) {
-                // Sideways the shelves on the left, and on the right, by the thumb, the service's
-                // name over the mini player and the toolbar at the foot.
+                // Sideways: the huge hero + shelves feed on the left (with the same magnetic snap
+                // as upright), and on the right, by the thumb, the service's header and notices
+                // over the mini player and the toolbar at the foot.
                 Row(modifier = pageModifier) {
-                    feed(Modifier.weight(1f).fillMaxHeight(), false)
+                    feed(
+                        Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Start)),
+                        false
+                    )
                     Column(
                         modifier = Modifier
                             .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.End))
@@ -3041,6 +3189,7 @@ private fun HomeScreen(
                             .padding(top = 12.dp)
                     ) {
                         FeedHeader(service = shown, line = line)
+                        notices()
                     }
                 }
             } else {
@@ -3082,6 +3231,13 @@ private fun HomeScreen(
     }
 
         androidx.compose.runtime.CompositionLocalProvider(LocalFrostSources provides backdrop + feedFrost) {
+        if (landscape) {
+            LandscapeWaveTuningOverlay(
+                visible = waveTuningOpen,
+                wave = wave,
+                onDismiss = { waveTuningOpen = false }
+            )
+        }
         // Over home, under the toolbar: the avatar's button stays where it is, the menu's toggle.
         AccountMenuOverlay(
             state = accountMenu,
@@ -3093,7 +3249,7 @@ private fun HomeScreen(
                     if (isLandscape()) Modifier.windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.End)) else Modifier
                 )
                 // At the toolbar's margin, over the button and a gap.
-                .padding(end = 16.dp, bottom = 16.dp + 64.dp + 12.dp)
+                .padding(end = 16.dp, bottom = 16.dp + toolbarClearance)
         )
         HomeToolbar(
             services = services,
@@ -3177,6 +3333,7 @@ private fun HomeScreen(
 
 // A shelf's room above and below it, and the edges its rows keep.
 private val ShelfTop = 24.dp
+private val ShelfTopLandscape = 8.dp
 private val ShelfBottom = 4.dp
 private val ShelfEdge = 20.dp
 private val ShelfGap = 12.dp
@@ -3195,11 +3352,14 @@ private class ShelfMetrics(width: Dp, height: Dp) {
     val stage: Dp = minOf(width - (16.dp + HeroStrip + HeroGap) * 2, height * 0.46f).coerceIn(200.dp, 440.dp)
     val square: Dp = ((width - ShelfEdge - ShelfGap * 2) / 2.55f).coerceIn(112.dp, 210.dp)
     val circle: Dp = square * 0.92f
-    val live: Dp = ((width - ShelfEdge * 2) * 0.84f).coerceIn(240.dp, 460.dp)
+    // 16:9 broadcast card: wide enough that the next broadcast peeks cleanly, capped by height sideways.
+    val live: Dp = minOf((width - ShelfEdge * 2) * 0.84f, height * 0.56f * (16f / 9f)).coerceIn(240.dp, 460.dp)
+    // Room after the last broadcast so it aligns to ShelfEdge instead of stopping halfway between two.
+    val liveEnd: Dp = (width - ShelfEdge - live).coerceAtLeast(ShelfEdge)
     val trackRow: Dp = (width - ShelfEdge * 2 - 32.dp).coerceIn(260.dp, 440.dp)
     val genreWidth: Dp = ((width - ShelfEdge - ShelfGap) / 2.3f).coerceIn(150.dp, 260.dp)
     val genreHeight: Dp = genreWidth * 0.5f
-    val wave: Dp = minOf(width * 0.64f, height * 0.42f).coerceIn(220.dp, 360.dp)
+    val wave: Dp = minOf(width * 0.64f, height * 0.42f).coerceIn(160.dp, 360.dp)
     // A page of two collections (see ShelfBlocks): short of the width by the next page's covers
     // looking in. Sideways the two covers keep to the height, for a shelf's name to show over them.
     val blockPage: Dp = (width - ShelfEdge - ShelfGap - BlockPeek).coerceIn(240.dp, 460.dp)
@@ -3256,26 +3416,31 @@ private fun ServiceFeed(
     // What floats over the foot of the screen, which the hero keeps clear of: the toolbar, and the
     // mini player on it while something plays.
     chrome: Dp,
+    feedBottomRoom: Dp = FeedBottomRoom,
     notices: @Composable () -> Unit,
+    onOpenWaveTuning: () -> Unit = {},
     onOpenShelf: (HomeShelf) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val landscape = !header
     val top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val waveHero = wave != null && waveLeads
-    val heroShelf = if (header && !waveHero) shelves.firstOrNull()?.takeIf { it.kind == ShelfKind.Stage } else null
-    val heroPage = header && (waveHero || heroShelf != null)
+    val heroShelf = if (!waveHero) shelves.firstOrNull()?.takeIf { it.kind == ShelfKind.Stage } else null
+    val heroPage = waveHero || heroShelf != null
     // «Моя форма» given up the hero's page: the first shelf under it.
     val waveShelf = if (heroPage && !waveHero) wave else null
     val rest = if (heroShelf != null) shelves.drop(1) else shelves
     val density = LocalDensity.current
-    // How tall the hero's page came out, and where the shelves rest: the page scrolled away but for
-    // the strip the bar at the top covers, so the first shelf's name stands right under the bar.
+    // How tall the hero's page came out, and where the shelves rest: upright, the collapsing bar
+    // covers the top strip so shelves settle HeroPageOverlap below it; sideways, the service name
+    // sits in the right pane so shelves settle right at the top with a tiny 4dp overlap so item 0
+    // stays anchored in the viewport.
     var heroPx by remember { mutableIntStateOf(0) }
-    val overlapPx = with(density) { HeroPageOverlap.toPx() }
+    val overlapPx = with(density) { (if (landscape) 4.dp else HeroPageOverlap).toPx() }
     val shelvesAt = { (heroPx - overlapPx).coerceAtLeast(0f) }
     val downAt = remember { floatArrayOf(Float.MAX_VALUE) }
-    val magnet = rememberHeroMagnet(listState, shelvesAt) { downAt[0] }
+    val magnet = rememberHeroMagnet(listState, shelvesAt, { heroPx }) { downAt[0] }
     // 0 on the hero, 1 once the shelves have it: read as it is drawn.
     val away = {
         val at = shelvesAt()
@@ -3294,7 +3459,7 @@ private fun ServiceFeed(
         val viewportPx = with(density) { maxHeight.roundToPx() }
         // Sideways nothing floats over the feed's foot — the toolbar and the mini player stand in
         // the pane beside it — so it needn't keep clear of them.
-        val footRoom = if (header) FeedBottomRoom else 24.dp
+        val footRoom = if (header) feedBottomRoom else 24.dp
         val paddingPx = with(density) { (top + 8.dp + bottom + footRoom).roundToPx() }
         LazyColumn(
             state = listState,
@@ -3305,10 +3470,10 @@ private fun ServiceFeed(
                         Modifier.pointerInput(listState) {
                             awaitEachGesture {
                                 awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                                downAt[0] = if (listState.firstVisibleItemIndex == 0) {
-                                    listState.firstVisibleItemScrollOffset.toFloat()
-                                } else {
-                                    Float.MAX_VALUE
+                                downAt[0] = when (listState.firstVisibleItemIndex) {
+                                    0 -> listState.firstVisibleItemScrollOffset.toFloat()
+                                    1 -> if (heroPx > 0) (heroPx + listState.firstVisibleItemScrollOffset).toFloat() else Float.MAX_VALUE
+                                    else -> Float.MAX_VALUE
                                 }
                             }
                         }
@@ -3326,23 +3491,40 @@ private fun ServiceFeed(
                 item(key = "hero", contentType = "hero") {
                     HeroPage(
                         height = pageHeight,
-                        bottomRoom = bottom + chrome,
+                        bottomRoom = if (landscape) bottom else bottom + chrome,
                         peek = rest.isNotEmpty() || waveShelf != null,
                         away = away,
+                        landscape = landscape,
+                        waveHero = waveHero,
                         top = {
                             HeroTitle(
                                 service = service,
                                 title = if (waveHero) tr("Моя форма") else heroShelf?.title.orEmpty(),
                                 live = heroShelf?.live == true,
-                                waveSources = if (waveHero && wave?.multiMode == true) wave.selectedSources else emptyList()
+                                waveSources = if (waveHero && wave?.multiMode == true) wave.selectedSources else emptyList(),
+                                compact = landscape
                             )
                             notices()
                         },
                         hero = { size ->
                             if (wave != null && waveHero) {
-                                WaveHero(wave = wave, isPlaying = isPlaying, size = size)
+                                if (landscape) {
+                                    WaveHeroLandscape(
+                                        wave = wave,
+                                        isPlaying = isPlaying,
+                                        size = size,
+                                        onLongPress = onOpenWaveTuning
+                                    )
+                                } else {
+                                    WaveHero(wave = wave, isPlaying = isPlaying, size = size)
+                                }
                             } else if (heroShelf != null) {
-                                StageHero(shelf = heroShelf, size = size, onOpen = { onOpenShelf(heroShelf) })
+                                StageHero(
+                                    shelf = heroShelf,
+                                    size = size,
+                                    onOpen = { onOpenShelf(heroShelf) },
+                                    landscape = landscape
+                                )
                             }
                         },
                         modifier = Modifier.onSizeChanged { heroPx = it.height }
@@ -3419,9 +3601,11 @@ private val HeroMagnetFling = 400.dp
 // What shows of the shelf after the hero over the mini player and the toolbar: its name, and the
 // room over it.
 private val HeroPeek = ShelfTop + 48.dp
+private val HeroPeekLandscape = ShelfTopLandscape + 48.dp
 
 // Between the section's name and the hero, at the least.
 private val HeroTopGap = 16.dp
+private val HeroTopGapLandscape = 8.dp
 
 /**
  * The hero's page of a service's feed: [top] at the top — the service, the section's name large in
@@ -3444,7 +3628,9 @@ private fun HeroPage(
     away: () -> Float,
     top: @Composable () -> Unit,
     hero: @Composable (size: Dp) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    landscape: Boolean = false,
+    waveHero: Boolean = false
 ) {
     // The mini player comes and goes: the hero rises over it and settles back, on a spring.
     val room by animateDpAsState(
@@ -3457,18 +3643,30 @@ private fun HeroPage(
         val loose = Constraints(maxWidth = width)
         val topPlaced = subcompose("top") { Column { top() } }.map { it.measure(loose) }
         val roomPx = room.roundToPx()
-        val peekPx = HeroPeek.roundToPx()
         val heightPx = height.roundToPx()
-        // Where the hero may stand: under the name, over the shelf looking in — kept for it on every
-        // page, one with no shelf after the hero too, for the hero to stand where the others' do.
-        val from = topPlaced.sumOf { it.height } + HeroTopGap.roundToPx()
-        val area = heightPx - roomPx - peekPx - from
-        val captionPx = HeroCaptionHeight.roundToPx()
-        val wavePx = (WaveChoicesHeight + 10.dp).roundToPx()
-        // The wave's choices may go down over the shelf looking in: on its page the shelf is lower.
-        val widest = width - ((HeroStrip + HeroGap + 8.dp) * 2).roundToPx()
-        val sizePx = minOf(widest, area + peekPx - wavePx, HeroMaxSize.roundToPx()).coerceAtLeast(HeroMinSize.roundToPx())
-        val offset = minOf((area - sizePx - captionPx) / 2, area + peekPx - sizePx - wavePx).coerceAtLeast(0)
+        val peekPx = (if (landscape) HeroPeekLandscape else HeroPeek).roundToPx()
+        val from = topPlaced.sumOf { it.height } + (if (landscape) HeroTopGapLandscape else HeroTopGap).roundToPx()
+        val area = (heightPx - roomPx - peekPx - from).coerceAtLeast(0)
+        val sizePx: Int
+        val offset: Int
+        if (landscape) {
+            val captionPx = if (waveHero) 0 else HeroCaptionHeightLandscape.roundToPx()
+            val widest = if (waveHero) {
+                width - (ShelfEdge * 2).roundToPx()
+            } else {
+                width - ((HeroStrip + HeroGap + 8.dp) * 2).roundToPx()
+            }
+            sizePx = minOf(widest, area - captionPx, HeroMaxSizeLandscape.roundToPx())
+                .coerceAtLeast(HeroMinSizeLandscape.roundToPx())
+            offset = ((area - sizePx - captionPx) / 2).coerceAtLeast(0)
+        } else {
+            val captionPx = HeroCaptionHeight.roundToPx()
+            val wavePx = (WaveChoicesHeight + 10.dp).roundToPx()
+            // The wave's choices may go down over the shelf looking in: on its page the shelf is lower.
+            val widest = width - ((HeroStrip + HeroGap + 8.dp) * 2).roundToPx()
+            sizePx = minOf(widest, area + peekPx - wavePx, HeroMaxSize.roundToPx()).coerceAtLeast(HeroMinSize.roundToPx())
+            offset = minOf((area - sizePx - captionPx) / 2, area + peekPx - sizePx - wavePx).coerceAtLeast(0)
+        }
         val heroPlaced = subcompose("hero") {
             Box(
                 modifier = Modifier
@@ -3503,9 +3701,12 @@ private fun HeroPage(
 // The hero's size, however much room there is or isn't.
 private val HeroMinSize = 200.dp
 private val HeroMaxSize = 360.dp
+private val HeroMinSizeLandscape = 148.dp
+private val HeroMaxSizeLandscape = 320.dp
 
 // Under the hero's covers: the one in front's name and what it is, and the way to all of them.
 private val HeroCaptionHeight = 64.dp
+private val HeroCaptionHeightLandscape = 52.dp
 
 // The section's name over the hero: as tall for one line as for two.
 private val HeroTitleHeight = 64.dp
@@ -3513,15 +3714,55 @@ private val HeroTitleHeight = 64.dp
 /**
  * Over the hero, as the old home had it: the service in small capitals with its mark, and the
  * section's name large in the middle — in a box as tall for one line as for two, for every
- * service's hero to stand at the same height.
+ * service's hero to stand at the same height. Sideways ([compact]) the service's name already
+ * stands in the right pane, so only a crisp single-line section title sits above the huge hero.
  */
 @Composable
 private fun HeroTitle(
     service: HomeService,
     title: String,
     live: Boolean,
-    waveSources: List<WaveSource> = emptyList()
+    waveSources: List<WaveSource> = emptyList(),
+    compact: Boolean = false
 ) {
+    if (compact) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = ShelfEdge, top = 4.dp, end = ShelfEdge)
+                .height(34.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (live) Box(modifier = Modifier.size(10.dp).background(Color(0xFFFF3B30), CircleShape))
+                if (waveSources.size > 1) {
+                    waveSources.forEach { source ->
+                        Icon(
+                            imageVector = waveSourceMark(source),
+                            contentDescription = null,
+                            tint = PanelColors.accent,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                }
+                val long = title.length > 16
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.displaySmall.copy(
+                        fontSize = if (long) 20.sp else 24.sp,
+                        lineHeight = 28.sp
+                    ),
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+        return
+    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -3593,7 +3834,8 @@ private val WaveChoicesHeight = 160.dp
 /** «Моя форма» as a shelf among the others: its name, mode/sources, and the shape. */
 @Composable
 private fun WaveShelfRow(wave: HomeWave, isPlaying: Boolean) {
-    Column(modifier = Modifier.padding(top = ShelfTop, bottom = ShelfBottom)) {
+    val shelfTop = if (isLandscape()) ShelfTopLandscape else ShelfTop
+    Column(modifier = Modifier.padding(top = shelfTop, bottom = ShelfBottom)) {
         ShelfHeader(
             title = tr("Моя форма"),
             count = null,
@@ -3659,18 +3901,216 @@ private fun WaveHero(wave: HomeWave, isPlaying: Boolean, size: Dp) {
 }
 
 /**
+ * «Моя форма» sideways: pure minimalism — only the huge spinning shape centered on the left feed
+ * with magnetic snap to the shelves. Tap toggles playback; long-press opens the frosted-glass
+ * tuning overlay (mood/familiarity or Multi-Wave sources), just like early YouCloud.
+ */
+@Composable
+private fun WaveHeroLandscape(
+    wave: HomeWave,
+    isPlaying: Boolean,
+    size: Dp,
+    onLongPress: () -> Unit
+) {
+    val playing = wave.on && isPlaying
+    val colors = MaterialTheme.colorScheme
+    val haptic = LocalHapticFeedback.current
+    val mood = if (!wave.multiMode) WaveTuning.moods.firstOrNull { it.seed == wave.picks[WaveTuning.MOOD] } else null
+    val (lobes, depth) = if (wave.multiMode) {
+        waveShapeForSources(wave.selectedSources)
+    } else {
+        (mood?.lobes ?: 8) to (mood?.depth ?: 0.07f)
+    }
+    val latestOnToggle by rememberUpdatedState(wave.onToggle)
+    val latestOnLongPress by rememberUpdatedState(onLongPress)
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = ShelfEdge),
+        contentAlignment = Alignment.Center
+    ) {
+        Box(
+            modifier = Modifier
+                .size(size)
+                .pointerInput(Unit) {
+                    detectTapGestures(
+                        onTap = { latestOnToggle() },
+                        onLongPress = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            latestOnLongPress()
+                        }
+                    )
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            WaveShape(
+                lobes = lobes,
+                depth = depth,
+                light = androidx.compose.ui.graphics.lerp(colors.primary, Color.White, 0.3f),
+                color = colors.primary,
+                playing = playing,
+                modifier = Modifier.fillMaxSize()
+            )
+            val corner by animateFloatAsState(
+                targetValue = if (playing) 30f else 50f,
+                animationSpec = spring(dampingRatio = 0.45f, stiffness = 420f),
+                label = "wavePlayCornerLandscape"
+            )
+            Surface(
+                shape = RoundedCornerShape(percent = corner.roundToInt().coerceIn(0, 50)),
+                color = colors.onPrimary,
+                contentColor = colors.primary,
+                modifier = Modifier
+                    .size(size * 0.36f)
+                    .pointerInput(Unit) {
+                        detectTapGestures(
+                            onTap = { latestOnToggle() },
+                            onLongPress = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                latestOnLongPress()
+                            }
+                        )
+                    }
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    if (wave.starting) {
+                        AppLoadingIndicator(
+                            modifier = Modifier.size(size * 0.22f),
+                            color = colors.primary
+                        )
+                    } else {
+                        Icon(
+                            imageVector = if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                            contentDescription = if (playing) tr("Пауза") else tr("Слушать"),
+                            modifier = Modifier.size(size * 0.19f)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Centered frosted-glass tuning popup opened by long-pressing «Моя форма» in landscape mode.
+ * Supports both Yandex Wave (mood + familiarity) and Multi-Wave v2 (source selector).
+ */
+@Composable
+private fun BoxScope.LandscapeWaveTuningOverlay(
+    visible: Boolean,
+    wave: HomeWave,
+    onDismiss: () -> Unit
+) {
+    val haptic = LocalHapticFeedback.current
+    val covered = LocalCovered.current
+    val hidden by remember(covered) { derivedStateOf(covered) }
+    BackHandler(enabled = visible && !hidden) { onDismiss() }
+    val scrim by animateFloatAsState(if (visible) 1f else 0f, tween(180), label = "waveTuningScrim")
+    if (!visible && scrim == 0f) return
+    Box(
+        modifier = Modifier
+            .matchParentSize()
+            .drawBehind { drawRect(Color.Black, alpha = 0.42f * scrim) }
+            .then(
+                if (visible) {
+                    Modifier.clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = onDismiss
+                    )
+                } else {
+                    Modifier
+                }
+            )
+    )
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(tween(160)) + scaleIn(spring(dampingRatio = 0.72f, stiffness = 520f), initialScale = 0.88f),
+        exit = fadeOut(tween(120)) + scaleOut(tween(140), targetScale = 0.94f),
+        modifier = Modifier.align(Alignment.Center)
+    ) {
+        val shape = RoundedCornerShape(32.dp)
+        val container = MaterialTheme.colorScheme.surfaceContainerHigh
+        Column(
+            modifier = Modifier
+                .padding(horizontal = 24.dp, vertical = 16.dp)
+                .widthIn(max = 460.dp)
+                .fillMaxWidth()
+                .glassOr(shape, container, glassAlpha = 0.78f)
+                .background(glassFill(container), shape)
+                .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {}
+                .padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = if (wave.multiMode) tr("Мультиволна") else tr("Настроить волну"),
+                    style = MaterialTheme.typography.titleLarge,
+                    modifier = Modifier.weight(1f)
+                )
+                Surface(
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onDismiss()
+                    },
+                    modifier = Modifier.size(36.dp),
+                    shape = CircleShape,
+                    color = PanelColors.content.copy(alpha = 0.12f),
+                    contentColor = PanelColors.content
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = tr("Закрыть"),
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+            if (wave.multiMode) {
+                WaveSourceSelector(
+                    available = wave.availableSources,
+                    selected = wave.selectedSources,
+                    onToggle = { source ->
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        wave.onToggleSource(source)
+                    },
+                    onSelectAll = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        wave.onSelectAllSources()
+                    }
+                )
+            } else {
+                WaveChoices(
+                    picks = wave.picks,
+                    onPick = { key, seed ->
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        wave.onPick(key, seed)
+                    },
+                    onReset = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        wave.onReset()
+                    }
+                )
+            }
+        }
+    }
+}
+
+/**
  * A service's first shelf as its hero: its covers on the stage, [size] each, the one in front's
  * name under them and the way to all of them beside it — or what stands in for them.
  */
 @Composable
-private fun StageHero(shelf: HomeShelf, size: Dp, onOpen: () -> Unit) {
+private fun StageHero(shelf: HomeShelf, size: Dp, onOpen: () -> Unit, landscape: Boolean = false) {
+    val captionHeight = if (landscape) HeroCaptionHeightLandscape else HeroCaptionHeight
     when {
         shelf.note != null -> Box(
-            modifier = Modifier.fillMaxWidth().height(size + HeroCaptionHeight),
+            modifier = Modifier.fillMaxWidth().height(size + captionHeight),
             contentAlignment = Alignment.Center
         ) { ShelfNoteView(shelf.note) }
         shelf.items.isEmpty() -> Box(
-            modifier = Modifier.fillMaxWidth().height(size + HeroCaptionHeight),
+            modifier = Modifier.fillMaxWidth().height(size + captionHeight),
             contentAlignment = Alignment.Center
         ) {
             AppLoadingIndicator(modifier = Modifier.size(80.dp))
@@ -3709,6 +4149,7 @@ private fun StageHero(shelf: HomeShelf, size: Dp, onOpen: () -> Unit) {
                 items = shelf.items,
                 cover = size,
                 hero = true,
+                compactCaption = landscape,
                 action = if (shelf.openable) {
                     { ShelfAllButton(title = shelf.title, count = shelf.count, onClick = onOpen) }
                 } else {
@@ -3733,6 +4174,7 @@ private class HeroMagnet(
     private val decay: androidx.compose.animation.core.DecayAnimationSpec<Float>,
     private val scope: kotlinx.coroutines.CoroutineScope,
     private val shelvesAt: () -> Float,
+    private val heroHeightPx: () -> Int,
     // How far into the hero's page the feed was as the finger came down; past it, MAX_VALUE.
     private val downAt: () -> Float,
     // Down this little from the shelves' top still counts as at it.
@@ -3742,9 +4184,12 @@ private class HeroMagnet(
     private val landed: Float,
     private val onLanded: () -> Unit
 ) : androidx.compose.foundation.gestures.FlingBehavior {
-    // How far into the hero's page the feed is; null once the page has gone by.
-    private fun position(): Float? =
-        if (listState.firstVisibleItemIndex == 0) listState.firstVisibleItemScrollOffset.toFloat() else null
+    // How far into the hero's page the feed is; null once well past the hero.
+    private fun position(): Float? = when (listState.firstVisibleItemIndex) {
+        0 -> listState.firstVisibleItemScrollOffset.toFloat()
+        1 -> heroHeightPx().takeIf { it > 0 }?.let { (it + listState.firstVisibleItemScrollOffset).toFloat() }
+        else -> null
+    }
 
     // The feed on its way to its place (see glide), while it is.
     private var gliding: kotlinx.coroutines.Job? = null
@@ -3808,7 +4253,9 @@ private class HeroMagnet(
             ) { value, _ ->
                 // A finger has the feed, or something else scrolls it: the settle gives way.
                 if (listState.isScrollInProgress) throw kotlinx.coroutines.CancellationException("The feed is scrolled")
-                listState.requestScrollToItem(0, value.roundToInt().coerceAtLeast(0))
+                val heroH = heroHeightPx()
+                val clamped = if (heroH > 0) value.roundToInt().coerceIn(0, (heroH - 1).coerceAtLeast(0)) else value.roundToInt().coerceAtLeast(0)
+                listState.requestScrollToItem(0, clamped)
                 if (!ticked && kotlin.math.abs(to - value) < landed) {
                     ticked = true
                     onLanded()
@@ -3823,6 +4270,7 @@ private class HeroMagnet(
 private fun rememberHeroMagnet(
     listState: androidx.compose.foundation.lazy.LazyListState,
     shelvesAt: () -> Float,
+    heroHeightPx: () -> Int,
     downAt: () -> Float
 ): androidx.compose.foundation.gestures.FlingBehavior {
     val decay = androidx.compose.animation.rememberSplineBasedDecay<Float>()
@@ -3832,10 +4280,11 @@ private fun rememberHeroMagnet(
     val topSlop = with(density) { 24.dp.toPx() }
     val landed = with(density) { 8.dp.toPx() }
     val currentShelvesAt by rememberUpdatedState(shelvesAt)
+    val currentHeroHeightPx by rememberUpdatedState(heroHeightPx)
     val currentDownAt by rememberUpdatedState(downAt)
     val scope = rememberCoroutineScope()
     return remember(listState, decay, scope, minFling, topSlop, landed, haptic) {
-        HeroMagnet(listState, decay, scope, { currentShelvesAt() }, { currentDownAt() }, topSlop, minFling, landed) {
+        HeroMagnet(listState, decay, scope, { currentShelvesAt() }, { currentHeroHeightPx() }, { currentDownAt() }, topSlop, minFling, landed) {
             haptic.performHapticFeedback(HapticFeedbackType.SegmentTick)
         }
     }
@@ -4017,15 +4466,19 @@ private fun ShelfDots(position: ShelfPosition) {
 @Composable
 private fun ShelfView(shelf: HomeShelf, onOpen: () -> Unit) {
     val metrics = LocalShelfMetrics.current
+    val shelfTop = if (isLandscape()) ShelfTopLandscape else ShelfTop
     // Collections as pages of two (see ShelfBlocks); the stage's too, where it isn't the hero.
     val blocks = shelf.kind == ShelfKind.Stage || shelf.kind == ShelfKind.Squares || shelf.kind == ShelfKind.Circles
     // The genres' charts as pages of four (see ShelfGenrePages).
     val genres = shelf.kind == ShelfKind.Genres
+    // 16:9 broadcasts as one card per page (see ShelfLivePages) so free-swipe-off always steps 1 -> 2 -> 3.
+    val live = shelf.kind == ShelfKind.Live
     val shown = shelf.note == null && shelf.items.isNotEmpty()
     val pages = when {
         !shown -> null
         blocks -> rememberPagerState { (shelf.items.size + 1) / 2 }
         genres -> rememberPagerState { (shelf.items.size + 3) / 4 }
+        live -> rememberPagerState { shelf.items.size }
         else -> null
     }
     // Every row's place by its name, whatever it is a row of: pages, columns of songs or genres,
@@ -4038,7 +4491,7 @@ private fun ShelfView(shelf: HomeShelf, onOpen: () -> Unit) {
         shelf.kind == ShelfKind.Tracks -> rememberShelfPosition(gridState, shelf.items.size, rows = 3)
         else -> rememberShelfPosition(rowState, shelf.items.size)
     }
-    Column(modifier = Modifier.fillMaxWidth().padding(top = ShelfTop, bottom = ShelfBottom)) {
+    Column(modifier = Modifier.fillMaxWidth().padding(top = shelfTop, bottom = ShelfBottom)) {
         ShelfHeader(
             title = shelf.title,
             count = shelf.count.takeIf { shelf.note == null },
@@ -4049,6 +4502,7 @@ private fun ShelfView(shelf: HomeShelf, onOpen: () -> Unit) {
         when {
             shelf.note != null -> ShelfNoteView(shelf.note)
             shelf.items.isEmpty() -> ShelfLoading(shelf.kind)
+            pages != null && live -> ShelfLivePages(shelf.items, pages)
             pages != null && genres -> ShelfGenrePages(shelf.items, pages)
             pages != null -> ShelfBlocks(shelf.items, pages, round = shelf.kind == ShelfKind.Circles)
             else -> when (shelf.kind) {
@@ -4059,6 +4513,38 @@ private fun ShelfView(shelf: HomeShelf, onOpen: () -> Unit) {
                 ShelfKind.Genres -> ShelfGrid(shelf.items, gridState, rows = 2, rowHeight = metrics.genreHeight, gap = ShelfGap) { ShelfGenre(it, Modifier.width(metrics.genreWidth)) }
             }
         }
+    }
+}
+
+/**
+ * 16:9 broadcasts as one card per page going sideways (same deliberate pager physics as
+ * [ShelfBlocks] and [ShelfGenrePages]): with free swipe off, each swipe advances cleanly by
+ * exactly one broadcast (1 -> 2 -> 3) and aligns it at [ShelfEdge], never splitting 50/50 or
+ * jumping straight to the third stream.
+ */
+@Composable
+private fun ShelfLivePages(items: List<HeroItem>, state: androidx.compose.foundation.pager.PagerState) {
+    val metrics = LocalShelfMetrics.current
+    HorizontalPager(
+        state = state,
+        pageSize = androidx.compose.foundation.pager.PageSize.Fixed(metrics.live),
+        contentPadding = PaddingValues(start = ShelfEdge, end = metrics.liveEnd),
+        pageSpacing = ShelfGap,
+        key = { items.getOrNull(it)?.key ?: it },
+        flingBehavior = rememberDeliberateFling(
+            androidx.compose.foundation.pager.PagerDefaults.flingBehavior(
+                state = state,
+                pagerSnapDistance = androidx.compose.foundation.pager.PagerSnapDistance.atMost(ShelfSwipe.pages)
+            ),
+            state
+        ),
+        verticalAlignment = Alignment.Top,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 8.dp, bottom = 4.dp)
+            .nestedScroll(rememberSidewaysEdge())
+    ) { page ->
+        items.getOrNull(page)?.let { ShelfLive(it, fill = true) }
     }
 }
 
@@ -4569,6 +5055,16 @@ private fun ShelfLoading(kind: ShelfKind) {
         }
         return
     }
+    if (kind == ShelfKind.Live) {
+        Box(
+            modifier = Modifier
+                .padding(start = ShelfEdge, top = 8.dp, end = ShelfEdge, bottom = 4.dp)
+                .width(metrics.live)
+                .aspectRatio(16f / 9f)
+                .background(placeholder, RoundedCornerShape(24.dp))
+        )
+        return
+    }
     Row(
         modifier = Modifier.fillMaxWidth().padding(start = ShelfEdge, top = 8.dp, end = ShelfEdge, bottom = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(ShelfGap)
@@ -4673,6 +5169,23 @@ private val SERVICE_SWIPE_VELOCITY = 300.dp
 private val SERVICE_SWIPE_MIN_FLICK = 12.dp
 
 /**
+ * Responsive height for [HomeToolbar] derived from its inner width (screen width minus 32 dp
+ * margins, or [LandscapePaneWidth] minus 32 dp sideways). Solves the concentric 5-service equation
+ * so Pixel 9 Pro XL (>= 448 dp) stays at the exact 64 dp reference while narrower phones (320–412
+ * dp) and the 400 dp landscape pane keep the pill, Search and Menu buttons strictly equal-height
+ * and every active service indicator a true circle instead of a squished vertical oval.
+ */
+internal fun homeToolbarHeightFor(availableWidth: Dp): Dp =
+    ((availableWidth + 32.dp) / 7f).coerceIn(48.dp, 64.dp)
+
+@Composable
+@androidx.compose.runtime.ReadOnlyComposable
+private fun homeToolbarHeight(): Dp {
+    val containerWidth = if (isLandscape()) LandscapePaneWidth else LocalConfiguration.current.screenWidthDp.dp
+    return homeToolbarHeightFor((containerWidth - 32.dp).coerceAtLeast(240.dp))
+}
+
+/**
  * Material 3 Expressive's floating toolbar: the services on the panel tone, each by its own mark,
  * the chosen one an accent pill, and search beside it as its own floating button. Marks only: the
  * title above the carousel already names what is shown.
@@ -4690,92 +5203,136 @@ private fun HomeToolbar(
     // The rest of the bar steps back while the avatar's menu is open; touched, it shuts the menu.
     val rest by animateFloatAsState(if (menu.open) 0.4f else 1f, tween(220), label = "toolbarRest")
     val compact = services.size >= 4
-    Row(
-        modifier = modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        val glass = LocalGlass.current
-        Surface(
-            modifier = Modifier
-                .then(if (compact) Modifier.weight(1f) else Modifier)
-                .padding(end = 8.dp)
-                .graphicsLayer { alpha = rest }
-                .height(64.dp)
-                .glassOr(CircleShape, PanelColors.container),
-            shape = CircleShape,
-            color = if (glass) Color.Transparent else PanelColors.container,
-            contentColor = PanelColors.content,
-            shadowElevation = if (glass) 0.dp else 6.dp
+    BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
+        val availableWidth = maxWidth
+        val barHeight = homeToolbarHeightFor(availableWidth)
+        val barGap = if (availableWidth >= 372.dp) 8.dp else 6.dp
+        val pillWidth = (availableWidth - barHeight * 2 - barGap * 2).coerceAtLeast(120.dp)
+        val pillPadH = when {
+            !compact -> if (barHeight >= 60.dp) 8.dp else 6.dp
+            availableWidth >= 396.dp -> 4.dp
+            availableWidth >= 316.dp -> 5.dp
+            else -> 4.dp
+        }
+        val itemGap = when {
+            !compact -> 4.dp
+            availableWidth >= 352.dp -> 2.dp
+            availableWidth >= 312.dp -> 1.dp
+            else -> 0.dp
+        }
+        val preferredItemHeight = (barHeight - if (barHeight >= 62.dp) 16.dp else 12.dp).coerceIn(34.dp, 48.dp)
+        val slotWidth = if (compact && services.isNotEmpty()) {
+            ((pillWidth - pillPadH * 2 - itemGap * (services.size - 1)) / services.size).coerceAtLeast(28.dp)
+        } else {
+            preferredItemHeight
+        }
+        // Never taller than wide: guarantees a true circle/capsule on every screen from 320 dp up.
+        val itemHeight = minOf(preferredItemHeight, slotWidth)
+        val itemIconSize = when {
+            itemHeight >= 44.dp -> 24.dp
+            itemHeight >= 40.dp -> 22.dp
+            else -> 20.dp
+        }
+        val actionIconSize = if (barHeight <= 52.dp) 23.dp else 26.dp
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            // Where each service's mark lies across the bar, for a finger sliding along it.
-            val spans = remember(services) { mutableMapOf<HomeService, ClosedFloatingPointRange<Float>>() }
-            val currentSelected by rememberUpdatedState(selected)
-            val currentOnSelect by rememberUpdatedState(onSelect)
-            Row(
+            val glass = LocalGlass.current
+            Surface(
                 modifier = Modifier
-                    .padding(if (compact) 4.dp else 8.dp)
-                    // Slid along, the bar picks whatever service is under the finger, as a
-                    // segmented control does.
-                    .pointerInput(services) {
-                        var picked: HomeService? = null
-                        fun pickAt(x: Float) {
-                            val under = spans.entries.firstOrNull { x in it.value }?.key ?: return
-                            if (under != picked) {
-                                picked = under
-                                if (under != currentSelected) currentOnSelect(under)
+                    .then(if (compact) Modifier.weight(1f) else Modifier)
+                    .graphicsLayer { alpha = rest }
+                    .height(barHeight)
+                    .glassOr(CircleShape, PanelColors.container),
+                shape = CircleShape,
+                color = if (glass) Color.Transparent else PanelColors.container,
+                contentColor = PanelColors.content,
+                shadowElevation = if (glass) 0.dp else 6.dp
+            ) {
+                // Where each service's mark lies across the bar, for a finger sliding along it.
+                val spans = remember(services) { mutableMapOf<HomeService, ClosedFloatingPointRange<Float>>() }
+                val currentSelected by rememberUpdatedState(selected)
+                val currentOnSelect by rememberUpdatedState(onSelect)
+                Row(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .padding(horizontal = pillPadH)
+                        // Slid along, the bar picks whatever service is under the finger, as a
+                        // segmented control does.
+                        .pointerInput(services) {
+                            var picked: HomeService? = null
+                            fun pickAt(x: Float) {
+                                val under = spans.entries.firstOrNull { x in it.value }?.key ?: return
+                                if (under != picked) {
+                                    picked = under
+                                    if (under != currentSelected) currentOnSelect(under)
+                                }
                             }
-                        }
-                        detectHorizontalDragGestures(
-                            onDragStart = { start ->
-                                picked = currentSelected
-                                pickAt(start.x)
-                            },
-                            onHorizontalDrag = { change, _ ->
-                                pickAt(change.position.x)
-                                change.consume()
+                            detectHorizontalDragGestures(
+                                onDragStart = { start ->
+                                    picked = currentSelected
+                                    pickAt(start.x)
+                                },
+                                onHorizontalDrag = { change, _ ->
+                                    pickAt(change.position.x)
+                                    change.consume()
+                                }
+                            )
+                        },
+                    horizontalArrangement = Arrangement.spacedBy(itemGap),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    services.forEach { service ->
+                        HomeToolbarItem(
+                            service = service,
+                            selected = service == selected,
+                            onClick = { onSelect(service) },
+                            itemHeight = itemHeight,
+                            iconSize = itemIconSize,
+                            modifier = (if (compact) Modifier.weight(1f) else Modifier.width(itemHeight)).onGloballyPositioned { coordinates ->
+                                val left = coordinates.positionInParent().x
+                                spans[service] = left..(left + coordinates.size.width)
                             }
                         )
-                    },
-                horizontalArrangement = Arrangement.spacedBy(if (compact) 2.dp else 4.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                services.forEach { service ->
-                    HomeToolbarItem(
-                        service = service,
-                        selected = service == selected,
-                        onClick = { onSelect(service) },
-                        compact = compact,
-                        modifier = (if (compact) Modifier.weight(1f) else Modifier).onGloballyPositioned { coordinates ->
-                            val left = coordinates.positionInParent().x
-                            spans[service] = left..(left + coordinates.size.width)
-                        }
-                    )
+                    }
                 }
             }
-        }
-        val searchFill = androidx.compose.ui.graphics.lerp(PanelColors.container, PanelColors.content, 0.08f)
-        if (!compact) Spacer(modifier = Modifier.weight(1f))
-        Surface(
-            onClick = onSearch,
-            modifier = Modifier
-                .graphicsLayer { alpha = rest }
-                .size(64.dp)
-                .glassOr(RoundedCornerShape(20.dp), searchFill),
-            shape = RoundedCornerShape(20.dp),
-            color = if (glass) Color.Transparent else searchFill,
-            contentColor = PanelColors.content,
-            shadowElevation = if (glass) 0.dp else 6.dp
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                // As large and as heavy as the services' marks beside it (see GlobeSearchPainter).
-                val globe = remember { GlobeSearchPainter() }
-                Icon(globe, contentDescription = tr("Поиск"), modifier = Modifier.size(26.dp))
+            if (compact) {
+                Spacer(modifier = Modifier.width(barGap))
+            } else {
+                Spacer(modifier = Modifier.weight(1f))
+                Spacer(modifier = Modifier.width(barGap))
             }
+            val searchFill = androidx.compose.ui.graphics.lerp(PanelColors.container, PanelColors.content, 0.08f)
+            Surface(
+                onClick = onSearch,
+                modifier = Modifier
+                    .graphicsLayer { alpha = rest }
+                    .size(barHeight)
+                    .glassOr(RoundedCornerShape(20.dp), searchFill),
+                shape = RoundedCornerShape(20.dp),
+                color = if (glass) Color.Transparent else searchFill,
+                contentColor = PanelColors.content,
+                shadowElevation = if (glass) 0.dp else 6.dp
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    // As large and as heavy as the services' marks beside it (see GlobeSearchPainter).
+                    val globe = remember { GlobeSearchPainter() }
+                    Icon(globe, contentDescription = tr("Поиск"), modifier = Modifier.size(actionIconSize))
+                }
+            }
+            Spacer(modifier = Modifier.width(barGap))
+            // The avatar, at the edge: the friends, the profile and the settings, in its menu, which
+            // stands at the edge over it (see AccountMenu).
+            AccountMenuButton(
+                state = menu,
+                items = menuItems,
+                fill = searchFill,
+                modifier = Modifier.size(barHeight)
+            )
         }
-        Spacer(modifier = Modifier.width(8.dp))
-        // The avatar, at the edge: the friends, the profile and the settings, in its menu, which
-        // stands at the edge over it (see AccountMenu).
-        AccountMenuButton(state = menu, items = menuItems, fill = searchFill)
     }
 }
 
@@ -4784,7 +5341,8 @@ private fun HomeToolbarItem(
     service: HomeService,
     selected: Boolean,
     onClick: () -> Unit,
-    compact: Boolean,
+    itemHeight: Dp,
+    iconSize: Dp,
     modifier: Modifier = Modifier
 ) {
     val container by animateColorAsState(
@@ -4797,30 +5355,38 @@ private fun HomeToolbarItem(
         animationSpec = tween(250),
         label = "toolbarItemContent"
     )
-    Surface(
-        onClick = onClick,
+    val interaction = remember { MutableInteractionSource() }
+    // Full barHeight vertical touch target; inner visual pill uses non-clickable Surface so
+    // Material3's 48 dp minimumInteractiveComponentSize never stretches compact indicators into
+    // vertical ovals on 320-392 dp phones.
+    Box(
         modifier = modifier
-            .height(48.dp)
-            .animateContentSize(
-                animationSpec = spring(
-                    dampingRatio = Spring.DampingRatioMediumBouncy,
-                    stiffness = Spring.StiffnessMediumLow
-                )
+            .fillMaxHeight()
+            .semantics { this.selected = selected }
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                role = Role.Tab,
+                onClick = onClick
             ),
-        shape = CircleShape,
-        color = container,
-        contentColor = content
+        contentAlignment = Alignment.Center
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = if (compact) 1.dp else 12.dp),
-            horizontalArrangement = Arrangement.Center,
-            verticalAlignment = Alignment.CenterVertically
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(itemHeight),
+            shape = CircleShape,
+            color = container,
+            contentColor = content
         ) {
-            val icon = service.icon
-            if (icon != null) {
-                Icon(icon(), contentDescription = service.title, modifier = Modifier.size(24.dp))
-            } else {
-                Box(modifier = Modifier.size(24.dp), contentAlignment = Alignment.Center) {
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center
+            ) {
+                val icon = service.icon
+                if (icon != null) {
+                    Icon(icon(), contentDescription = service.title, modifier = Modifier.size(iconSize))
+                } else {
                     Text(
                         text = service.letter.orEmpty(),
                         style = MaterialTheme.typography.titleLarge,
@@ -5288,6 +5854,7 @@ private fun HomeHeroCarousel(
     // As a service's hero: the caption by the cover's left edge, [action] at its right — the way
     // to all of them under the thumb. On a shelf, the caption in the middle.
     hero: Boolean = false,
+    compactCaption: Boolean = false,
     action: (@Composable () -> Unit)? = null
 ) {
     if (items.isEmpty()) return
@@ -5426,11 +5993,21 @@ private fun HomeHeroCarousel(
         val current = items.getOrNull(pagerState.currentPage) ?: items.first()
         if (hero) {
             Row(
-                modifier = Modifier
-                    .align(Alignment.CenterHorizontally)
-                    .width(cover)
-                    .height(HeroCaptionHeight)
-                    .padding(top = 12.dp),
+                modifier = if (compactCaption) {
+                    Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .padding(horizontal = ShelfEdge)
+                        .widthIn(min = cover, max = cover + 120.dp)
+                        .fillMaxWidth()
+                        .height(HeroCaptionHeightLandscape)
+                        .padding(top = 6.dp)
+                } else {
+                    Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .width(cover)
+                        .height(HeroCaptionHeight)
+                        .padding(top = 12.dp)
+                },
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
@@ -5752,16 +6329,9 @@ private fun PlaylistsScreen(
 @Composable
 private fun SettingsScreen(
     settingsRepository: SettingsRepository,
-    soundcloudLikesSyncStatus: LikesSyncStatus,
     likesPushStatus: LikesPushStatus,
     pushLikesToSoundCloud: () -> Unit,
     resetLikesPushStatus: () -> Unit,
-    yandexLikesSyncStatus: LikesSyncStatus,
-    startSoundCloudLikesSync: () -> Unit,
-    startYandexLikesSync: () -> Unit,
-    stopLikesSync: () -> Unit,
-    resetSoundCloudLikesSyncStatus: () -> Unit,
-    resetYandexLikesSyncStatus: () -> Unit,
     onBack: () -> Unit,
     soundCloudConnected: Boolean,
     soundCloudNeedsRelogin: Boolean,
@@ -6138,154 +6708,30 @@ private fun SettingsScreen(
             }
         }
 
-        // Section 1: Sync
-        item {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = tr("СИНХРОНИЗАЦИЯ"),
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(start = 12.dp)
-                )
-
-                Card(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .glassOr(MaterialTheme.shapes.extraLarge, MaterialTheme.colorScheme.surfaceContainer),
-                    shape = MaterialTheme.shapes.extraLarge,
-                    colors = CardDefaults.cardColors(
-                        containerColor = glassFill(MaterialTheme.colorScheme.surfaceContainer)
+        // Section 1: Sync — pushing downloaded likes back to SoundCloud only.
+        if (soundCloudConnected) {
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = tr("СИНХРОНИЗАЦИЯ"),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(start = 12.dp)
                     )
-                ) {
-                    Column(
-                        modifier = Modifier.padding(18.dp),
-                        verticalArrangement = Arrangement.spacedBy(16.dp)
+
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .glassOr(MaterialTheme.shapes.extraLarge, MaterialTheme.colorScheme.surfaceContainer),
+                        shape = MaterialTheme.shapes.extraLarge,
+                        colors = CardDefaults.cardColors(
+                            containerColor = glassFill(MaterialTheme.colorScheme.surfaceContainer)
+                        )
                     ) {
-                        // SoundCloud Sync: only while signed in to it.
-                        if (soundCloudConnected) {
-                            // SoundCloud Sync
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(14.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(42.dp)
-                                        .background(MaterialTheme.colorScheme.primaryContainer, CircleShape),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.CloudSync,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                        modifier = Modifier.size(22.dp)
-                                    )
-                                }
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "SoundCloud",
-                                        style = MaterialTheme.typography.titleMedium
-                                    )
-                                    Text(
-                                        text = tr("Автоскачивание лайкнутых треков SoundCloud"),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-
-                            if (soundcloudLikesSyncStatus.state != SyncState.IDLE) {
-                                val statusText = when (soundcloudLikesSyncStatus.state) {
-                                    SyncState.FETCHING_LIKES -> tr("Получение лайкнутых треков...")
-                                    SyncState.DOWNLOADING -> tr("Скачивание треков: %s из %s", soundcloudLikesSyncStatus.currentTrackIndex, soundcloudLikesSyncStatus.totalTracks)
-                                    SyncState.COMPLETED -> tr("Синхронизация завершена!")
-                                    SyncState.FAILED -> tr("Ошибка: %s", soundcloudLikesSyncStatus.errorMessage)
-                                    else -> ""
-                                }
-
-                                Text(
-                                    text = statusText,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.Medium,
-                                    color = if (soundcloudLikesSyncStatus.state == SyncState.FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
-                                )
-
-                                if (soundcloudLikesSyncStatus.state == SyncState.DOWNLOADING) {
-                                    Text(
-                                        text = tr("Скачивается: %s", soundcloudLikesSyncStatus.currentTrackTitle),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-
-                                    val progress = if (soundcloudLikesSyncStatus.totalTracks > 0) {
-                                        (soundcloudLikesSyncStatus.downloadedCount + soundcloudLikesSyncStatus.failedCount).toFloat() / soundcloudLikesSyncStatus.totalTracks
-                                    } else 0f
-
-                                    AppLinearProgress(
-                                        progress = progress,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                    )
-
-                                    Text(
-                                        text = tr("Успешно: %s | Ошибки: %s", soundcloudLikesSyncStatus.downloadedCount, soundcloudLikesSyncStatus.failedCount),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                if (soundcloudLikesSyncStatus.state == SyncState.FETCHING_LIKES || soundcloudLikesSyncStatus.state == SyncState.DOWNLOADING) {
-                                    FilledTonalButton(
-                                        onClick = stopLikesSync,
-                                        modifier = Modifier.weight(1f),
-                                        shape = MaterialTheme.shapes.large,
-                                        colors = androidx.compose.material3.ButtonDefaults.filledTonalButtonColors(
-                                            containerColor = MaterialTheme.colorScheme.errorContainer,
-                                            contentColor = MaterialTheme.colorScheme.onErrorContainer
-                                        )
-                                    ) {
-                                        Text(tr("Остановить"))
-                                    }
-                                } else {
-                                    Button(
-                                        onClick = startSoundCloudLikesSync,
-                                        modifier = Modifier.weight(1f),
-                                        shape = MaterialTheme.shapes.large,
-                                        colors = androidx.compose.material3.ButtonDefaults.buttonColors(
-                                            containerColor = MaterialTheme.colorScheme.primary,
-                                            contentColor = MaterialTheme.colorScheme.onPrimary
-                                        )
-                                    ) {
-                                        Text(
-                                            text = if (soundcloudLikesSyncStatus.state == SyncState.COMPLETED || soundcloudLikesSyncStatus.state == SyncState.FAILED) tr("Синхронизировать заново") else tr("Синхронизировать лайки")
-                                        )
-                                    }
-
-                                    if (soundcloudLikesSyncStatus.state == SyncState.COMPLETED || soundcloudLikesSyncStatus.state == SyncState.FAILED) {
-                                        FilledTonalButton(
-                                            onClick = resetSoundCloudLikesSyncStatus,
-                                            modifier = Modifier.weight(1f),
-                                            shape = MaterialTheme.shapes.large
-                                        ) {
-                                            Text(tr("Сбросить"))
-                                        }
-                                    }
-                                }
-                            }
-
-                            HorizontalDivider(
-                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f),
-                                modifier = Modifier.padding(vertical = 4.dp)
-                            )
-
-                            // The other direction: downloaded tracks whose like never reached SoundCloud.
+                        Column(
+                            modifier = Modifier.padding(18.dp),
+                            verticalArrangement = Arrangement.spacedBy(16.dp)
+                        ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(14.dp)
@@ -6380,137 +6826,6 @@ private fun SettingsScreen(
                                         shape = MaterialTheme.shapes.large
                                     ) {
                                         Text(tr("Сбросить"))
-                                    }
-                                }
-                            }
-                        }
-                        if (!soundCloudConnected && !hasYandexToken) {
-                            Text(
-                                text = tr("Подключите SoundCloud или Яндекс Музыку в аккаунтах ниже, чтобы скачивать их лайки"),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-
-                        if (hasYandexToken) {
-                            if (soundCloudConnected) HorizontalDivider(
-                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f),
-                                modifier = Modifier.padding(vertical = 4.dp)
-                            )
-
-                            // Yandex.Music Sync
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(14.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(42.dp)
-                                        .background(MaterialTheme.colorScheme.primaryContainer, CircleShape),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.CloudSync,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                        modifier = Modifier.size(22.dp)
-                                    )
-                                }
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = tr("Яндекс.Музыка"),
-                                        style = MaterialTheme.typography.titleMedium
-                                    )
-                                    Text(
-                                        text = tr("Автоскачивание треков из плейлиста 'Мне нравится'"),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-
-                            if (yandexLikesSyncStatus.state != SyncState.IDLE) {
-                                val statusText = when (yandexLikesSyncStatus.state) {
-                                    SyncState.FETCHING_LIKES -> tr("Получение лайкнутых треков...")
-                                    SyncState.DOWNLOADING -> tr("Скачивание треков: %s из %s", yandexLikesSyncStatus.currentTrackIndex, yandexLikesSyncStatus.totalTracks)
-                                    SyncState.COMPLETED -> tr("Синхронизация завершена!")
-                                    SyncState.FAILED -> tr("Ошибка: %s", yandexLikesSyncStatus.errorMessage)
-                                    else -> ""
-                                }
-
-                                Text(
-                                    text = statusText,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.Medium,
-                                    color = if (yandexLikesSyncStatus.state == SyncState.FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
-                                )
-
-                                if (yandexLikesSyncStatus.state == SyncState.DOWNLOADING) {
-                                    Text(
-                                        text = tr("Скачивается: %s", yandexLikesSyncStatus.currentTrackTitle),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-
-                                    val progress = if (yandexLikesSyncStatus.totalTracks > 0) {
-                                        (yandexLikesSyncStatus.downloadedCount + yandexLikesSyncStatus.failedCount).toFloat() / yandexLikesSyncStatus.totalTracks
-                                    } else 0f
-
-                                    AppLinearProgress(
-                                        progress = progress,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                    )
-
-                                    Text(
-                                        text = tr("Успешно: %s | Ошибки: %s", yandexLikesSyncStatus.downloadedCount, yandexLikesSyncStatus.failedCount),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                if (yandexLikesSyncStatus.state == SyncState.FETCHING_LIKES || yandexLikesSyncStatus.state == SyncState.DOWNLOADING) {
-                                    FilledTonalButton(
-                                        onClick = stopLikesSync,
-                                        modifier = Modifier.weight(1f),
-                                        shape = MaterialTheme.shapes.large,
-                                        colors = androidx.compose.material3.ButtonDefaults.filledTonalButtonColors(
-                                            containerColor = MaterialTheme.colorScheme.errorContainer,
-                                            contentColor = MaterialTheme.colorScheme.onErrorContainer
-                                        )
-                                    ) {
-                                        Text(tr("Остановить"))
-                                    }
-                                } else {
-                                    Button(
-                                        onClick = startYandexLikesSync,
-                                        modifier = Modifier.weight(1f),
-                                        shape = MaterialTheme.shapes.large,
-                                        colors = androidx.compose.material3.ButtonDefaults.buttonColors(
-                                            containerColor = MaterialTheme.colorScheme.primary,
-                                            contentColor = MaterialTheme.colorScheme.onPrimary
-                                        )
-                                    ) {
-                                        Text(
-                                            text = if (yandexLikesSyncStatus.state == SyncState.COMPLETED || yandexLikesSyncStatus.state == SyncState.FAILED) tr("Синхронизировать заново") else tr("Синхронизировать лайки")
-                                        )
-                                    }
-
-                                    if (yandexLikesSyncStatus.state == SyncState.COMPLETED || yandexLikesSyncStatus.state == SyncState.FAILED) {
-                                        FilledTonalButton(
-                                            onClick = resetYandexLikesSyncStatus,
-                                            modifier = Modifier.weight(1f),
-                                            shape = MaterialTheme.shapes.large
-                                        ) {
-                                            Text(tr("Сбросить"))
-                                        }
                                     }
                                 }
                             }
@@ -6861,6 +7176,8 @@ private fun SettingsScreen(
                     color = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.padding(start = 12.dp)
                 )
+
+                BackupMigrationCard()
 
                 Card(
                     modifier = Modifier
@@ -7414,6 +7731,7 @@ private fun SearchScreen(
     dockHidden: Animatable<Float, androidx.compose.animation.core.AnimationVector1D>,
     // "Поиск"; or, picking for the profile's showcase, what is being picked.
     title: String,
+    allowMultiSelect: Boolean = true,
     query: String,
     tracks: List<SoundCloudTrack>,
     favorites: List<FavoriteTrack>,
@@ -7571,7 +7889,17 @@ private fun SearchScreen(
         onDispose { lifecycle.removeObserver(observer) }
     }
     val dockHide = rememberSearchDockHide(dockHidden)
-    val dockMayHide = !landscape && !imeVisible
+    val multiSelect = rememberTrackMultiSelectState(resetKey = allowMultiSelect, playerOpen = LocalPlayerOpen.current || openedPlaylist != null)
+    val batchPicker = LocalPlaylistBatchPicker.current
+    var showBatchPlaylistSheet by remember { mutableStateOf(false) }
+    val activeTracks = resultsOf(activeSource).tracks
+    LaunchedEffect(multiSelect.isActive) {
+        if (multiSelect.isActive) {
+            focusManager.clearFocus(force = true)
+            dockHide.show()
+        }
+    }
+    val dockMayHide = !landscape && !imeVisible && !multiSelect.isActive
     androidx.compose.runtime.SideEffect { dockHide.enabled = dockMayHide }
     LaunchedEffect(Unit) { dockHidden.snapTo(0f) }
     LaunchedEffect(dockMayHide) { if (!dockMayHide) dockHide.show() }
@@ -7657,6 +7985,8 @@ private fun SearchScreen(
                     hasMore = hasMore && pageSource == activeSource,
                     isLoadingMore = isLoadingMore && pageSource == activeSource,
                     bottomRoom = bottomRoom,
+                    allowMultiSelect = allowMultiSelect,
+                    multiSelect = multiSelect,
                     onPlayTrack = onPlayTrack,
                     onFavoriteClick = onFavoriteClick,
                     onOpenArtist = onOpenArtist,
@@ -7693,9 +8023,13 @@ private fun SearchScreen(
 
         // The field and, when there is a choice, the services, down where the thumb is: on the
         // keyboard's top edge while it is up, at the bottom of the screen when it isn't; sideways,
-        // at the foot of the pane on the right.
+        // at the foot of the pane on the right. While multi-selecting tracks, the quick-add thumb
+        // action bar takes the bottom spot cleanly.
         androidx.compose.runtime.CompositionLocalProvider(LocalFrostSources provides backdrop + results) {
-            Column(
+            AnimatedVisibility(
+                visible = !multiSelect.isActive,
+                enter = slideInVertically(initialOffsetY = { it }) + fadeIn(tween(200)),
+                exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(tween(150)),
                 modifier = Modifier
                     .align(if (landscape) Alignment.BottomEnd else Alignment.BottomCenter)
                     .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
@@ -7712,31 +8046,66 @@ private fun SearchScreen(
                     // placed and drawn so, frame by frame, nothing composed again.
                     .offset { IntOffset(0, (searchDockHeight(tabsShown).toPx() + 24.dp.toPx()).times(dockHidden.value).roundToInt()) }
                     .graphicsLayer { alpha = 1f - dockHidden.value }
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(SearchDockGap)
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
             ) {
-                SearchField(
-                    query = activeQuery,
-                    onQueryChange = { newQuery -> search(activeSource, newQuery) },
-                    focusRequester = focusRequester
-                )
-                if (tabsShown) SearchSourceTabs(
-                    labels = sources.map { option ->
-                        when (option) {
-                            SearchSource.SOUNDCLOUD -> "SoundCloud"
-                            SearchSource.YANDEX -> if (sources.size > 2) tr("Яндекс") else tr("Яндекс Музыка")
-                            SearchSource.YOUTUBE -> if (sources.size > 2) "YouTube" else "YouTube Music"
-                            SearchSource.SPOTIFY -> "Spotify"
+                Column(verticalArrangement = Arrangement.spacedBy(SearchDockGap)) {
+                    SearchField(
+                        query = activeQuery,
+                        onQueryChange = { newQuery -> search(activeSource, newQuery) },
+                        focusRequester = focusRequester
+                    )
+                    if (tabsShown) SearchSourceTabs(
+                        labels = sources.map { option ->
+                            when (option) {
+                                SearchSource.SOUNDCLOUD -> "SoundCloud"
+                                SearchSource.YANDEX -> if (sources.size > 2) tr("Яндекс") else tr("Яндекс Музыка")
+                                SearchSource.YOUTUBE -> if (sources.size > 2) "YouTube" else "YouTube Music"
+                                SearchSource.SPOTIFY -> "Spotify"
+                            }
+                        },
+                        pager = sourcePager,
+                        onSelect = { index ->
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            scope.launch { sourcePager.animateScrollToPage(index, animationSpec = ServicePageSpring) }
                         }
-                    },
-                    pager = sourcePager,
-                    onSelect = { index ->
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        scope.launch { sourcePager.animateScrollToPage(index, animationSpec = ServicePageSpring) }
-                    }
-                )
+                    )
+                }
+            }
+
+            AnimatedVisibility(
+                visible = multiSelect.isActive,
+                enter = slideInVertically(initialOffsetY = { it }),
+                exit = slideOutVertically(targetOffsetY = { it }),
+                modifier = thumbBarPlacement()
+            ) {
+                Box(modifier = glassFade(enter = tween(220), exit = tween(160))) {
+                    MultiSelectActionBar(
+                        selectedCount = multiSelect.selectedCount,
+                        totalCount = activeTracks.size,
+                        allSelected = multiSelect.isAllSelected(activeTracks),
+                        onCancel = { multiSelect.exit() },
+                        onToggleAll = { multiSelect.toggleAll(activeTracks) },
+                        onAddToPlaylist = { showBatchPlaylistSheet = true }
+                    )
+                }
             }
         }
+    }
+    if (showBatchPlaylistSheet && batchPicker != null) {
+        val picked = multiSelect.selectedInOrder(activeTracks)
+        BatchAddToPlaylistSheet(
+            selectedTracks = picked,
+            playlists = batchPicker.playlists,
+            onDismiss = { showBatchPlaylistSheet = false },
+            onAddTracksToPlaylist = { target, tracksToAdd ->
+                batchPicker.onAddTracks(target, tracksToAdd)
+                multiSelect.exit()
+            },
+            onCreatePlaylistAndAdd = { name, tracksToAdd ->
+                batchPicker.onCreateAndAdd(name, tracksToAdd)
+                multiSelect.exit()
+            }
+        )
     }
     if (openedPlaylist != null) {
         // A touch on it stops there: none reaches the results under it. Its pull is its own, told
@@ -7856,6 +8225,8 @@ private fun SearchResultsList(
     hasMore: Boolean,
     isLoadingMore: Boolean,
     bottomRoom: Dp,
+    allowMultiSelect: Boolean,
+    multiSelect: TrackMultiSelectState,
     onPlayTrack: (SoundCloudTrack) -> Unit,
     onFavoriteClick: (SoundCloudTrack) -> Unit,
     onOpenArtist: (SoundCloudUser) -> Unit,
@@ -7864,6 +8235,7 @@ private fun SearchResultsList(
     onRetry: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val openTrackMenu = LocalOpenTrackMenu.current
     val topResult = remember(results.query, results.albums, results.playlists) {
         pickTopResult(results.query, results.albums, results.playlists)
     }
@@ -7978,10 +8350,25 @@ private fun SearchResultsList(
         }
 
         if (results.tracks.isNotEmpty()) {
-            if (results.albums.isNotEmpty() || results.playlists.isNotEmpty() || results.artists.isNotEmpty() || topResult != null) {
+            val hasOtherSections = results.albums.isNotEmpty() || results.playlists.isNotEmpty() || results.artists.isNotEmpty() || topResult != null
+            if (hasOtherSections || (allowMultiSelect && !multiSelect.isActive)) {
                 item(key = "search-tracks-header") {
-                    Box(modifier = Modifier.padding(top = ShelfTop, bottom = 4.dp)) {
-                        ShelfHeader(title = tr("Треки"), count = null)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(
+                                top = if (hasOtherSections) ShelfTop else 12.dp,
+                                bottom = 4.dp,
+                                end = 8.dp
+                            ),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(modifier = Modifier.weight(1f)) {
+                            ShelfHeader(title = tr("Треки"), count = null)
+                        }
+                        if (allowMultiSelect && !multiSelect.isActive) {
+                            MultiSelectEntryButton(onClick = { multiSelect.enter() })
+                        }
                     }
                 }
             } else {
@@ -7994,6 +8381,7 @@ private fun SearchResultsList(
                 key = { _, track -> "${source.name}-search-${track.id}" }
             ) { index, track ->
                 val favorite = favoritesMap[track.id]
+                val selecting = multiSelect.isActive
                 Box(modifier = margin) {
                     TrackCard(
                         track = track,
@@ -8002,8 +8390,26 @@ private fun SearchResultsList(
                         downloadState = favorite?.downloadState,
                         progress = { downloadProgress[track.id] },
                         isPlaying = isPlaying,
-                        onClick = { onPlayTrack(track) },
+                        onClick = {
+                            if (selecting) multiSelect.toggle(track) else onPlayTrack(track)
+                        },
                         onFavoriteClick = { onFavoriteClick(track) },
+                        onLongClick = when {
+                            selecting -> { { multiSelect.toggle(track) } }
+                            allowMultiSelect -> {
+                                {
+                                    openTrackMenu(
+                                        track,
+                                        TrackMenuExtra(
+                                            onSelectForMultiPick = { multiSelect.enter(track) },
+                                            selectSubtitle = tr("Добавить несколько в плейлист")
+                                        )
+                                    )
+                                }
+                            }
+                            else -> null
+                        },
+                        checked = if (selecting) multiSelect.isSelected(track.id) else null,
                         position = groupPosition(index, rowCount)
                     )
                 }
@@ -8297,9 +8703,14 @@ private fun HeaderPane(
     onPictureClick: (() -> Unit)?,
     text: @Composable ColumnScope.() -> Unit,
     actions: (@Composable RowScope.() -> Unit)?,
-    // Kept clear at the pane's foot: the mini player, and a screen's toolbar under it.
-    bottomRoom: Dp = PaneMiniPlayerRoom
+    // Kept clear at the pane's foot: adapts smoothly to whether the mini player is actually shown.
+    bottomRoom: Dp = if (LocalMiniPlayerShown.current) PaneMiniPlayerRoom else 20.dp
 ) {
+    val animatedBottomRoom by animateDpAsState(
+        targetValue = bottomRoom,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioLowBouncy, stiffness = Spring.StiffnessMediumLow),
+        label = "headerPaneBottomRoom"
+    )
     Box(modifier = Modifier.fillMaxSize()) {
         Box(
             modifier = Modifier
@@ -8320,14 +8731,14 @@ private fun HeaderPane(
                 .align(Alignment.BottomStart)
                 .fillMaxWidth()
                 .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom + WindowInsetsSides.End))
-                .padding(start = 20.dp, end = 16.dp, bottom = bottomRoom)
+                .padding(start = 20.dp, end = 16.dp, bottom = animatedBottomRoom)
         ) {
             text()
             if (actions != null) {
                 Spacer(modifier = Modifier.height(14.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     content = actions
                 )
@@ -8450,6 +8861,7 @@ private fun DownloadsScreen(
     onPlayTrack: (FavoriteTrack) -> Unit,
     onDeleteDownloads: (List<FavoriteTrack>) -> Unit,
     onImportTracks: (List<android.net.Uri>) -> Unit,
+    onReorderGroup: (ReorderMoveRequest) -> Unit = {},
     onShuffle: () -> Unit = {},
     showDebugPercentage: Boolean = false,
     downloadedPercentages: Map<Long, Int> = emptyMap()
@@ -8487,6 +8899,15 @@ private fun DownloadsScreen(
     // The tracks picked, to delete together; null while nothing is being picked. The last one
     // unpicked ends the picking, as Android's own lists do.
     var picked by remember { mutableStateOf<Set<Long>?>(null) }
+    val reorder = rememberTrackReorderState(
+        lazyListState = listState,
+        tracks = tracks,
+        itemKey = { "downloaded-${it.id}" },
+        onMove = onReorderGroup,
+        resetKey = "downloads",
+        playerOpen = playerOpen
+    )
+    val reordering = reorder.state.isActive
     // A track still downloading is neither held nor picked: there is no file yet to delete.
     val pickable = remember(tracks) { tracks.filter { it.downloadState != DownloadState.DOWNLOADING } }
     // Deleted from elsewhere meanwhile: what's gone is no longer picked.
@@ -8504,7 +8925,7 @@ private fun DownloadsScreen(
         }
     }
     BackHandler(enabled = picked != null) { picked = null }
-    val picking = picked != null
+    val picking = picked != null && !reordering
     var showMore by remember { mutableStateOf(false) }
     val importTracks = { audioPicker.launch(arrayOf("audio/*", "video/*")) }
     val artwork: @Composable BoxScope.() -> Unit = {
@@ -8544,6 +8965,11 @@ private fun DownloadsScreen(
                 item(key = "downloads-count") {
                     CountRule(if (tracks.isEmpty()) tr("Нет треков") else plural(tracks.size, tr("трек"), tr("трека"), tr("треков")))
                 }
+                if (reordering && tracks.isNotEmpty()) {
+                    item(key = "downloads-reorder-hint") {
+                        ReorderHintLine(selectedCount = reorder.state.selectedIds.size)
+                    }
+                }
 
                 if (tracks.isEmpty()) {
                     item(key = "downloads-empty") {
@@ -8553,55 +8979,84 @@ private fun DownloadsScreen(
                     }
                 } else {
                     itemsIndexed(tracks, key = { _, track -> "downloaded-${track.id}" }) { _, track ->
-                        val canPick = track.downloadState != DownloadState.DOWNLOADING
-                        val picking = picked
-                        // No bin on every row: one stray tap on it threw a download away, and a column
-                        // of them was all the list showed. Holding a row offers deleting instead.
-                        Box(modifier = Modifier.padding(horizontal = 8.dp)) {
-                            DownloadedTrackCard(
-                                track = track,
-                                isSelected = track.id == currentTrackId,
-                                progress = { downloadProgress[track.id] },
-                                isPlaying = isPlaying,
-                                onClick = {
-                                    when {
-                                        picking == null -> onPlayTrack(track)
-                                        canPick -> togglePicked(track.id)
-                                    }
-                                },
-                                onLongClick = when {
-                                    picking != null -> if (canPick) {
-                                        { togglePicked(track.id) }
-                                    } else {
-                                        null
-                                    }
-                                    else -> {
-                                        {
-                                            openTrackMenu(
-                                                track.toSoundCloudTrack(),
-                                                TrackMenuExtra(
-                                                    remoteArtworkUrl = track.artworkUrl,
-                                                    onSelectForMultiPick = if (canPick) {
-                                                        { picked = setOf(track.id) }
-                                                    } else {
-                                                        null
-                                                    },
-                                                    onRequestDeleteDownload = if (canPick) {
-                                                        { pendingDelete = listOf(track) }
-                                                    } else {
-                                                        null
-                                                    }
-                                                )
-                                            )
+                        val itemKey = "downloaded-${track.id}"
+                        val isDraggedAnchor = reorder.state.draggedAnchorId == track.id
+                        if (reordering) {
+                            Box(
+                                modifier = Modifier
+                                    .padding(horizontal = 8.dp)
+                                    .then(if (isDraggedAnchor) Modifier else Modifier.animateItem())
+                            ) {
+                                ReorderTrackRow(
+                                    track = track,
+                                    itemKey = itemKey,
+                                    controller = reorder,
+                                    isCurrent = track.id == currentTrackId,
+                                    isPlaying = isPlaying
+                                )
+                            }
+                        } else {
+                            val canPick = track.downloadState != DownloadState.DOWNLOADING
+                            val picking = picked
+                            // No bin on every row: one stray tap on it threw a download away, and a column
+                            // of them was all the list showed. Holding a row offers deleting instead.
+                            Box(modifier = Modifier.padding(horizontal = 8.dp)) {
+                                DownloadedTrackCard(
+                                    track = track,
+                                    isSelected = track.id == currentTrackId,
+                                    progress = { downloadProgress[track.id] },
+                                    isPlaying = isPlaying,
+                                    onClick = {
+                                        when {
+                                            picking == null -> onPlayTrack(track)
+                                            canPick -> togglePicked(track.id)
                                         }
-                                    }
-                                },
-                                // One still downloading keeps its progress in the mark's place.
-                                checked = picking?.let { track.id in it },
-                                showDebugPercentage = showDebugPercentage,
-                                debugPercentage = downloadedPercentages[track.id],
-                                flat = true
-                            )
+                                    },
+                                    onLongClick = when {
+                                        picking != null -> if (canPick) {
+                                            { togglePicked(track.id) }
+                                        } else {
+                                            null
+                                        }
+                                        else -> {
+                                            {
+                                                openTrackMenu(
+                                                    track.toSoundCloudTrack(),
+                                                    TrackMenuExtra(
+                                                        remoteArtworkUrl = track.artworkUrl,
+                                                        onSelectForMultiPick = if (canPick) {
+                                                            {
+                                                                reorder.state.exit()
+                                                                picked = setOf(track.id)
+                                                            }
+                                                        } else {
+                                                            null
+                                                        },
+                                                        onEnterReorderMode = if (tracks.size >= 2) {
+                                                            {
+                                                                picked = null
+                                                                reorder.state.enter()
+                                                            }
+                                                        } else {
+                                                            null
+                                                        },
+                                                        onRequestDeleteDownload = if (canPick) {
+                                                            { pendingDelete = listOf(track) }
+                                                        } else {
+                                                            null
+                                                        }
+                                                    )
+                                                )
+                                            }
+                                        }
+                                    },
+                                    // One still downloading keeps its progress in the mark's place.
+                                    checked = picking?.let { track.id in it },
+                                    showDebugPercentage = showDebugPercentage,
+                                    debugPercentage = downloadedPercentages[track.id],
+                                    flat = true
+                                )
+                            }
                         }
                     }
                 }
@@ -8624,7 +9079,7 @@ private fun DownloadsScreen(
                 }
             },
             onShuffle = if (tracks.size < 2) null else onShuffle,
-            visible = !picking
+            visible = !picking && !reordering
         )
 
         // Picking: what to do with the picked tracks, in the folder's toolbar's place.
@@ -8651,6 +9106,23 @@ private fun DownloadsScreen(
                 )
             }
         }
+
+        AnimatedVisibility(
+            visible = reordering,
+            enter = slideInVertically(initialOffsetY = { it }),
+            exit = slideOutVertically(targetOffsetY = { it }),
+            modifier = thumbBarPlacement()
+        ) {
+            Box(modifier = glassFade(enter = tween(220), exit = tween(160))) {
+                ReorderBottomBar(
+                    selectedCount = reorder.state.selectedIds.size,
+                    totalCount = tracks.size,
+                    onClearSelection = { reorder.state.clearSelection() },
+                    onToggleSelectAll = { reorder.state.toggleSelectAll(tracks.map { it.id }) },
+                    onDone = { reorder.state.exit() }
+                )
+            }
+        }
     }
 
     if (showMore) {
@@ -8670,12 +9142,24 @@ private fun DownloadsScreen(
                 CollectionAction(Icons.Default.Image, tr("Обложка"), onClick = { imagePicker.launch(arrayOf("image/*")) })
             ),
             rows = listOfNotNull(
+                CollectionAction(
+                    icon = Icons.Rounded.SwapVert,
+                    label = tr("Изменить порядок"),
+                    subtitle = tr("Перетаскивать треки по одному или группой"),
+                    onClick = {
+                        picked = null
+                        reorder.state.enter()
+                    }
+                ).takeIf { tracks.size >= 2 && !reordering },
                 // What holding a row offers, here where it can be found.
                 CollectionAction(
                     icon = Icons.Rounded.Checklist,
                     label = tr("Выбрать треки"),
                     subtitle = tr("Чтобы удалить несколько сразу"),
-                    onClick = { picked = emptySet() }
+                    onClick = {
+                        reorder.state.exit()
+                        picked = emptySet()
+                    }
                 ).takeIf { pickable.isNotEmpty() }
             ),
             onDismiss = { showMore = false }
@@ -9380,6 +9864,24 @@ private class AlbumLibrary(
 private val LocalAlbumLibrary = androidx.compose.runtime.staticCompositionLocalOf<AlbumLibrary?> { null }
 
 /**
+ * Batch add-to-playlist hook provided at root [MusicScreen] so every multi-select surface
+ * (Search, Albums, Mixes, Yandex/Third-party collections, Artist pages) opens the same sheet
+ * without threading extra callbacks through every intermediate composable.
+ */
+private class PlaylistBatchPicker(
+    val playlists: List<Playlist>,
+    val onAddTracks: (Playlist, List<SoundCloudTrack>) -> Unit,
+    val onCreateAndAdd: (String, List<SoundCloudTrack>) -> Unit
+)
+
+private val LocalPlaylistBatchPicker = androidx.compose.runtime.staticCompositionLocalOf<PlaylistBatchPicker?> { null }
+
+private val LocalPlayerOpen = androidx.compose.runtime.compositionLocalOf { false }
+
+/** Whether the floating mini player currently occupies space at the bottom of the screen/pane. */
+private val LocalMiniPlayerShown = androidx.compose.runtime.compositionLocalOf { false }
+
+/**
  * The next thing to do with a collection, which its toolbar says in words: save an album to the
  * library, then download it, how far that has got, and done; add tracks from the phone (to
  * "Скачанное"); "Ещё" itself when there is nothing next (a Yandex playlist, "История"), and
@@ -10012,7 +10514,11 @@ private fun rememberCollapsed(listState: androidx.compose.foundation.lazy.LazyLi
  * corners fully round, the inner ones tight, the primary action in the accent.
  */
 @Composable
-private fun PlayShuffleGroup(onPlay: () -> Unit, onShuffle: () -> Unit) {
+private fun PlayShuffleGroup(
+    onPlay: () -> Unit,
+    onShuffle: () -> Unit,
+    compact: Boolean = false
+) {
     Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
         Surface(
             onClick = onPlay,
@@ -10022,19 +10528,22 @@ private fun PlayShuffleGroup(onPlay: () -> Unit, onShuffle: () -> Unit) {
             contentColor = PanelColors.onAccent
         ) {
             Row(
-                modifier = Modifier.padding(start = 20.dp, end = 26.dp),
+                modifier = Modifier.padding(
+                    start = if (compact) 16.dp else 20.dp,
+                    end = if (compact) 18.dp else 26.dp
+                ),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 8.dp)
             ) {
                 Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(24.dp))
-                Text(tr("Слушать"), style = MaterialTheme.typography.titleMedium)
+                Text(tr("Слушать"), style = MaterialTheme.typography.titleMedium, maxLines = 1, softWrap = false)
             }
         }
         val shuffleShape = RoundedCornerShape(topStart = 8.dp, bottomStart = 8.dp, topEnd = 28.dp, bottomEnd = 28.dp)
         Surface(
             onClick = onShuffle,
             modifier = Modifier
-                .size(width = 64.dp, height = 56.dp)
+                .size(width = if (compact) 56.dp else 64.dp, height = 56.dp)
                 .glassOr(shuffleShape, PanelColors.container),
             shape = shuffleShape,
             color = glassFill(PanelColors.container),
@@ -10058,7 +10567,9 @@ private fun ArtistPortraitHeader(
     onPlay: (() -> Unit)?,
     onShuffle: (() -> Unit)?,
     follow: ArtistFollow? = null,
-    onToggleFollow: () -> Unit = {}
+    onToggleFollow: () -> Unit = {},
+    multiSelectActive: Boolean = false,
+    onToggleMultiSelect: (() -> Unit)? = null
 ) {
     val followers = artist.followersCount ?: 0
     val trackTotal = artist.trackCount ?: 0
@@ -10105,11 +10616,26 @@ private fun ArtistPortraitHeader(
                     )
                 }
             },
-            actions = if ((onPlay == null || onShuffle == null) && follow == null) null else {
+            actions = if ((onPlay == null || onShuffle == null) && follow == null && onToggleMultiSelect == null) null else {
                 {
+                    // Same left-to-right order & flush alignment as portrait:
+                    // Play+Shuffle on the left, spacer, then MultiSelect + Follow on the right.
+                    if (onPlay != null && onShuffle != null) {
+                        PlayShuffleGroup(onPlay = onPlay, onShuffle = onShuffle, compact = true)
+                    }
+                    Spacer(modifier = Modifier.weight(1f))
+                    if (onToggleMultiSelect != null) {
+                        MultiSelectHeroButton(active = multiSelectActive, onClick = onToggleMultiSelect)
+                    }
                     if (follow != null) FollowButton(follow = follow, onToggle = onToggleFollow)
-                    if (onPlay != null && onShuffle != null) PlayShuffleGroup(onPlay = onPlay, onShuffle = onShuffle)
                 }
+            },
+            bottomRoom = if (multiSelectActive) {
+                (if (LocalMiniPlayerShown.current) PaneMiniPlayerRoom else 16.dp) + HomeToolbarClearance
+            } else if (LocalMiniPlayerShown.current) {
+                PaneMiniPlayerRoom
+            } else {
+                20.dp
             }
         )
         return
@@ -10171,11 +10697,18 @@ private fun ArtistPortraitHeader(
                 )
             }
             val canPlay = onPlay != null && onShuffle != null
-            if (canPlay || follow != null) {
+            if (canPlay || follow != null || onToggleMultiSelect != null) {
                 Spacer(modifier = Modifier.height(18.dp))
-                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     if (onPlay != null && onShuffle != null) PlayShuffleGroup(onPlay = onPlay, onShuffle = onShuffle)
                     Spacer(modifier = Modifier.weight(1f))
+                    if (onToggleMultiSelect != null) {
+                        MultiSelectHeroButton(active = multiSelectActive, onClick = onToggleMultiSelect)
+                    }
                     if (follow != null) FollowButton(follow = follow, onToggle = onToggleFollow)
                 }
             }
@@ -10263,11 +10796,17 @@ private fun CoverHeader(
     byline: (@Composable () -> Unit)? = null
 ) {
     if (LocalHeaderPane.current) {
+        val miniPlayerShown = LocalMiniPlayerShown.current
         HeaderPane(
             picture = artwork,
             onPictureClick = onArtworkClick,
-            // Sideways the toolbar stands at the pane's foot, the mini player over it.
-            bottomRoom = PaneMiniPlayerRoom + HomeToolbarClearance,
+            // Sideways the toolbar stands at the pane's foot; reserve extra room for the mini
+            // player ONLY when a track is actually active (no awkward empty gap when idle).
+            bottomRoom = if (miniPlayerShown) {
+                PaneMiniPlayerRoom + HomeToolbarClearance
+            } else {
+                HomeToolbarClearance + 20.dp
+            },
             text = {
                 Kicker(text = kicker, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(
@@ -10425,6 +10964,13 @@ private fun MixDetailScreen(
     val collapsed = rememberCollapsed(listState, MixCoverHeight - 140.dp)
     val context = LocalContext.current
     val albumLibrary = LocalAlbumLibrary.current
+    val openTrackMenu = LocalOpenTrackMenu.current
+    val batchPicker = LocalPlaylistBatchPicker.current
+    val multiSelect = rememberTrackMultiSelectState(resetKey = mix.id, playerOpen = LocalPlayerOpen.current)
+    LaunchedEffect(tracks) {
+        multiSelect.pruneTo(tracks.mapTo(HashSet()) { it.id })
+    }
+    var showBatchPlaylistSheet by remember { mutableStateOf(false) }
     // Kept today: SoundCloud makes the mix anew, and a copy keeps the day's tracks.
     val key = remember(mix.id) { mix.sourceKey() }
     val saved = albumLibrary?.likedBySource?.get(key)
@@ -10467,6 +11013,7 @@ private fun MixDetailScreen(
                 } else {
                     itemsIndexed(tracks, key = { index, track -> "mix-${track.id}-$index" }) { _, track ->
                         val favorite = favoritesMap[track.id]
+                        val selecting = multiSelect.isActive
                         Box(modifier = Modifier.padding(horizontal = 8.dp)) {
                             TrackCard(
                                 track = track,
@@ -10475,8 +11022,24 @@ private fun MixDetailScreen(
                                 downloadState = favorite?.downloadState,
                                 progress = { downloadProgress[track.id] },
                                 isPlaying = isPlaying,
-                                onClick = { onPlayTrack(track) },
+                                onClick = {
+                                    if (selecting) multiSelect.toggle(track) else onPlayTrack(track)
+                                },
                                 onFavoriteClick = { onFavoriteClick(track) },
+                                onLongClick = if (selecting) {
+                                    { multiSelect.toggle(track) }
+                                } else {
+                                    {
+                                        openTrackMenu(
+                                            track,
+                                            TrackMenuExtra(
+                                                onSelectForMultiPick = { multiSelect.enter(track) },
+                                                selectSubtitle = tr("Добавить несколько в плейлист")
+                                            )
+                                        )
+                                    }
+                                },
+                                checked = if (selecting) multiSelect.isSelected(track.id) else null,
                                 flat = true
                             )
                         }
@@ -10498,7 +11061,7 @@ private fun MixDetailScreen(
                     else -> showMore = true
                 }
             },
-            onMore = if (library != null || link != null) {
+            onMore = if (library != null || link != null || tracks.isNotEmpty()) {
                 { showMore = true }
             } else {
                 null
@@ -10509,11 +11072,30 @@ private fun MixDetailScreen(
             onPlay = if (tracks.isEmpty()) null else {
                 { if (isActive) onTogglePlay() else onPlayTrack(tracks.first()) }
             },
-            onShuffle = if (tracks.isEmpty()) null else onShuffle
+            onShuffle = if (tracks.isEmpty()) null else onShuffle,
+            visible = !multiSelect.isActive
         )
+
+        AnimatedVisibility(
+            visible = multiSelect.isActive,
+            enter = slideInVertically(initialOffsetY = { it }),
+            exit = slideOutVertically(targetOffsetY = { it }),
+            modifier = thumbBarPlacement()
+        ) {
+            Box(modifier = glassFade(enter = tween(220), exit = tween(160))) {
+                MultiSelectActionBar(
+                    selectedCount = multiSelect.selectedCount,
+                    totalCount = tracks.size,
+                    allSelected = multiSelect.isAllSelected(tracks),
+                    onCancel = { multiSelect.exit() },
+                    onToggleAll = { multiSelect.toggleAll(tracks) },
+                    onAddToPlaylist = { showBatchPlaylistSheet = true }
+                )
+            }
+        }
     }
 
-    if (showMore && (library != null || link != null)) {
+    if (showMore && (library != null || link != null || tracks.isNotEmpty())) {
         val download = saved?.let { downloadStep(it) }
         CollectionSheet(
             artwork = artwork,
@@ -10548,6 +11130,12 @@ private fun MixDetailScreen(
             ),
             rows = listOfNotNull(
                 CollectionAction(
+                    icon = Icons.Rounded.Checklist,
+                    label = tr("Выбрать треки"),
+                    subtitle = tr("Добавить несколько в плейлист"),
+                    onClick = { multiSelect.enter() }
+                ).takeIf { tracks.isNotEmpty() },
+                CollectionAction(
                     icon = Icons.Default.Delete,
                     label = tr("Убрать из медиатеки"),
                     subtitle = if ((saved?.downloadedCount ?: 0) > 0) tr("Скачанные для него треки удалятся с телефона") else null,
@@ -10556,6 +11144,22 @@ private fun MixDetailScreen(
                 ).takeIf { saved != null && library != null }
             ),
             onDismiss = { showMore = false }
+        )
+    }
+
+    if (showBatchPlaylistSheet && batchPicker != null) {
+        BatchAddToPlaylistSheet(
+            selectedTracks = multiSelect.selectedInOrder(tracks),
+            playlists = batchPicker.playlists,
+            onDismiss = { showBatchPlaylistSheet = false },
+            onAddTracksToPlaylist = { target, tracksToAdd ->
+                batchPicker.onAddTracks(target, tracksToAdd)
+                multiSelect.exit()
+            },
+            onCreatePlaylistAndAdd = { name, tracksToAdd ->
+                batchPicker.onCreateAndAdd(name, tracksToAdd)
+                multiSelect.exit()
+            }
         )
     }
 }
@@ -10894,6 +11498,7 @@ private fun TrackCard(
     onClick: () -> Unit,
     onFavoriteClick: () -> Unit,
     onLongClick: (() -> Unit)? = null,
+    checked: Boolean? = null,
     position: GroupPosition = GroupPosition.Single,
     // Chart position, for an artist's top tracks.
     number: Int? = null,
@@ -10902,10 +11507,14 @@ private fun TrackCard(
     val openTrackMenu = LocalOpenTrackMenu.current
     TrackRowFrame(
         position = position,
-        isSelected = isSelected,
+        isSelected = checked ?: isSelected,
         onClick = onClick,
         flat = flat,
-        onLongClick = onLongClick ?: { openTrackMenu(track, TrackMenuExtra()) }
+        onLongClick = onLongClick ?: if (checked == null) {
+            { openTrackMenu(track, TrackMenuExtra()) }
+        } else {
+            null
+        }
     ) {
         if (number != null) {
             Text(
@@ -10943,23 +11552,29 @@ private fun TrackCard(
             }
         }
 
-        val favoriteScale by animateFloatAsState(
-            targetValue = if (isFavorite) 1.15f else 1f,
-            animationSpec = spring(dampingRatio = Spring.DampingRatioHighBouncy),
-            label = "favoriteScale"
-        )
-        IconButton(
-            onClick = onFavoriteClick,
-            modifier = Modifier.graphicsLayer {
-                scaleX = favoriteScale
-                scaleY = favoriteScale
+        if (checked != null) {
+            Box(modifier = Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                TrackSelectMark(selected = checked)
             }
-        ) {
-            Icon(
-                imageVector = if (isFavorite) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
-                contentDescription = if (isFavorite) tr("Убрать из любимых") else tr("В любимые"),
-                tint = MaterialTheme.colorScheme.primary.copy(alpha = if (isFavorite) 1f else 0.6f)
+        } else {
+            val favoriteScale by animateFloatAsState(
+                targetValue = if (isFavorite) 1.15f else 1f,
+                animationSpec = spring(dampingRatio = Spring.DampingRatioHighBouncy),
+                label = "favoriteScale"
             )
+            IconButton(
+                onClick = onFavoriteClick,
+                modifier = Modifier.graphicsLayer {
+                    scaleX = favoriteScale
+                    scaleY = favoriteScale
+                }
+            ) {
+                Icon(
+                    imageVector = if (isFavorite) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
+                    contentDescription = if (isFavorite) tr("Убрать из любимых") else tr("В любимые"),
+                    tint = MaterialTheme.colorScheme.primary.copy(alpha = if (isFavorite) 1f else 0.6f)
+                )
+            }
         }
     }
 }
@@ -11039,11 +11654,7 @@ private fun DownloadedTrackCard(
                     .size(36.dp)
             )
             checked != null -> Box(modifier = Modifier.size(48.dp), contentAlignment = Alignment.Center) {
-                Icon(
-                    imageVector = if (checked) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
-                    contentDescription = if (checked) tr("Выбран") else tr("Не выбран"),
-                    tint = if (checked) MaterialTheme.colorScheme.primary else LocalContentColor.current.copy(alpha = 0.5f)
-                )
+                TrackSelectMark(selected = checked)
             }
             onDeleteDownload != null -> IconButton(onClick = onDeleteDownload) {
                 Icon(
@@ -16759,6 +17370,8 @@ private fun PlaylistDetailScreen(
     onBack: () -> Unit,
     onPlayTrack: (FavoriteTrack) -> Unit,
     onRemoveTrack: (FavoriteTrack) -> Unit,
+    onRenamePlaylist: (String) -> Unit = {},
+    onReorderGroup: (ReorderMoveRequest) -> Unit = {},
     onChangeArtwork: (String?) -> Unit,
     onMoveDownloadedToDownloads: () -> Unit,
     onDeletePlaylist: () -> Unit = {},
@@ -16780,13 +17393,25 @@ private fun PlaylistDetailScreen(
     val listState = rememberLazyListState()
     val collapsed = rememberCollapsed(listState, MixCoverHeight - 140.dp)
     var showMore by remember { mutableStateOf(false) }
+    var showRenameDialog by remember(playlist.id) { mutableStateOf(false) }
     // Taking tracks out one by one: only then has each row its bin, and the toolbar says "Готово".
     var removing by remember(playlist.id) { mutableStateOf(false) }
+    val reorder = rememberTrackReorderState(
+        lazyListState = listState,
+        tracks = tracks,
+        itemKey = { "playlist-${playlist.id}-${it.id}" },
+        onMove = onReorderGroup,
+        resetKey = playlist.id,
+        playerOpen = LocalPlayerOpen.current
+    )
+    val reordering = reorder.state.isActive
     val download = downloadStep(playlist)
     val kicker = if (playlist.isLikedAlbum) tr("Альбом · в медиатеке") else tr("Плейлист")
     val context = LocalContext.current
-    // A liked album's page on its service; a playlist made here, or a mix kept, has none.
-    val link = remember(playlist.sourceKey) { SharedLinks.linkOfRef(playlist.sourceKey) }
+    // Original album URL ONLY while no foreign track has been added; converted/regular playlists
+    // fall back to playlist share text via SharedLinks.shareTextOf(playlist).
+    val albumLink = remember(playlist) { SharedLinks.linkOf(playlist) }
+    val shareContent = remember(playlist) { SharedLinks.shareTextOf(playlist) }
     val artwork: @Composable BoxScope.() -> Unit = {
         if (playlist.artworkUrl != null) {
             AsyncImage(
@@ -16796,7 +17421,7 @@ private fun PlaylistDetailScreen(
                 contentScale = ContentScale.Crop
             )
         } else {
-            IconCover(icon = Icons.AutoMirrored.Filled.QueueMusic)
+            IconCover(icon = if (playlist.isLikedAlbum) Icons.Default.Album else Icons.AutoMirrored.Filled.QueueMusic)
         }
     }
 
@@ -16826,6 +17451,11 @@ private fun PlaylistDetailScreen(
                         ).joinToString(" · ")
                     )
                 }
+                if (reordering && tracks.isNotEmpty()) {
+                    item(key = "playlist-reorder-hint") {
+                        ReorderHintLine(selectedCount = reorder.state.selectedIds.size)
+                    }
+                }
 
                 if (tracks.isEmpty()) {
                     item(key = "playlist-empty") {
@@ -16835,30 +17465,56 @@ private fun PlaylistDetailScreen(
                     }
                 } else {
                     itemsIndexed(tracks, key = { _, track -> "playlist-${playlist.id}-${track.id}" }) { _, track ->
-                        Box(modifier = Modifier.padding(horizontal = 8.dp)) {
-                            DownloadedTrackCard(
-                                track = track,
-                                isSelected = track.id == currentTrackId,
-                                progress = { downloadProgress[track.id] },
-                                isPlaying = isPlaying,
-                                onClick = { onPlayTrack(track) },
-                                onDeleteDownload = if (removing) {
-                                    { onRemoveTrack(track) }
-                                } else {
-                                    null
-                                },
-                                onLongClick = {
-                                    openTrackMenu(
-                                        track.toSoundCloudTrack(),
-                                        TrackMenuExtra(
-                                            remoteArtworkUrl = track.artworkUrl,
-                                            removeLabel = if (playlist.isLikedAlbum) tr("Убрать из подборки") else tr("Убрать из плейлиста"),
-                                            onRemoveFromCollection = { onRemoveTrack(track) }
+                        val itemKey = "playlist-${playlist.id}-${track.id}"
+                        val isDraggedAnchor = reorder.state.draggedAnchorId == track.id
+                        if (reordering) {
+                            Box(
+                                modifier = Modifier
+                                    .padding(horizontal = 8.dp)
+                                    .then(if (isDraggedAnchor) Modifier else Modifier.animateItem())
+                            ) {
+                                ReorderTrackRow(
+                                    track = track,
+                                    itemKey = itemKey,
+                                    controller = reorder,
+                                    isCurrent = track.id == currentTrackId,
+                                    isPlaying = isPlaying
+                                )
+                            }
+                        } else {
+                            Box(modifier = Modifier.padding(horizontal = 8.dp)) {
+                                DownloadedTrackCard(
+                                    track = track,
+                                    isSelected = track.id == currentTrackId,
+                                    progress = { downloadProgress[track.id] },
+                                    isPlaying = isPlaying,
+                                    onClick = { onPlayTrack(track) },
+                                    onDeleteDownload = if (removing) {
+                                        { onRemoveTrack(track) }
+                                    } else {
+                                        null
+                                    },
+                                    onLongClick = {
+                                        openTrackMenu(
+                                            track.toSoundCloudTrack(),
+                                            TrackMenuExtra(
+                                                remoteArtworkUrl = track.artworkUrl,
+                                                onEnterReorderMode = if (tracks.size >= 2) {
+                                                    {
+                                                        removing = false
+                                                        reorder.state.enter()
+                                                    }
+                                                } else {
+                                                    null
+                                                },
+                                                removeLabel = if (playlist.isLikedAlbum) tr("Убрать из подборки") else tr("Убрать из плейлиста"),
+                                                onRemoveFromCollection = { onRemoveTrack(track) }
+                                            )
                                         )
-                                    )
-                                },
-                                flat = true
-                            )
+                                    },
+                                    flat = true
+                                )
+                            }
                         }
                     }
                 }
@@ -16888,8 +17544,26 @@ private fun PlaylistDetailScreen(
                     if (isActive && albumLibrary != null) albumLibrary.onTogglePlay() else onPlayTrack(tracks.first())
                 }
             },
-            onShuffle = if (tracks.size < 2) null else onShuffle
+            onShuffle = if (tracks.size < 2) null else onShuffle,
+            visible = !reordering
         )
+
+        AnimatedVisibility(
+            visible = reordering,
+            enter = slideInVertically(initialOffsetY = { it }),
+            exit = slideOutVertically(targetOffsetY = { it }),
+            modifier = thumbBarPlacement()
+        ) {
+            Box(modifier = glassFade(enter = tween(220), exit = tween(160))) {
+                ReorderBottomBar(
+                    selectedCount = reorder.state.selectedIds.size,
+                    totalCount = tracks.size,
+                    onClearSelection = { reorder.state.clearSelection() },
+                    onToggleSelectAll = { reorder.state.toggleSelectAll(tracks.map { it.id }) },
+                    onDone = { reorder.state.exit() }
+                )
+            }
+        }
     }
 
     if (showMore) {
@@ -16908,23 +17582,41 @@ private fun PlaylistDetailScreen(
                         onClick = { if (step.kind == StepKind.Download) onDownloadAll() }
                     )
                 },
-                // Shuffling is on the toolbar too: sharing takes its tile where there is a link.
-                link?.let { url -> CollectionAction(Icons.Default.Share, tr("Поделиться"), onClick = { shareText(context, url) }) }
-                    ?: CollectionAction(Icons.Rounded.Shuffle, tr("Вперемешку"), onClick = onShuffle).takeIf { tracks.size >= 2 },
+                // Share sends the original album link ONLY while unmodified; otherwise shares as a playlist.
+                shareContent?.let { content ->
+                    CollectionAction(Icons.Default.Share, tr("Поделиться"), onClick = { shareText(context, content) })
+                } ?: CollectionAction(Icons.Rounded.Shuffle, tr("Вперемешку"), onClick = onShuffle).takeIf { tracks.size >= 2 },
                 CollectionAction(Icons.Default.Image, tr("Обложка"), onClick = { imagePicker.launch(arrayOf("image/*")) })
             ),
             rows = listOfNotNull(
                 CollectionAction(
+                    icon = Icons.Rounded.Edit,
+                    label = tr("Переименовать"),
+                    onClick = { showRenameDialog = true }
+                ),
+                CollectionAction(
+                    icon = Icons.Rounded.SwapVert,
+                    label = tr("Изменить порядок"),
+                    subtitle = tr("Перетаскивать треки по одному или группой"),
+                    onClick = {
+                        removing = false
+                        reorder.state.enter()
+                    }
+                ).takeIf { tracks.size >= 2 && !reordering },
+                CollectionAction(
                     icon = Icons.Rounded.RemoveCircleOutline,
                     label = tr("Убрать треки по одному"),
                     subtitle = tr("У каждого трека появится корзина"),
-                    onClick = { removing = true }
+                    onClick = {
+                        reorder.state.exit()
+                        removing = true
+                    }
                 ).takeIf { tracks.isNotEmpty() && !removing },
                 CollectionAction(
                     icon = Icons.Default.Download,
                     label = tr("Переместить скачанные в «Скачанное»"),
                     onClick = onMoveDownloadedToDownloads
-                ).takeIf { hasDownloaded && !playlist.isLikedAlbum },
+                ).takeIf { hasDownloaded },
                 CollectionAction(
                     icon = Icons.Default.Delete,
                     label = if (playlist.isLikedAlbum) tr("Убрать из медиатеки") else tr("Удалить плейлист"),
@@ -16933,7 +17625,7 @@ private fun PlaylistDetailScreen(
                     danger = true
                 )
             ),
-            sharePayload = link?.let { url ->
+            sharePayload = albumLink?.let { url ->
                 SharedLinks.serviceOf(url)?.let { service ->
                     ChatSharePayload(
                         kind = "album",
@@ -16946,8 +17638,17 @@ private fun PlaylistDetailScreen(
                     )
                 }
             },
-            onExternalShare = link?.let { url -> { shareText(context, url) } },
+            onExternalShare = shareContent?.let { content -> { shareText(context, content) } },
             onDismiss = { showMore = false }
+        )
+    }
+
+    if (showRenameDialog) {
+        RenameCollectionDialog(
+            currentName = playlist.name,
+            isAlbum = playlist.isLikedAlbum,
+            onRename = onRenamePlaylist,
+            onDismiss = { showRenameDialog = false }
         )
     }
 }
@@ -17048,7 +17749,14 @@ private fun YandexPlaylistDetailScreen(
     }
 
     val albumLibrary = LocalAlbumLibrary.current
+    val openTrackMenu = LocalOpenTrackMenu.current
+    val batchPicker = LocalPlaylistBatchPicker.current
     val tracks = playlist.tracks
+    val multiSelect = rememberTrackMultiSelectState(resetKey = playlist.id, playerOpen = LocalPlayerOpen.current)
+    LaunchedEffect(tracks) {
+        multiSelect.pruneTo(tracks.mapTo(HashSet()) { it.id })
+    }
+    var showBatchPlaylistSheet by remember { mutableStateOf(false) }
     val title = playlist.title ?: tr("Без названия")
     val isLikedPlaylist = playlist.id == -100L
     val isActive = currentTrackId != null && tracks.any { it.id == currentTrackId }
@@ -17116,6 +17824,7 @@ private fun YandexPlaylistDetailScreen(
                         key = { _, track -> "yandex-playlist-detail-${playlist.id}-${track.id}" }
                     ) { _, track ->
                         val favorite = favoritesMap[track.id]
+                        val selecting = multiSelect.isActive
                         Box(modifier = Modifier.padding(horizontal = 8.dp)) {
                             TrackCard(
                                 track = track,
@@ -17124,8 +17833,24 @@ private fun YandexPlaylistDetailScreen(
                                 downloadState = favorite?.downloadState,
                                 progress = { downloadProgress[track.id] },
                                 isPlaying = isPlaying,
-                                onClick = { onPlayTrack(track) },
+                                onClick = {
+                                    if (selecting) multiSelect.toggle(track) else onPlayTrack(track)
+                                },
                                 onFavoriteClick = { onFavoriteClick(track) },
+                                onLongClick = if (selecting) {
+                                    { multiSelect.toggle(track) }
+                                } else {
+                                    {
+                                        openTrackMenu(
+                                            track,
+                                            TrackMenuExtra(
+                                                onSelectForMultiPick = { multiSelect.enter(track) },
+                                                selectSubtitle = tr("Добавить несколько в плейлист")
+                                            )
+                                        )
+                                    }
+                                },
+                                checked = if (selecting) multiSelect.isSelected(track.id) else null,
                                 flat = true
                             )
                         }
@@ -17150,8 +17875,27 @@ private fun YandexPlaylistDetailScreen(
                     if (isActive && albumLibrary != null) albumLibrary.onTogglePlay() else onPlayTrack(tracks.first())
                 }
             },
-            onShuffle = shuffle
+            onShuffle = shuffle,
+            visible = !multiSelect.isActive
         )
+
+        AnimatedVisibility(
+            visible = multiSelect.isActive,
+            enter = slideInVertically(initialOffsetY = { it }),
+            exit = slideOutVertically(targetOffsetY = { it }),
+            modifier = thumbBarPlacement()
+        ) {
+            Box(modifier = glassFade(enter = tween(220), exit = tween(160))) {
+                MultiSelectActionBar(
+                    selectedCount = multiSelect.selectedCount,
+                    totalCount = tracks.size,
+                    allSelected = multiSelect.isAllSelected(tracks),
+                    onCancel = { multiSelect.exit() },
+                    onToggleAll = { multiSelect.toggleAll(tracks) },
+                    onAddToPlaylist = { showBatchPlaylistSheet = true }
+                )
+            }
+        }
     }
 
     if (showMore) {
@@ -17165,7 +17909,14 @@ private fun YandexPlaylistDetailScreen(
                     ?: shuffle?.let { CollectionAction(Icons.Rounded.Shuffle, tr("Вперемешку"), onClick = it) },
                 CollectionAction(Icons.Default.Image, tr("Обложка"), onClick = { imagePicker.launch(arrayOf("image/*")) })
             ),
-            rows = emptyList(),
+            rows = listOfNotNull(
+                CollectionAction(
+                    icon = Icons.Rounded.Checklist,
+                    label = tr("Выбрать треки"),
+                    subtitle = tr("Добавить несколько в плейлист"),
+                    onClick = { multiSelect.enter() }
+                ).takeIf { tracks.isNotEmpty() }
+            ),
             sharePayload = link?.let { url ->
                 SharedLinks.serviceOf(url)?.let { service ->
                     ChatSharePayload(
@@ -17181,6 +17932,22 @@ private fun YandexPlaylistDetailScreen(
             },
             onExternalShare = link?.let { url -> { shareText(context, url) } },
             onDismiss = { showMore = false }
+        )
+    }
+
+    if (showBatchPlaylistSheet && batchPicker != null) {
+        BatchAddToPlaylistSheet(
+            selectedTracks = multiSelect.selectedInOrder(tracks),
+            playlists = batchPicker.playlists,
+            onDismiss = { showBatchPlaylistSheet = false },
+            onAddTracksToPlaylist = { target, tracksToAdd ->
+                batchPicker.onAddTracks(target, tracksToAdd)
+                multiSelect.exit()
+            },
+            onCreatePlaylistAndAdd = { name, tracksToAdd ->
+                batchPicker.onCreateAndAdd(name, tracksToAdd)
+                multiSelect.exit()
+            }
         )
     }
 }
@@ -17214,7 +17981,8 @@ private fun ArtistDetailScreen(
     onPlayFrom: (SoundCloudTrack, List<SoundCloudTrack>) -> Unit = { track, _ -> onPlayTrack(track) },
     onOpenArtist: (SoundCloudUser) -> Unit = {},
     onRetry: (() -> Unit)? = null,
-    tracksTitle: String = tr("Популярные треки")
+    tracksTitle: String = tr("Популярные треки"),
+    onMultiSelectActiveChange: (Boolean) -> Unit = {}
 ) {
     // An album opened on the artist's page lies over the page, which stays as it was left under
     // it: pulled down, the album shows the page there, and closing it lands where the page was
@@ -17254,7 +18022,9 @@ private fun ArtistDetailScreen(
                 onPlayFrom = onPlayFrom,
                 onOpenArtist = onOpenArtist,
                 onRetry = onRetry,
-                tracksTitle = tracksTitle
+                tracksTitle = tracksTitle,
+                albumOpen = selectedPlaylist != null,
+                onMultiSelectActiveChange = onMultiSelectActiveChange
                 )
             }
         }
@@ -17318,10 +18088,25 @@ private fun ArtistPage(
     onPlayFrom: (SoundCloudTrack, List<SoundCloudTrack>) -> Unit = { track, _ -> onPlayTrack(track) },
     onOpenArtist: (SoundCloudUser) -> Unit = {},
     onRetry: (() -> Unit)? = null,
-    tracksTitle: String = tr("Популярные треки")
+    tracksTitle: String = tr("Популярные треки"),
+    albumOpen: Boolean = false,
+    onMultiSelectActiveChange: (Boolean) -> Unit = {}
 ) {
     val listState = rememberLazyListState()
     val collapsed = rememberCollapsed(listState, ArtistPortraitHeight - 160.dp)
+    val openTrackMenu = LocalOpenTrackMenu.current
+    val batchPicker = LocalPlaylistBatchPicker.current
+    val multiSelect = rememberTrackMultiSelectState(
+        resetKey = artist.id to artist.username,
+        playerOpen = LocalPlayerOpen.current || albumOpen
+    )
+    var showBatchPlaylistSheet by remember { mutableStateOf(false) }
+    LaunchedEffect(multiSelect.isActive) {
+        onMultiSelectActiveChange(multiSelect.isActive)
+    }
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose { onMultiSelectActiveChange(false) }
+    }
     // Five tracks until asked for the rest, then the whole list — loading it if only the
     // highlights are in.
     var showAllTracks by remember(artist.id, artist.username) { mutableStateOf(false) }
@@ -17331,6 +18116,8 @@ private fun ArtistPage(
     val countKnown = artist.trackCount != null
     val canShowMore = !showAllTracks &&
         (tracks.size > TOP_TRACKS || (!isAllTracksLoaded && (totalTracks > TOP_TRACKS || !countKnown)))
+    val backdrop = LocalFrostSources.current
+    val pageFrost = rememberFrostSource()
 
     // The portrait is this screen's picture; it gets a quiet backdrop rather than the shapes.
     Box(
@@ -17338,11 +18125,16 @@ private fun ArtistPage(
             .fillMaxSize()
             // No back button: pulled down, the page closes (see pullToClose).
             .pullToClose(onBack)
-            .pageGlass(MaterialTheme.colorScheme.background)
     ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .frostSource(pageFrost)
+                .pageGlass(MaterialTheme.colorScheme.background)
+        ) {
         DetailFrame(
             listState = listState,
-            bottomPadding = 120.dp,
+            bottomPadding = if (multiSelect.isActive) FeedBottomRoom else 120.dp,
             header = {
                 ArtistPortraitHeader(
                     artist = artist,
@@ -17350,7 +18142,13 @@ private fun ArtistPage(
                     onPlay = tracks.firstOrNull()?.let { first -> { onPlayTrack(first) } },
                     onShuffle = if (tracks.isEmpty()) null else onShuffle,
                     follow = follow,
-                    onToggleFollow = onToggleFollow
+                    onToggleFollow = onToggleFollow,
+                    multiSelectActive = multiSelect.isActive,
+                    onToggleMultiSelect = if (tracks.isEmpty()) null else {
+                        {
+                            if (multiSelect.isActive) multiSelect.exit() else multiSelect.enter()
+                        }
+                    }
                 )
             }
         ) {
@@ -17383,6 +18181,7 @@ private fun ArtistPage(
                     }
                     itemsIndexed(shownTracks, key = { index, track -> "artist-track-${track.id}-$index" }) { index, track ->
                         val favorite = favorites.firstOrNull { it.id == track.id }
+                        val selecting = multiSelect.isActive
                         Box(modifier = Modifier.padding(horizontal = 16.dp)) {
                             TrackCard(
                                 track = track,
@@ -17391,8 +18190,24 @@ private fun ArtistPage(
                                 downloadState = favorite?.downloadState,
                                 progress = { downloadProgress[track.id] },
                                 isPlaying = isPlaying,
-                                onClick = { onPlayTrack(track) },
+                                onClick = {
+                                    if (selecting) multiSelect.toggle(track) else onPlayTrack(track)
+                                },
                                 onFavoriteClick = { onFavoriteClick(track) },
+                                onLongClick = if (selecting) {
+                                    { multiSelect.toggle(track) }
+                                } else {
+                                    {
+                                        openTrackMenu(
+                                            track,
+                                            TrackMenuExtra(
+                                                onSelectForMultiPick = { multiSelect.enter(track) },
+                                                selectSubtitle = tr("Добавить несколько в плейлист")
+                                            )
+                                        )
+                                    }
+                                },
+                                checked = if (selecting) multiSelect.isSelected(track.id) else null,
                                 position = groupPosition(index, shownTracks.size),
                                 number = index + 1
                             )
@@ -17472,6 +18287,43 @@ private fun ArtistPage(
         }
 
         CollapsingTopBar(title = artist.username.orEmpty(), collapsed = collapsed)
+        }
+
+        androidx.compose.runtime.CompositionLocalProvider(LocalFrostSources provides backdrop + pageFrost) {
+            AnimatedVisibility(
+                visible = multiSelect.isActive,
+                enter = slideInVertically(initialOffsetY = { it }),
+                exit = slideOutVertically(targetOffsetY = { it }),
+                modifier = thumbBarPlacement()
+            ) {
+                Box(modifier = glassFade(enter = tween(220), exit = tween(160))) {
+                    MultiSelectActionBar(
+                        selectedCount = multiSelect.selectedCount,
+                        totalCount = shownTracks.size,
+                        allSelected = multiSelect.isAllSelected(shownTracks),
+                        onCancel = { multiSelect.exit() },
+                        onToggleAll = { multiSelect.toggleAll(shownTracks) },
+                        onAddToPlaylist = { showBatchPlaylistSheet = true }
+                    )
+                }
+            }
+        }
+    }
+
+    if (showBatchPlaylistSheet && batchPicker != null) {
+        BatchAddToPlaylistSheet(
+            selectedTracks = multiSelect.selectedInOrder(shownTracks),
+            playlists = batchPicker.playlists,
+            onDismiss = { showBatchPlaylistSheet = false },
+            onAddTracksToPlaylist = { target, tracksToAdd ->
+                batchPicker.onAddTracks(target, tracksToAdd)
+                multiSelect.exit()
+            },
+            onCreatePlaylistAndAdd = { name, tracksToAdd ->
+                batchPicker.onCreateAndAdd(name, tracksToAdd)
+                multiSelect.exit()
+            }
+        )
     }
 }
 
@@ -17556,54 +18408,57 @@ private fun VideoTileRow(
     val downloadedIds = LocalDownloadedIds.current
     val shape = RoundedCornerShape(20.dp)
     val state = rememberLazyListState()
-    LazyRow(
-        state = state,
-        contentPadding = PaddingValues(horizontal = 16.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        flingBehavior = rememberDeliberateSnapFling(state)
-    ) {
-        items(tracks, key = { it.id }) { track ->
-            Column(
-                modifier = Modifier
-                    .width(width)
-                    .clip(shape)
-                    .combinedClickable(
-                        onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            onPlay(track)
-                        },
-                        onLongClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            openTrackMenu(track, TrackMenuExtra())
-                        }
-                    )
-            ) {
-                Box(
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        val endPadding = if (wide) (maxWidth - 16.dp - width).coerceAtLeast(16.dp) else 16.dp
+        LazyRow(
+            state = state,
+            contentPadding = PaddingValues(start = 16.dp, end = endPadding),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            flingBehavior = rememberDeliberateSnapFling(state)
+        ) {
+            items(tracks, key = { it.id }) { track ->
+                Column(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .aspectRatio(if (wide) 16f / 9f else 1f)
+                        .width(width)
                         .clip(shape)
-                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                        .then(
-                            if (track.id == currentTrackId) Modifier.border(3.dp, MaterialTheme.colorScheme.primary, shape) else Modifier
+                        .combinedClickable(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onPlay(track)
+                            },
+                            onLongClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                openTrackMenu(track, TrackMenuExtra())
+                            }
                         )
                 ) {
-                    AsyncImage(
-                        model = artworkUrlForSize(track.artworkUrl, width),
-                        contentDescription = null,
-                        modifier = Modifier.fillMaxSize(),
-                        contentScale = ContentScale.Crop
-                    )
-                    if (track.kind == "live") {
-                        Box(modifier = Modifier.padding(8.dp)) { LiveBadge() }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(if (wide) 16f / 9f else 1f)
+                            .clip(shape)
+                            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                            .then(
+                                if (track.id == currentTrackId) Modifier.border(3.dp, MaterialTheme.colorScheme.primary, shape) else Modifier
+                            )
+                    ) {
+                        AsyncImage(
+                            model = artworkUrlForSize(track.artworkUrl, width),
+                            contentDescription = null,
+                            modifier = Modifier.fillMaxSize(),
+                            contentScale = ContentScale.Crop
+                        )
+                        if (track.kind == "live") {
+                            Box(modifier = Modifier.padding(8.dp)) { LiveBadge() }
+                        }
                     }
+                    MarkedTitle(
+                        title = track.title.orEmpty(),
+                        downloaded = track.id in downloadedIds,
+                        style = MaterialTheme.typography.titleSmall,
+                        modifier = Modifier.padding(start = 4.dp, top = 8.dp, end = 4.dp, bottom = 4.dp)
+                    )
                 }
-                MarkedTitle(
-                    title = track.title.orEmpty(),
-                    downloaded = track.id in downloadedIds,
-                    style = MaterialTheme.typography.titleSmall,
-                    modifier = Modifier.padding(start = 4.dp, top = 8.dp, end = 4.dp, bottom = 4.dp)
-                )
             }
         }
     }
@@ -17634,8 +18489,15 @@ private fun SetDetailContent(
 ) {
     val isYandex = playlist.permalinkUrl?.contains("yandex") == true
     val albumLibrary = LocalAlbumLibrary.current
+    val openTrackMenu = LocalOpenTrackMenu.current
+    val batchPicker = LocalPlaylistBatchPicker.current
     val liked = albumLibrary?.likedBySource?.get(playlist.sourceKey())
     val tracks = playlist.knownTracks
+    val multiSelect = rememberTrackMultiSelectState(resetKey = playlist.id to playlist.permalinkUrl, playerOpen = LocalPlayerOpen.current)
+    LaunchedEffect(tracks) {
+        multiSelect.pruneTo(tracks.mapTo(HashSet()) { it.id })
+    }
+    var showBatchPlaylistSheet by remember { mutableStateOf(false) }
     // Until the full list arrives only a few tracks are known; the set's own count is closer
     // to what's about to appear.
     val trackCount = if (isLoading) maxOf(playlist.trackCount, tracks.size) else tracks.size
@@ -17661,7 +18523,9 @@ private fun SetDetailContent(
     }
 
     var showMore by remember { mutableStateOf(false) }
+    val isSoundCloudLiked = playlist.isSoundCloudLiked
     val kicker = when {
+        isSoundCloudLiked -> tr("Альбом · SoundCloud")
         liked != null -> tr("%s · в медиатеке", if (isYandex) tr("Альбом") else setCaption(playlist))
         isYandex -> tr("Альбом")
         else -> setCaption(playlist)
@@ -17669,7 +18533,7 @@ private fun SetDetailContent(
     val artworkUrl = ArtworkUrls.highRes(playlist.displayArtworkUrl) ?: playlist.displayArtworkUrl
     val isSpotifyLiked = playlist.permalinkUrl == SPOTIFY_LIKED
     val collage = remember(playlist.permalinkUrl, playlist.artworkUrl, tracks) {
-        if (playlist.artworkUrl == null && isSpotifyLiked) recentCovers(tracks) else emptyList()
+        if (playlist.artworkUrl == null && (isSpotifyLiked || isSoundCloudLiked)) recentCovers(tracks) else emptyList()
     }
     val artwork: @Composable BoxScope.() -> Unit = {
         when {
@@ -17680,7 +18544,7 @@ private fun SetDetailContent(
                 contentScale = ContentScale.Crop
             )
             collage.isNotEmpty() -> CoverCollage(urls = collage)
-            isSpotifyLiked -> IconCover(icon = Icons.Default.Favorite)
+            isSpotifyLiked || isSoundCloudLiked -> IconCover(icon = Icons.Default.Favorite)
             artworkUrl != null -> AsyncImage(
                 model = artworkUrl,
                 contentDescription = null,
@@ -17757,6 +18621,7 @@ private fun SetDetailContent(
                 } else {
                     itemsIndexed(tracks, key = { index, track -> "set-${track.id}-$index" }) { _, track ->
                         val favorite = favoritesMap[track.id]
+                        val selecting = multiSelect.isActive
                         Box(modifier = Modifier.padding(horizontal = 8.dp)) {
                             TrackCard(
                                 track = track,
@@ -17765,8 +18630,24 @@ private fun SetDetailContent(
                                 downloadState = favorite?.downloadState,
                                 progress = { downloadProgress[track.id] },
                                 isPlaying = isPlaying,
-                                onClick = { onPlayTrack(track) },
+                                onClick = {
+                                    if (selecting) multiSelect.toggle(track) else onPlayTrack(track)
+                                },
                                 onFavoriteClick = { onFavoriteClick(track) },
+                                onLongClick = if (selecting) {
+                                    { multiSelect.toggle(track) }
+                                } else {
+                                    {
+                                        openTrackMenu(
+                                            track,
+                                            TrackMenuExtra(
+                                                onSelectForMultiPick = { multiSelect.enter(track) },
+                                                selectSubtitle = tr("Добавить несколько в плейлист")
+                                            )
+                                        )
+                                    }
+                                },
+                                checked = if (selecting) multiSelect.isSelected(track.id) else null,
                                 flat = true
                             )
                         }
@@ -17791,7 +18672,7 @@ private fun SetDetailContent(
                     else -> showMore = true
                 }
             },
-            onMore = if (library != null || link != null) {
+            onMore = if (library != null || link != null || tracks.isNotEmpty()) {
                 { showMore = true }
             } else {
                 null
@@ -17804,11 +18685,30 @@ private fun SetDetailContent(
                     if (isActive && albumLibrary != null) albumLibrary.onTogglePlay() else onPlayTrack(tracks.first())
                 }
             },
-            onShuffle = shuffle
+            onShuffle = shuffle,
+            visible = !multiSelect.isActive
         )
+
+        AnimatedVisibility(
+            visible = multiSelect.isActive,
+            enter = slideInVertically(initialOffsetY = { it }),
+            exit = slideOutVertically(targetOffsetY = { it }),
+            modifier = thumbBarPlacement()
+        ) {
+            Box(modifier = glassFade(enter = tween(220), exit = tween(160))) {
+                MultiSelectActionBar(
+                    selectedCount = multiSelect.selectedCount,
+                    totalCount = tracks.size,
+                    allSelected = multiSelect.isAllSelected(tracks),
+                    onCancel = { multiSelect.exit() },
+                    onToggleAll = { multiSelect.toggleAll(tracks) },
+                    onAddToPlaylist = { showBatchPlaylistSheet = true }
+                )
+            }
+        }
     }
 
-    if (showMore && (library != null || link != null)) {
+    if (showMore && (library != null || link != null || tracks.isNotEmpty())) {
         val download = liked?.let { downloadStep(it) }
         CollectionSheet(
             artwork = artwork,
@@ -17844,6 +18744,12 @@ private fun SetDetailContent(
             ),
             rows = listOfNotNull(
                 CollectionAction(
+                    icon = Icons.Rounded.Checklist,
+                    label = tr("Выбрать треки"),
+                    subtitle = tr("Добавить несколько в плейлист"),
+                    onClick = { multiSelect.enter() }
+                ).takeIf { tracks.isNotEmpty() },
+                CollectionAction(
                     icon = Icons.Default.Delete,
                     label = tr("Убрать из медиатеки"),
                     subtitle = if ((liked?.downloadedCount ?: 0) > 0) tr("Скачанные для него треки удалятся с телефона") else null,
@@ -17856,6 +18762,22 @@ private fun SetDetailContent(
             },
             onExternalShare = link?.let { url -> { shareText(context, url) } },
             onDismiss = { showMore = false }
+        )
+    }
+
+    if (showBatchPlaylistSheet && batchPicker != null) {
+        BatchAddToPlaylistSheet(
+            selectedTracks = multiSelect.selectedInOrder(tracks),
+            playlists = batchPicker.playlists,
+            onDismiss = { showBatchPlaylistSheet = false },
+            onAddTracksToPlaylist = { target, tracksToAdd ->
+                batchPicker.onAddTracks(target, tracksToAdd)
+                multiSelect.exit()
+            },
+            onCreatePlaylistAndAdd = { name, tracksToAdd ->
+                batchPicker.onCreateAndAdd(name, tracksToAdd)
+                multiSelect.exit()
+            }
         )
     }
 }
@@ -18225,6 +19147,7 @@ fun TrackActionsDialog(
                         )
                     }
                     itemsIndexed(playlists, key = { _, playlist -> "playlist-${playlist.id}" }) { _, playlist ->
+                        val countText = plural(playlist.tracks.size, tr("трек"), tr("трека"), tr("треков"))
                         SheetDivider()
                         SheetRow(
                             leading = {
@@ -18239,7 +19162,7 @@ fun TrackActionsDialog(
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Icon(
-                                            imageVector = Icons.AutoMirrored.Filled.QueueMusic,
+                                            imageVector = if (playlist.isLikedAlbum) Icons.Rounded.Album else Icons.AutoMirrored.Filled.QueueMusic,
                                             contentDescription = null,
                                             tint = PanelColors.accent,
                                             modifier = Modifier.size(24.dp)
@@ -18248,7 +19171,7 @@ fun TrackActionsDialog(
                                 }
                             },
                             title = playlist.name,
-                            subtitle = plural(playlist.tracks.size, tr("трек"), tr("трека"), tr("треков")),
+                            subtitle = if (playlist.isLikedAlbum) "${tr("Альбом")} · $countText" else countText,
                             onClick = {
                                 onAddToPlaylist(playlist)
                                 dismissSheet()

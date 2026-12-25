@@ -65,4 +65,20 @@ object Version {
         }
         return false
     }
+
+    /**
+     * Version 8.6 switches YouCloud to a new Android applicationId, so installing it from an older
+     * package (`com.example.myapplication`) creates a separate app alongside the old one and
+     * requires exporting/importing data in Settings.
+     */
+    fun isSeparateInstallMigration(candidate: String, current: String = ""): Boolean {
+        val parts = parse(candidate)
+        val isTarget86 = parts.getOrElse(0) { 0 } == 8 && parts.getOrElse(1) { 0 } == 6
+        if (!isTarget86) return false
+        if (current.isBlank()) return true
+        val cur = parse(current)
+        val curIsBefore86 = cur.getOrElse(0) { 0 } < 8 ||
+            (cur.getOrElse(0) { 0 } == 8 && cur.getOrElse(1) { 0 } < 6)
+        return curIsBefore86
+    }
 }

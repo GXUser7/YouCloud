@@ -15,11 +15,17 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -376,13 +382,28 @@ internal fun BoxScope.AccountMenuOverlay(
             )
     )
     BoxWithConstraints(modifier = Modifier.matchParentSize()) {
-        // What fits over the button, sideways too: the friends playing go first when not all does.
-        val fits = ((maxHeight - 200.dp) / (ItemHeight + ItemGap)).toInt().coerceAtLeast(2)
+        val landscape = maxWidth > maxHeight
+        val pillHeight = if (landscape) 46.dp else ItemHeight
+        val pillGap = if (landscape) 6.dp else ItemGap
+        val topInset = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+        val bottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+        // Reserve only the actual bottom toolbar + insets (not a flat 200dp that drops "Чат"
+        // on 412dp-tall landscape screens). Core items (chat, friends, profile, settings, requests)
+        // stay guaranteed; only extra "listening now" friend cards trim first when short.
+        val reserved = topInset + bottomInset + (if (landscape) 92.dp else 112.dp)
+        val fits = ((maxHeight - reserved) / (pillHeight + pillGap)).toInt().coerceAtLeast(5)
         val shown = items.takeLast(fits)
         Column(
-            modifier = placement,
+            modifier = placement
+                .then(
+                    if (landscape) {
+                        Modifier.verticalScroll(rememberScrollState(), reverseScrolling = true)
+                    } else {
+                        Modifier
+                    }
+                ),
             horizontalAlignment = Alignment.End,
-            verticalArrangement = Arrangement.spacedBy(ItemGap)
+            verticalArrangement = Arrangement.spacedBy(pillGap)
         ) {
             shown.forEachIndexed { index, item ->
                 val fromButton = shown.size - 1 - index
@@ -400,6 +421,7 @@ internal fun BoxScope.AccountMenuOverlay(
                     item = item,
                     hovered = state.hovered == item.key,
                     appear = { appear.value },
+                    height = pillHeight,
                     onClick = {
                         state.close()
                         item.onClick()
@@ -420,6 +442,7 @@ private fun AccountMenuPill(
     item: AccountMenuItem,
     hovered: Boolean,
     appear: () -> Float,
+    height: androidx.compose.ui.unit.Dp = ItemHeight,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -431,6 +454,7 @@ private fun AccountMenuPill(
     val accent = item.person != null || hovered
     val container = if (accent) PanelColors.accent else PanelColors.container
     val content = if (accent) PanelColors.onAccent else PanelColors.content
+    val compact = height < ItemHeight
     Surface(
         onClick = onClick,
         modifier = modifier
@@ -450,7 +474,7 @@ private fun AccountMenuPill(
             }
             // The backdrop blurred under its glass as much as the pill is there.
             .glassShown(appear)
-            .height(ItemHeight)
+            .height(height)
             .widthIn(max = 300.dp)
             .then(if (accent) Modifier else Modifier.glassOr(CircleShape, container)),
         shape = CircleShape,
@@ -459,12 +483,20 @@ private fun AccountMenuPill(
     ) {
         val person = item.person
         Row(
-            modifier = Modifier.padding(start = if (person != null) 8.dp else 18.dp, end = 22.dp),
+            modifier = Modifier.padding(
+                start = if (person != null) 6.dp else if (compact) 16.dp else 18.dp,
+                end = if (compact) 18.dp else 22.dp
+            ),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+            horizontalArrangement = Arrangement.spacedBy(if (compact) 10.dp else 12.dp)
         ) {
             if (person != null) {
-                PersonAvatar(name = person.shownName, color = person.color, imageUrl = item.avatarUrl, size = 40.dp)
+                PersonAvatar(
+                    name = person.shownName,
+                    color = person.color,
+                    imageUrl = item.avatarUrl,
+                    size = if (compact) 34.dp else 40.dp
+                )
                 Column(modifier = Modifier.widthIn(max = 220.dp)) {
                     Text(item.label, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     item.line?.let {
@@ -472,22 +504,37 @@ private fun AccountMenuPill(
                     }
                 }
             } else {
-                item.icon?.let { Icon(it, contentDescription = null, tint = if (accent) content else PanelColors.accent, modifier = Modifier.size(24.dp)) }
-                Text(item.label, style = MaterialTheme.typography.titleMedium, maxLines = 1)
+                item.icon?.let {
+                    Icon(
+                        it,
+                        contentDescription = null,
+                        tint = if (accent) content else PanelColors.accent,
+                        modifier = Modifier.size(if (compact) 21.dp else 24.dp)
+                    )
+                }
+                Text(
+                    item.label,
+                    style = if (compact) MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleMedium,
+                    maxLines = 1
+                )
                 if (item.count > 0) {
                     if (item.urgent && !accent) {
                         Box(
                             modifier = Modifier
-                                .defaultMinSize(minWidth = 24.dp, minHeight = 24.dp)
+                                .defaultMinSize(minWidth = 22.dp, minHeight = 22.dp)
                                 .clip(CircleShape)
                                 .background(PanelColors.accent)
-                                .padding(horizontal = 7.dp),
+                                .padding(horizontal = 6.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(item.count.toString(), style = MaterialTheme.typography.labelMedium, color = PanelColors.onAccent)
                         }
                     } else {
-                        Text(item.count.toString(), style = MaterialTheme.typography.titleMedium, color = content.copy(alpha = 0.6f))
+                        Text(
+                            item.count.toString(),
+                            style = if (compact) MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleMedium,
+                            color = content.copy(alpha = 0.6f)
+                        )
                     }
                 }
             }

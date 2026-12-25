@@ -31,7 +31,7 @@ data class TrackFx(
         fun decode(value: String?): TrackFx {
             val parts = value?.split(';') ?: return TrackFx()
             return TrackFx(
-                speed = parts.getOrNull(0)?.toFloatOrNull()?.coerceIn(MIN_SPEED, MAX_SPEED) ?: 1f,
+                speed = parts.getOrNull(0)?.toFloatOrNull()?.takeIf { it.isFinite() }?.coerceIn(MIN_SPEED, MAX_SPEED) ?: 1f,
                 keepPitch = parts.getOrNull(1) == "1",
                 reverb = parts.getOrNull(2)?.toIntOrNull()?.coerceIn(0, 100) ?: 0,
                 // Kept before there was a volume: as recorded.

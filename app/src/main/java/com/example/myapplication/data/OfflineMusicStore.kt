@@ -1,6 +1,11 @@
 package com.example.myapplication.data
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 import android.content.Context
 import androidx.media3.common.MediaItem
@@ -13,8 +18,319 @@ import androidx.media3.datasource.cache.NoOpCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.exoplayer.hls.offline.HlsDownloader
 import android.util.Log
+import com.google.gson.Gson
+import com.google.gson.reflect.TypeToken
 import okhttp3.OkHttpClient
 import java.io.File
+import java.net.URLEncoder
+
+/**
+ * Persistent custom ordering store for Downloaded tracks ("Скачанное").
+ *
+ * Keeps manual single/group reorder choices across app restarts while placing newly downloaded
+ * tracks (absent from the persisted ID list) cleanly at the top, matching "Скачанное"'s
+ * newest-first behavior.
+ */
+class DownloadedTrackOrderStore(private val orderFile: File) {
+    private val gson = Gson()
+    private val listType = object : TypeToken<List<Long>>() {}.type
+    private val lock = Any()
+
+    private val _order = MutableStateFlow(load())
+    val order: StateFlow<List<Long>> = _order.asStateFlow()
+
+    /** Returns [tracks] arranged by the saved manual order, with newly downloaded tracks on top. */
+    fun applyOrder(tracks: List<FavoriteTrack>): List<FavoriteTrack> =
+        TrackReorder.applyOrder(
+            items = tracks,
+            orderedKeys = _order.value,
+            keySelector = FavoriteTrack::id,
+            newItemsFirst = true
+        )
+
+    /** Persists an explicit ordered list of downloaded track IDs. */
+    fun saveOrder(trackIds: List<Long>) {
+        val normalized = trackIds.distinct()
+        synchronized(lock) {
+            if (_order.value == normalized) return
+            _order.value = normalized
+            writeAtomically(orderFile, gson.toJson(normalized))
+        }
+    }
+
+    /** Moves a single track inside [currentTracks] and persists the resulting order. */
+    fun moveTrack(currentTracks: List<FavoriteTrack>, fromIndex: Int, toIndex: Int): List<FavoriteTrack> {
+        val reordered = TrackReorder.moveItem(currentTracks, fromIndex, toIndex)
+        if (reordered !== currentTracks && reordered != currentTracks) {
+            saveOrder(reordered.map { it.id })
+        }
+        return reordered
+    }
+
+    /** Moves a single or multi-select group of tracks inside [currentTracks] and persists the result. */
+    fun moveTrackGroup(
+        currentTracks: List<FavoriteTrack>,
+        selectedTrackIds: Set<Long>,
+        targetIndex: Int,
+        anchorIndex: Int? = null
+    ): List<FavoriteTrack> {
+        val reordered = TrackReorder.moveGroup(
+            items = currentTracks,
+            selectedKeys = selectedTrackIds,
+            targetIndex = targetIndex,
+            anchorIndex = anchorIndex,
+            keySelector = FavoriteTrack::id
+        )
+        if (reordered !== currentTracks && reordered != currentTracks) {
+            saveOrder(reordered.map { it.id })
+        }
+        return reordered
+    }
+
+    /** Drops [trackId] from persisted custom order (e.g. when a download is deleted). */
+    fun removeTrack(trackId: Long) {
+        synchronized(lock) {
+            val current = _order.value
+            if (trackId !in current) return
+            val updated = current.filterNot { it == trackId }
+            _order.value = updated
+            writeAtomically(orderFile, gson.toJson(updated))
+        }
+    }
+
+    /** Prunes persisted IDs that no longer exist in [existingTrackIds]. */
+    fun pruneTo(existingTrackIds: Set<Long>) {
+        synchronized(lock) {
+            val current = _order.value
+            val pruned = current.filter { it in existingTrackIds }
+            if (pruned.size == current.size) return
+            _order.value = pruned
+            writeAtomically(orderFile, gson.toJson(pruned))
+        }
+    }
+
+    /** Clears any saved custom order so "Скачанное" falls back to natural newest-first order. */
+    fun clear() {
+        synchronized(lock) {
+            _order.value = emptyList()
+            runCatching { orderFile.delete() }
+        }
+    }
+
+    private fun load(): List<Long> {
+        if (!orderFile.isFile) return emptyList()
+        return runCatching {
+            val raw = orderFile.readText(Charsets.UTF_8)
+            gson.fromJson<List<Long>>(raw, listType).orEmpty().distinct()
+        }.getOrDefault(emptyList())
+    }
+}
+
+/**
+ * Snapshot of the signed-in user's SoundCloud Likes exposed as an album/collection for
+ * "На устройстве" ("Лайки SoundCloud").
+ */
+data class SoundCloudLikesAlbum(
+    val userId: String? = null,
+    val tracks: List<SoundCloudTrack> = emptyList(),
+    val updatedAtMs: Long = 0L
+) {
+    val count: Int get() = tracks.size
+    val isEmpty: Boolean get() = tracks.isEmpty()
+
+    /** Primary cover artwork: highest-res artwork of the newest liked track that has one. */
+    val artworkUrl: String?
+        get() = tracks.firstNotNullOfOrNull { it.artworkUrl?.takeIf(String::isNotBlank) }
+            ?.let { ArtworkUrls.highRes(it) ?: it }
+
+    /** Up to 4 distinct cover URLs for a 2x2 collage card in "На устройстве". */
+    val collageArtworkUrls: List<String>
+        get() = tracks.mapNotNull { it.artworkUrl?.takeIf(String::isNotBlank) }
+            .distinct()
+            .take(4)
+
+    /** True if this cached snapshot belongs to [activeUserId] and is within [freshMs]. */
+    fun isFreshFor(activeUserId: String, freshMs: Long, nowMs: Long = System.currentTimeMillis()): Boolean =
+        userId == activeUserId && updatedAtMs > 0L && (nowMs - updatedAtMs) in 0L..freshMs
+
+    /** Adapts this snapshot into a [SoundCloudPlaylist] compatible with `openYtSet` and collection screens. */
+    fun toSoundCloudPlaylist(title: String = "Лайки SoundCloud"): SoundCloudPlaylist = SoundCloudPlaylist(
+        id = SOUNDCLOUD_LIKED_PLAYLIST_ID,
+        title = title,
+        tracks = tracks,
+        trackCount = tracks.size,
+        artworkUrl = artworkUrl,
+        permalinkUrl = SOUNDCLOUD_LIKED
+    )
+}
+
+/**
+ * Disk-backed cache and paginated loader for the user's SoundCloud Likes ("Лайки SoundCloud").
+ * Keeps the last successful snapshot across restarts and falls back to it on transient errors.
+ */
+class SoundCloudLikesStore(
+    private val cacheFile: File,
+    private val nowMs: () -> Long = System::currentTimeMillis
+) {
+    private val gson = Gson()
+    private val lock = Any()
+
+    private val _likes = MutableStateFlow(load())
+    val likes: StateFlow<SoundCloudLikesAlbum> = _likes.asStateFlow()
+
+    /** Returns the cached snapshot if it belongs to [userId], otherwise an empty snapshot for [userId]. */
+    fun snapshotFor(userId: String): SoundCloudLikesAlbum {
+        val current = _likes.value
+        return if (userId.isNotBlank() && current.userId == userId) {
+            current
+        } else {
+            SoundCloudLikesAlbum(userId = userId.takeIf { it.isNotBlank() })
+        }
+    }
+
+    /** Saves an explicit list of liked tracks for [userId] (newest first, deduplicated by track id). */
+    fun updateFromTracks(userId: String, tracks: List<SoundCloudTrack>): SoundCloudLikesAlbum {
+        val snapshot = SoundCloudLikesAlbum(
+            userId = userId,
+            tracks = tracks.distinctBy { it.id },
+            updatedAtMs = nowMs()
+        )
+        synchronized(lock) {
+            _likes.value = snapshot
+            writeAtomically(cacheFile, gson.toJson(snapshot))
+        }
+        return snapshot
+    }
+
+    /**
+     * Optimistically updates the cached SoundCloud Likes when the user likes or unlikes a track,
+     * keeping count and cover artwork immediately in sync without waiting for a full reload.
+     */
+    fun recordLikeChange(userId: String, track: SoundCloudTrack, liked: Boolean) {
+        if (userId.isBlank()) return
+        synchronized(lock) {
+            val current = _likes.value
+            val baseTracks = if (current.userId == userId) current.tracks else emptyList()
+            val updatedTracks = if (liked) {
+                listOf(track) + baseTracks.filterNot { it.id == track.id }
+            } else {
+                baseTracks.filterNot { it.id == track.id }
+            }
+            if (current.userId == userId && updatedTracks == baseTracks) return
+            val snapshot = SoundCloudLikesAlbum(
+                userId = userId,
+                tracks = updatedTracks,
+                updatedAtMs = current.updatedAtMs
+            )
+            _likes.value = snapshot
+            writeAtomically(cacheFile, gson.toJson(snapshot))
+        }
+    }
+
+    /**
+     * Fetches all SoundCloud Likes pages for [userId] newest-first and updates the disk cache.
+     * On network or API failure, leaves any existing cached snapshot untouched and returns
+     * `Result.failure(e)` so the UI can keep rendering cached tracks.
+     */
+    suspend fun refresh(
+        service: SoundCloudService,
+        userId: String,
+        clientId: String,
+        maxPages: Int = DEFAULT_MAX_PAGES,
+        pageDelayMs: Long = DEFAULT_PAGE_DELAY_MS,
+        playableFilter: (SoundCloudTrack) -> Boolean = { it.kind == "track" && soundCloudPlaysWhole(it) }
+    ): Result<SoundCloudLikesAlbum> {
+        if (userId.isBlank() || clientId.isBlank()) {
+            return Result.failure(IllegalStateException("SoundCloud credentials missing"))
+        }
+        return try {
+            val collected = ArrayList<SoundCloudTrack>()
+            val seenIds = HashSet<Long>()
+            val seenUrls = HashSet<String>()
+            var nextUrl: String? = null
+            var pages = 0
+
+            while (pages < maxPages) {
+                val response = if (nextUrl == null) {
+                    service.getLikedTracks(userId = userId, clientId = clientId, limit = PAGE_LIMIT)
+                } else {
+                    service.getLikedTracksByUrl(nextUrl)
+                }
+                pages++
+
+                response.collection.orEmpty().forEach { item ->
+                    val track = item.track ?: return@forEach
+                    if (playableFilter(track) && seenIds.add(track.id)) {
+                        collected += track
+                    }
+                }
+
+                val rawNextHref = response.nextHref?.takeIf { it.isNotBlank() } ?: break
+                val resolvedNext = appendClientIdIfMissing(rawNextHref, clientId)
+                if (!seenUrls.add(resolvedNext)) break
+                nextUrl = resolvedNext
+                if (pageDelayMs > 0L) delay(pageDelayMs)
+            }
+
+            Result.success(updateFromTracks(userId, collected))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    fun clear() {
+        synchronized(lock) {
+            _likes.value = SoundCloudLikesAlbum()
+            runCatching { cacheFile.delete() }
+        }
+    }
+
+    private fun load(): SoundCloudLikesAlbum {
+        if (!cacheFile.isFile) return SoundCloudLikesAlbum()
+        return runCatching {
+            val decoded = gson.fromJson(cacheFile.readText(Charsets.UTF_8), SoundCloudLikesAlbum::class.java)
+            if (decoded == null) {
+                SoundCloudLikesAlbum()
+            } else {
+                decoded.copy(tracks = decoded.tracks.orEmpty().distinctBy { it.id })
+            }
+        }.getOrDefault(SoundCloudLikesAlbum())
+    }
+
+    companion object {
+        const val FRESH_MS = PageCache.PLAYLIST_FRESH_MS
+        private const val PAGE_LIMIT = 50
+        private const val DEFAULT_MAX_PAGES = 40
+        private const val DEFAULT_PAGE_DELAY_MS = 200L
+    }
+}
+
+internal fun appendClientIdIfMissing(rawUrl: String, clientId: String): String {
+    if (clientId.isBlank()) return rawUrl
+    val query = rawUrl.substringAfter('?', missingDelimiterValue = "")
+    val hasClientId = query.isNotEmpty() && query.split('&').any { part ->
+        part.substringBefore('=').equals("client_id", ignoreCase = true)
+    }
+    if (hasClientId) return rawUrl
+    val separator = if ('?' in rawUrl) '&' else '?'
+    val encoded = URLEncoder.encode(clientId, Charsets.UTF_8.name())
+    return "$rawUrl${separator}client_id=$encoded"
+}
+
+private fun writeAtomically(target: File, content: String) {
+    runCatching {
+        target.parentFile?.let { if (!it.exists()) it.mkdirs() }
+        val tmp = File(target.parentFile, "${target.name}.tmp")
+        tmp.writeText(content, Charsets.UTF_8)
+        if (!tmp.renameTo(target)) {
+            tmp.copyTo(target, overwrite = true)
+            tmp.delete()
+        }
+    }
+}
+
 @UnstableApi
 class OfflineMusicStore private constructor(context: Context) {
     // Shared with the video cache: one database, one helper holding it open.
@@ -23,6 +339,67 @@ class OfflineMusicStore private constructor(context: Context) {
     private val artworkDirectory = File(context.filesDir, "offline_art").apply { mkdirs() }
     private val hlsCacheDirectory = File(downloadDirectory, "hls_cache").apply { mkdirs() }
     private val cache = SimpleCache(hlsCacheDirectory, NoOpCacheEvictor(), databaseProvider)
+    private val downloadedOrderStore = DownloadedTrackOrderStore(File(downloadDirectory, "downloaded_order.json"))
+    private val soundCloudLikesStore = SoundCloudLikesStore(File(downloadDirectory, "soundcloud_likes_cache.json"))
+
+    /** Persisted manual ordering of "Скачанное" track IDs (empty until user reorders). */
+    val downloadedTrackOrder: StateFlow<List<Long>> get() = downloadedOrderStore.order
+
+    /** Applies the saved manual ordering onto [tracks], placing newly downloaded tracks on top. */
+    fun applyDownloadedOrder(tracks: List<FavoriteTrack>): List<FavoriteTrack> =
+        downloadedOrderStore.applyOrder(tracks)
+
+    /** Persists an explicit track ID ordering for "Скачанное". */
+    fun saveDownloadedOrder(trackIds: List<Long>) = downloadedOrderStore.saveOrder(trackIds)
+
+    /** Moves a single track inside "Скачанное" and persists the resulting order. */
+    fun moveDownloadedTrack(currentTracks: List<FavoriteTrack>, fromIndex: Int, toIndex: Int): List<FavoriteTrack> =
+        downloadedOrderStore.moveTrack(currentTracks, fromIndex, toIndex)
+
+    /** Moves a single or multi-select group of tracks inside "Скачанное" and persists the result. */
+    fun moveDownloadedTrackGroup(
+        currentTracks: List<FavoriteTrack>,
+        selectedTrackIds: Set<Long>,
+        targetIndex: Int,
+        anchorIndex: Int? = null
+    ): List<FavoriteTrack> = downloadedOrderStore.moveTrackGroup(currentTracks, selectedTrackIds, targetIndex, anchorIndex)
+
+    /** Removes a deleted track's ID from the persisted "Скачанное" custom order. */
+    fun removeFromDownloadedOrder(trackId: Long) = downloadedOrderStore.removeTrack(trackId)
+
+    /** Prunes persisted "Скачанное" order IDs that no longer exist in [existingTrackIds]. */
+    fun pruneDownloadedOrder(existingTrackIds: Set<Long>) = downloadedOrderStore.pruneTo(existingTrackIds)
+
+    /** Resets custom "Скачанное" ordering back to default newest-first order. */
+    fun clearDownloadedOrder() = downloadedOrderStore.clear()
+
+    /** Cached & refreshed SoundCloud Likes snapshot for the "Лайки SoundCloud" card in "На устройстве". */
+    val soundCloudLikes: StateFlow<SoundCloudLikesAlbum> get() = soundCloudLikesStore.likes
+
+    /** Returns the cached SoundCloud Likes snapshot belonging to [userId] (empty if different user). */
+    fun soundCloudLikesFor(userId: String): SoundCloudLikesAlbum = soundCloudLikesStore.snapshotFor(userId)
+
+    /** Refreshes SoundCloud Likes from [service] and persists the snapshot; preserves cache on failure. */
+    suspend fun refreshSoundCloudLikes(
+        service: SoundCloudService,
+        userId: String,
+        clientId: String,
+        maxPages: Int = 40,
+        pageDelayMs: Long = 200L
+    ): Result<SoundCloudLikesAlbum> = soundCloudLikesStore.refresh(
+        service = service,
+        userId = userId,
+        clientId = clientId,
+        maxPages = maxPages,
+        pageDelayMs = pageDelayMs
+    )
+
+    /** Updates the cached SoundCloud Likes immediately when the user likes or unlikes a track. */
+    fun recordSoundCloudLikeChange(userId: String, track: SoundCloudTrack, liked: Boolean) =
+        soundCloudLikesStore.recordLikeChange(userId, track, liked)
+
+    /** Clears cached SoundCloud Likes (e.g. on SoundCloud logout or cache clear). */
+    fun clearSoundCloudLikesCache() = soundCloudLikesStore.clear()
 
     // One client for every download: a client of its own per file brought its own connection pool
     // and threads each time, kept alive for minutes after — a hundred of them for a playlist.

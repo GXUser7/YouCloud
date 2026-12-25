@@ -148,7 +148,7 @@ class UpdateRepository(
         // Android refuses an update signed by another key anyway, but only this can say *why*.
         // Without it a truncated file or a build signed elsewhere comes back from the system as
         // "App not installed", which names nothing.
-        verify(ready.file)?.let { reason ->
+        verify(ready.file, allowSeparatePackage = Version.isSeparateInstallMigration(ready.release.version, currentVersion))?.let { reason ->
             _state.value = UpdateState.Failed(tr("Обновление не подходит: %s", reason))
             return false
         }
@@ -165,13 +165,13 @@ class UpdateRepository(
     }
 
     /** What is wrong with the downloaded file, or null when nothing is. Cheapest question first. */
-    private fun verify(file: File): String? {
+    private fun verify(file: File, allowSeparatePackage: Boolean = false): String? {
         val flags = PackageManager.GET_SIGNING_CERTIFICATES
         val candidate = runCatching {
             context.packageManager.getPackageArchiveInfo(file.absolutePath, flags)
         }.getOrNull() ?: return tr("скачанный файл — не устанавливаемый пакет")
 
-        if (candidate.packageName != context.packageName) {
+        if (candidate.packageName != context.packageName && !allowSeparatePackage) {
             return tr("внутри пакет %s, а не это приложение", candidate.packageName)
         }
         val installed = runCatching {

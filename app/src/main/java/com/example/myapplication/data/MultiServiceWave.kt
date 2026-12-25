@@ -1,8 +1,10 @@
 package com.example.myapplication.data
 
+import kotlinx.coroutines.Job
 import java.text.Normalizer
 import java.util.EnumMap
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.max
@@ -308,6 +310,371 @@ internal fun waveTrackFingerprints(track: SoundCloudTrack): Set<String> {
 }
 
 /**
+ * Cross-service track fingerprint built from raw PlayLog title + artist strings (when no full
+ * [SoundCloudTrack] object is available).
+ */
+fun wavePlayFingerprint(title: String, artist: String): String? {
+    val lead = waveNormalize(artist.split(waveArtistSep).firstOrNull().orEmpty())
+        .removeSuffix(" topic")
+        .removeSuffix(" vevo")
+        .removeSuffix(" official")
+        .trim()
+    val cleanTitle = waveNormalize(cleanWaveTitle(title))
+    return if (lead.length >= 2 && cleanTitle.isNotEmpty()) "$lead::$cleanTitle" else null
+}
+
+/**
+ * Monotonic generation gate ("stop-cock") coordinating manual playback starts vs async Wave/Radio
+ * loading, refills, and auto-continue jobs.
+ *
+ * Starting any manual track/album/playlist/favorite/mix/queue playback calls [beginManualPlayback],
+ * which immediately cancels all in-flight wave/radio/refill/continue jobs and increments the
+ * generation token so any delayed async network response can never overwrite newly started playback.
+ */
+internal class PlaybackSessionGate {
+    private val generation = AtomicLong(0L)
+    private val lock = Any()
+    private var waveJob: Job? = null
+    private var radioJob: Job? = null
+    private var refillJob: Job? = null
+    private var continueJob: Job? = null
+    private var attachedSeedTrackId: Long? = null
+
+    val currentGeneration: Long get() = generation.get()
+
+    fun isGenerationActive(token: Long): Boolean = generation.get() == token
+
+    /**
+     * Cancels in-flight wave/radio/refill/auto-continue jobs and bumps the generation.
+     * [keepAttachedRadioForSeedId] is used only by link-playback handoffs where the link starts
+     * playing a track and immediately attaches that exact track's radio right behind it.
+     */
+    fun beginManualPlayback(keepAttachedRadioForSeedId: Long? = null): Long {
+        val next = generation.incrementAndGet()
+        val toCancel = ArrayList<Job>(4)
+        synchronized(lock) {
+            waveJob?.let(toCancel::add)
+            waveJob = null
+            refillJob?.let(toCancel::add)
+            refillJob = null
+            continueJob?.let(toCancel::add)
+            continueJob = null
+            val keepRadio = keepAttachedRadioForSeedId != null && attachedSeedTrackId == keepAttachedRadioForSeedId
+            if (!keepRadio) {
+                radioJob?.let(toCancel::add)
+                radioJob = null
+                attachedSeedTrackId = null
+            }
+        }
+        toCancel.forEach { it.cancel() }
+        return next
+    }
+
+    /**
+     * Cancels any still-loading wave/radio start job without disrupting an already-active radio
+     * (used when the user edits the current queue or skips tracks while a slow wave is still loading).
+     */
+    fun cancelPendingAsyncStart(): Long {
+        val toCancel = ArrayList<Job>(2)
+        val next = synchronized(lock) {
+            val hadPending = waveJob?.isActive == true || radioJob?.isActive == true
+            if (hadPending) {
+                waveJob?.let(toCancel::add)
+                waveJob = null
+                radioJob?.let(toCancel::add)
+                radioJob = null
+                attachedSeedTrackId = null
+                generation.incrementAndGet()
+            } else {
+                generation.get()
+            }
+        }
+        toCancel.forEach { it.cancel() }
+        return next
+    }
+
+    /** Begins an async Wave or Track Radio load, cancelling prior async radio/wave/refill jobs. */
+    fun beginAsyncRadioStart(seedTrackId: Long? = null): Long {
+        val next = generation.incrementAndGet()
+        val toCancel = ArrayList<Job>(4)
+        synchronized(lock) {
+            waveJob?.let(toCancel::add)
+            waveJob = null
+            radioJob?.let(toCancel::add)
+            radioJob = null
+            refillJob?.let(toCancel::add)
+            refillJob = null
+            continueJob?.let(toCancel::add)
+            continueJob = null
+            attachedSeedTrackId = seedTrackId
+        }
+        toCancel.forEach { it.cancel() }
+        return next
+    }
+
+    fun registerWaveJob(token: Long, job: Job) {
+        val stale = synchronized(lock) {
+            if (generation.get() != token) {
+                true
+            } else {
+                waveJob = job
+                false
+            }
+        }
+        if (stale) job.cancel()
+    }
+
+    fun registerRadioJob(token: Long, job: Job, seedTrackId: Long? = null) {
+        val stale = synchronized(lock) {
+            if (generation.get() != token) {
+                true
+            } else {
+                radioJob = job
+                attachedSeedTrackId = seedTrackId
+                false
+            }
+        }
+        if (stale) job.cancel()
+    }
+
+    fun clearAttachedSeed(token: Long) {
+        synchronized(lock) {
+            if (generation.get() == token) attachedSeedTrackId = null
+        }
+    }
+
+    fun isAttachedSeed(trackId: Long): Boolean = synchronized(lock) {
+        attachedSeedTrackId == trackId && radioJob?.isActive == true
+    }
+
+    fun hasPendingWaveStart(): Boolean = synchronized(lock) { waveJob?.isActive == true }
+
+    fun registerRefillJob(token: Long, job: Job) {
+        val prev: Job?
+        val stale = synchronized(lock) {
+            if (generation.get() != token) {
+                prev = null
+                true
+            } else {
+                prev = refillJob
+                refillJob = job
+                false
+            }
+        }
+        prev?.cancel()
+        if (stale) job.cancel()
+    }
+
+    fun registerContinueJob(token: Long, job: Job) {
+        val prev: Job?
+        val stale = synchronized(lock) {
+            if (generation.get() != token) {
+                prev = null
+                true
+            } else {
+                prev = continueJob
+                continueJob = job
+                false
+            }
+        }
+        prev?.cancel()
+        if (stale) job.cancel()
+    }
+
+    fun cancelRefillAndContinue() {
+        val toCancel = ArrayList<Job>(2)
+        synchronized(lock) {
+            refillJob?.let(toCancel::add)
+            refillJob = null
+            continueJob?.let(toCancel::add)
+            continueJob = null
+        }
+        toCancel.forEach { it.cancel() }
+    }
+}
+
+/**
+ * Snapshot of already-listened tracks across all services (ListeningHistory + PlayLog + persisted
+ * wave/radio heard lists), ordered oldest-first so recent plays can be strictly protected during
+ * graceful pool-exhaustion fallback.
+ */
+internal data class RadioHistorySnapshot(
+    val heardIds: List<Long> = emptyList(),
+    val heardFingerprints: List<String> = emptyList(),
+    val heardIsrcs: List<String> = emptyList(),
+    val yandexHeardIds: List<String> = emptyList(),
+    val recentIds: Set<Long> = emptySet(),
+    val recentFingerprints: Set<String> = emptySet()
+)
+
+/**
+ * Builds a cross-service [RadioHistorySnapshot] from [listeningHistory] (newest-first),
+ * [playLogEntries] (oldest-first), persisted [yandexWaveHeard], [multiWaveHeardIds], and
+ * [multiWaveHeardFingerprints], plus optional [isrcLookup] (e.g. Spotify ISRC cache).
+ */
+internal fun buildRadioHistorySnapshot(
+    listeningHistory: List<SoundCloudTrack>,
+    playLogEntries: List<Triple<Long, String, String>> = emptyList(),
+    yandexWaveHeard: List<String> = emptyList(),
+    multiWaveHeardIds: List<Long> = emptyList(),
+    multiWaveHeardFingerprints: List<String> = emptyList(),
+    isrcLookup: (SoundCloudTrack) -> String? = { null }
+): RadioHistorySnapshot {
+    val ids = LinkedHashSet<Long>()
+    val fps = LinkedHashSet<String>()
+    val isrcs = LinkedHashSet<String>()
+    val yaIds = LinkedHashSet<String>()
+
+    // 1. Oldest persisted wave/radio memory first
+    yaIds.addAll(yandexWaveHeard.filter { it.isNotBlank() })
+    yandexWaveHeard.forEach { raw ->
+        val base = raw.substringBefore(':')
+        if (base.isNotBlank()) ids.add(yandexTrackId(base))
+    }
+    ids.addAll(multiWaveHeardIds)
+    fps.addAll(multiWaveHeardFingerprints.filter { it.isNotBlank() })
+
+    // 2. PlayLog entries (already oldest-first)
+    for ((id, title, artist) in playLogEntries) {
+        if (id != 0L) ids.add(id)
+        wavePlayFingerprint(title, artist)?.let(fps::add)
+        // Recover Yandex raw ID from negative yandexTrackId range: -(numericId + 1_000_000_000L).
+        if (id in -1_999_999_999L..-1_000_000_001L) {
+            val rawYa = (-id - 1_000_000_000L).toString()
+            yaIds.removeAll { it.substringBefore(':') == rawYa }
+            yaIds.add(rawYa)
+        }
+    }
+
+    // 3. ListeningHistory (newest-first -> reverse to oldest-first so most recent sit at the tail)
+    val historyOldestFirst = listeningHistory.asReversed()
+    for (track in historyOldestFirst) {
+        ids.remove(track.id)
+        ids.add(track.id)
+        for (fp in waveTrackFingerprints(track)) {
+            fps.remove(fp)
+            fps.add(fp)
+        }
+        isrcLookup(track)?.takeIf { it.isNotBlank() }?.let { code ->
+            val norm = code.uppercase(Locale.ROOT)
+            isrcs.remove(norm)
+            isrcs.add(norm)
+        }
+        track.urn?.takeIf { it.startsWith("yandex:track:") }?.removePrefix("yandex:track:")?.let { yaId ->
+            val rawYa = yaId.substringBefore(':')
+            yaIds.removeAll { it.substringBefore(':') == rawYa }
+            yaIds.add(yaId)
+        }
+    }
+
+    // Most recently listened tracks (newest 15 from ListeningHistory + newest 10 from PlayLog)
+    val recentIds = LinkedHashSet<Long>()
+    val recentFps = LinkedHashSet<String>()
+    listeningHistory.take(RECENT_HISTORY_PROTECTED).forEach { track ->
+        recentIds.add(track.id)
+        recentFps.addAll(waveTrackFingerprints(track))
+    }
+    playLogEntries.takeLast(10).forEach { (id, title, artist) ->
+        if (id != 0L) recentIds.add(id)
+        wavePlayFingerprint(title, artist)?.let(recentFps::add)
+    }
+
+    return RadioHistorySnapshot(
+        heardIds = ids.toList(),
+        heardFingerprints = fps.toList(),
+        heardIsrcs = isrcs.toList(),
+        yandexHeardIds = yaIds.toList(),
+        recentIds = recentIds,
+        recentFingerprints = recentFps
+    )
+}
+
+/**
+ * Cross-service deduplication filter for Yandex Rotor radio/wave batches, complementing
+ * [YandexRotorFilter] with cross-service title+artist fingerprints, track IDs, and session guards.
+ */
+internal class CrossServiceRadioFilter(
+    initialHistoryIds: Collection<Long> = emptyList(),
+    initialHistoryFingerprints: Collection<String> = emptyList(),
+    initialRecentIds: Collection<Long> = emptyList(),
+    initialRecentFingerprints: Collection<String> = emptyList()
+) {
+    private val historyIds = LinkedHashSet<Long>(initialHistoryIds)
+    private val historyFingerprints = LinkedHashSet<String>(initialHistoryFingerprints)
+    private val recentIds = HashSet<Long>(initialRecentIds)
+    private val recentFingerprints = HashSet<String>(initialRecentFingerprints)
+    private val sessionIds = LinkedHashSet<Long>()
+    private val sessionFingerprints = LinkedHashSet<String>()
+
+    fun markSessionGiven(tracks: Collection<SoundCloudTrack>) {
+        tracks.forEach { track ->
+            sessionIds.add(track.id)
+            sessionFingerprints.addAll(waveTrackFingerprints(track))
+            historyIds.add(track.id)
+            historyFingerprints.addAll(waveTrackFingerprints(track))
+        }
+    }
+
+    fun markListened(track: SoundCloudTrack) {
+        val fps = waveTrackFingerprints(track)
+        historyIds.add(track.id)
+        historyFingerprints.addAll(fps)
+        recentIds.add(track.id)
+        recentFingerprints.addAll(fps)
+    }
+
+    /** Pure predicate check without mutating session state (safe to run before [YandexRotorFilter]). */
+    fun wouldAccept(
+        track: SoundCloudTrack,
+        allowHeardBefore: Boolean = false,
+        allowRecentHistory: Boolean = false
+    ): Boolean {
+        val fps = waveTrackFingerprints(track)
+        if (track.id in sessionIds || fps.any { it in sessionFingerprints }) return false
+        if (!allowHeardBefore) {
+            if (track.id in historyIds || fps.any { it in historyFingerprints }) return false
+        } else if (!allowRecentHistory) {
+            if (track.id in recentIds || fps.any { it in recentFingerprints }) return false
+        }
+        return true
+    }
+
+    /** Last-resort session wrap matching [YandexRotorFilter.relaxSessionHistory]. */
+    fun relaxSessionHistory(keepRecent: Int = 10) {
+        val keepIds = sessionIds.toList().takeLast(keepRecent)
+        sessionIds.clear()
+        sessionIds.addAll(keepIds)
+        val keepFps = sessionFingerprints.toList().takeLast(keepRecent * 2)
+        sessionFingerprints.clear()
+        sessionFingerprints.addAll(keepFps)
+    }
+
+    /**
+     * Filters [candidates] against already-listened history and current session tracks.
+     * - When [allowHeardBefore] is false: excludes ALL session tracks AND ALL previously listened tracks.
+     * - When [allowHeardBefore] is true (pool exhaustion fallback): still excludes ALL session tracks
+     *   and recently listened tracks unless [allowRecentHistory] is also true.
+     */
+    fun accept(
+        candidates: List<SoundCloudTrack>,
+        allowHeardBefore: Boolean = false,
+        allowRecentHistory: Boolean = false
+    ): List<SoundCloudTrack> {
+        val out = ArrayList<SoundCloudTrack>(candidates.size)
+        for (track in candidates) {
+            if (!wouldAccept(track, allowHeardBefore, allowRecentHistory)) continue
+            val fps = waveTrackFingerprints(track)
+            sessionIds.add(track.id)
+            sessionFingerprints.addAll(fps)
+            historyIds.add(track.id)
+            historyFingerprints.addAll(fps)
+            out.add(track)
+        }
+        return out
+    }
+}
+
+/**
  * Multi-Wave v2 adaptive ensemble mixer:
  * - Preserves each service's native relevance rank (`1 / sqrt(rank + 1)`) instead of shuffling
  * - Boosts tracks and artists confirmed independently by 2+ services (cross-service consensus)
@@ -321,10 +688,26 @@ internal class MultiServiceWaveMixer(
     private val random: Random = Random.Default,
     initialSeenIds: Collection<Long> = emptyList(),
     initialSeenFingerprints: Collection<String> = emptyList(),
-    initialTasteProfile: WaveTasteProfile = WaveTasteProfile.EMPTY
+    initialTasteProfile: WaveTasteProfile = WaveTasteProfile.EMPTY,
+    initialSeenIsrcs: Collection<String> = emptyList(),
+    initialRecentIds: Collection<Long> = emptyList(),
+    initialRecentFingerprints: Collection<String> = emptyList(),
+    private val isrcResolver: (SoundCloudTrack) -> String? = { null }
 ) {
     private val seenIds = LinkedHashSet<Long>().apply { addAll(initialSeenIds) }
     private val seenFingerprints = LinkedHashSet<String>().apply { addAll(initialSeenFingerprints) }
+    private val seenIsrcs = LinkedHashSet<String>().apply {
+        initialSeenIsrcs.forEach { if (it.isNotBlank()) add(it.uppercase(Locale.ROOT)) }
+    }
+    // Tracks explicitly queued/played inside THIS session (seed + current queue): never repeated
+    // during history fallback unless the entire pool has cycled inside the same long session.
+    private val sessionSeenIds = LinkedHashSet<Long>()
+    private val sessionSeenFingerprints = LinkedHashSet<String>()
+    private val sessionSeenIsrcs = LinkedHashSet<String>()
+    // Most recently listened tracks before starting this session: protected during first-tier
+    // history relaxation so recently heard songs never pop back up immediately.
+    private val recentProtectedIds = LinkedHashSet<Long>().apply { addAll(initialRecentIds) }
+    private val recentProtectedFingerprints = LinkedHashSet<String>().apply { addAll(initialRecentFingerprints) }
     private val dislikedArtists = HashSet<String>()
     private val skippedArtists = HashSet<String>()
     private val preferredSeeds = EnumMap<WaveSource, ArrayDeque<SoundCloudTrack>>(WaveSource::class.java)
@@ -371,11 +754,29 @@ internal class MultiServiceWaveMixer(
 
     fun markQueued(tracks: Collection<SoundCloudTrack>) {
         tracks.forEach { track ->
+            val fps = waveTrackFingerprints(track)
+            val isrc = isrcResolver(track)?.takeIf { it.isNotBlank() }?.uppercase(Locale.ROOT)
             seenIds.add(track.id)
-            seenFingerprints.addAll(waveTrackFingerprints(track))
+            seenFingerprints.addAll(fps)
+            if (isrc != null) seenIsrcs.add(isrc)
+            sessionSeenIds.add(track.id)
+            sessionSeenFingerprints.addAll(fps)
+            if (isrc != null) sessionSeenIsrcs.add(isrc)
             val artist = waveLeadArtistKey(track)
             if (artist.length >= 2) rememberRecentArtist(artist)
         }
+        trimHistory()
+    }
+
+    /** Records a track heard elsewhere during the session so future refills skip it too. */
+    fun markListened(track: SoundCloudTrack) {
+        val fps = waveTrackFingerprints(track)
+        val isrc = isrcResolver(track)?.takeIf { it.isNotBlank() }?.uppercase(Locale.ROOT)
+        seenIds.add(track.id)
+        seenFingerprints.addAll(fps)
+        if (isrc != null) seenIsrcs.add(isrc)
+        recentProtectedIds.add(track.id)
+        recentProtectedFingerprints.addAll(fps)
         trimHistory()
     }
 
@@ -694,6 +1095,7 @@ internal class MultiServiceWaveMixer(
         val score: Double,
         val isComfortFavorite: Boolean,
         val fps: Set<String>,
+        val isrc: String?,
         val artistKey: String
     )
 
@@ -733,18 +1135,32 @@ internal class MultiServiceWaveMixer(
 
         fun collect(
             strictExclude: Boolean,
-            relaxHistory: Boolean,
+            historyRelaxTier: Int,
             enforceArtistCap: Boolean,
             enforceHygiene: Boolean
         ): List<SoundCloudTrack> {
-            if (relaxHistory) {
-                val keepIds = seenIds.toList().takeLast(RECENT_BLOCKED)
-                seenIds.clear()
-                seenIds.addAll(keepIds)
-                val keepFps = seenFingerprints.toList().takeLast(RECENT_BLOCKED * 2)
-                seenFingerprints.clear()
-                seenFingerprints.addAll(keepFps)
+            // Tier 0: strict (block all session + all prior history)
+            // Tier 1: pool exhausted -> allow older prior history, still blocking ALL session tracks
+            //         and the most recent listening history (so recent songs never bounce right back)
+            // Tier 2: still exhausted -> allow any prior history, still blocking ALL session tracks
+            // Tier 3: last-resort long-session wrap -> keep only the last 10 session tracks blocked
+            if (historyRelaxTier >= 3) {
+                val keepIds = sessionSeenIds.toList().takeLast(SESSION_WRAP_BLOCKED)
+                sessionSeenIds.clear()
+                sessionSeenIds.addAll(keepIds)
+                val keepFps = sessionSeenFingerprints.toList().takeLast(SESSION_WRAP_BLOCKED * 2)
+                sessionSeenFingerprints.clear()
+                sessionSeenFingerprints.addAll(keepFps)
+                sessionSeenIsrcs.clear()
             }
+
+            // Index prior history recency (oldest -> 0, newest -> higher) so fallback prefers oldest-heard tracks.
+            val historyOrder = if (historyRelaxTier in 1..2) {
+                seenIds.withIndex().associate { (i, id) -> id to i }
+            } else {
+                emptyMap()
+            }
+            val historySize = seenIds.size.coerceAtLeast(1)
 
             // Score every eligible candidate across all services so deduplication picks the strongest copy.
             val scoredAll = ArrayList<ScoredCandidate>()
@@ -752,10 +1168,23 @@ internal class MultiServiceWaveMixer(
                 list.forEachIndexed { rank, track ->
                     if (isDisliked(track)) return@forEachIndexed
                     if (enforceHygiene && isSkippedArtist(track)) return@forEachIndexed
-                    if (track.id in seenIds) return@forEachIndexed
-                    if (strictExclude && track.id in excludeIds) return@forEachIndexed
                     val fps = waveTrackFingerprints(track)
-                    if (fps.any { it in seenFingerprints }) return@forEachIndexed
+                    val isrc = isrcResolver(track)?.takeIf { it.isNotBlank() }?.uppercase(Locale.ROOT)
+                    if (strictExclude && track.id in excludeIds) return@forEachIndexed
+
+                    // Current session tracks are NEVER repeated in tiers 0..2 (and last 10 blocked in tier 3).
+                    if (track.id in sessionSeenIds) return@forEachIndexed
+                    if (fps.any { it in sessionSeenFingerprints }) return@forEachIndexed
+                    if (isrc != null && isrc in sessionSeenIsrcs) return@forEachIndexed
+
+                    if (historyRelaxTier == 0) {
+                        if (track.id in seenIds) return@forEachIndexed
+                        if (fps.any { it in seenFingerprints }) return@forEachIndexed
+                        if (isrc != null && isrc in seenIsrcs) return@forEachIndexed
+                    } else if (historyRelaxTier == 1) {
+                        if (track.id in recentProtectedIds) return@forEachIndexed
+                        if (fps.any { it in recentProtectedFingerprints }) return@forEachIndexed
+                    }
 
                     val hygienePenalty = waveHygienePenalty(track, anchor)
                     if (enforceHygiene && hygienePenalty >= HARD_HYGIENE_PENALTY) return@forEachIndexed
@@ -772,13 +1201,17 @@ internal class MultiServiceWaveMixer(
                         val idx = recentArtists.indexOf(artist)
                         0.32 * (idx + 1).toDouble() / recentArtists.size.coerceAtLeast(1)
                     } else 0.0
+                    // During pool-exhaustion fallback, strongly prefer oldest-heard over recently-heard tracks.
+                    val recencyFallbackPenalty = historyOrder[track.id]?.let { pos ->
+                        0.60 * (pos + 1).toDouble() / historySize.toDouble()
+                    } ?: 0.0
                     val isComfort = track.id in comfortFavoriteIds
                     val comfortBonus = if (isComfort) 0.08 else 0.0
                     val anchorPenalty = if (anchorArtist.length >= 2 && artist == anchorArtist && enforceArtistCap) 0.20 else 0.0
                     val jitter = random.nextDouble() * 0.09
 
                     val score = rankScore + trackConsensus + artistConsensus + tasteBonus + comfortBonus -
-                        hygienePenalty - skipPenalty - recentPenalty - anchorPenalty + jitter
+                        hygienePenalty - skipPenalty - recentPenalty - anchorPenalty - recencyFallbackPenalty + jitter
 
                     scoredAll.add(
                         ScoredCandidate(
@@ -787,6 +1220,7 @@ internal class MultiServiceWaveMixer(
                             score = score,
                             isComfortFavorite = isComfort,
                             fps = fps,
+                            isrc = isrc,
                             artistKey = artist
                         )
                     )
@@ -799,12 +1233,14 @@ internal class MultiServiceWaveMixer(
             scoredAll.sortByDescending { it.score }
             val batchIds = HashSet<Long>()
             val batchFps = HashSet<String>()
+            val batchIsrcs = HashSet<String>()
             val artistCounts = HashMap<String, Int>()
             val queues = EnumMap<WaveSource, ArrayDeque<ScoredCandidate>>(WaveSource::class.java)
 
             for (cand in scoredAll) {
                 if (cand.track.id in batchIds) continue
                 if (cand.fps.any { it in batchFps }) continue
+                if (cand.isrc != null && cand.isrc in batchIsrcs) continue
                 if (enforceArtistCap && cand.artistKey.length >= 2) {
                     val c = artistCounts[cand.artistKey] ?: 0
                     if (c >= MAX_PER_ARTIST_IN_BATCH) continue
@@ -812,6 +1248,7 @@ internal class MultiServiceWaveMixer(
                 }
                 batchIds.add(cand.track.id)
                 batchFps.addAll(cand.fps)
+                if (cand.isrc != null) batchIsrcs.add(cand.isrc)
                 queues.getOrPut(cand.source) { ArrayDeque() }.addLast(cand)
             }
 
@@ -857,6 +1294,10 @@ internal class MultiServiceWaveMixer(
                 if (picked.isComfortFavorite) comfortUsed++
                 seenIds.add(picked.track.id)
                 seenFingerprints.addAll(picked.fps)
+                if (picked.isrc != null) seenIsrcs.add(picked.isrc)
+                sessionSeenIds.add(picked.track.id)
+                sessionSeenFingerprints.addAll(picked.fps)
+                if (picked.isrc != null) sessionSeenIsrcs.add(picked.isrc)
                 if (picked.artistKey.length >= 2) rememberRecentArtist(picked.artistKey)
 
                 deficits[chosenSource] = (deficits[chosenSource] ?: 0.0) - 1.0
@@ -873,7 +1314,7 @@ internal class MultiServiceWaveMixer(
 
         val first = collect(
             strictExclude = excludeIds.isNotEmpty(),
-            relaxHistory = false,
+            historyRelaxTier = 0,
             enforceArtistCap = true,
             enforceHygiene = true
         )
@@ -882,7 +1323,7 @@ internal class MultiServiceWaveMixer(
         if (combined.size < targetCount) {
             combined += collect(
                 strictExclude = excludeIds.isNotEmpty(),
-                relaxHistory = false,
+                historyRelaxTier = 0,
                 enforceArtistCap = false,
                 enforceHygiene = true
             ).take(targetCount - combined.size)
@@ -890,7 +1331,7 @@ internal class MultiServiceWaveMixer(
         if (combined.size < targetCount) {
             combined += collect(
                 strictExclude = excludeIds.isNotEmpty(),
-                relaxHistory = false,
+                historyRelaxTier = 0,
                 enforceArtistCap = false,
                 enforceHygiene = false
             ).take(targetCount - combined.size)
@@ -898,15 +1339,33 @@ internal class MultiServiceWaveMixer(
         if (excludeIds.isNotEmpty() && combined.size < targetCount) {
             combined += collect(
                 strictExclude = false,
-                relaxHistory = false,
+                historyRelaxTier = 0,
                 enforceArtistCap = false,
                 enforceHygiene = false
             ).take(targetCount - combined.size)
         }
+        // Graceful fallback ONLY when 100% of candidates were already listened to (combined.isEmpty()):
+        // never dilute fresh unheard tracks with already-listened ones!
         if (combined.isEmpty() && byService.values.any { it.isNotEmpty() }) {
             combined += collect(
                 strictExclude = false,
-                relaxHistory = true,
+                historyRelaxTier = 1,
+                enforceArtistCap = false,
+                enforceHygiene = false
+            ).take(targetCount)
+        }
+        if (combined.isEmpty() && byService.values.any { it.isNotEmpty() }) {
+            combined += collect(
+                strictExclude = false,
+                historyRelaxTier = 2,
+                enforceArtistCap = false,
+                enforceHygiene = false
+            ).take(targetCount)
+        }
+        if (combined.isEmpty() && byService.values.any { it.isNotEmpty() }) {
+            combined += collect(
+                strictExclude = false,
+                historyRelaxTier = 3,
                 enforceArtistCap = false,
                 enforceHygiene = false
             ).take(targetCount)
@@ -928,7 +1387,7 @@ internal class MultiServiceWaveMixer(
 
     private companion object {
         const val MAX_PREFERRED_SEEDS = 24
-        const val RECENT_BLOCKED = 200
+        const val SESSION_WRAP_BLOCKED = 10
         const val MAX_HISTORY_KEPT = 600
         const val RECENT_ARTIST_WINDOW = 10
         const val MAX_PER_ARTIST_IN_BATCH = 1
@@ -948,6 +1407,7 @@ internal class MultiServiceWaveMixer(
     }
 }
 
+private const val RECENT_HISTORY_PROTECTED = 15
 private const val MIN_HEALTHY_DURATION_MS = 45_000L
 private const val MAX_HEALTHY_DURATION_MS = 540_000L
 private const val TASTE_DECAY_DAYS = 21.0
